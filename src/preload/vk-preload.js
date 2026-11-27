@@ -486,12 +486,26 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
       incoming.classList.add('front');
       outgoing.classList.remove('front');
       els.ph.classList.add('hidden');
-      void incoming.offsetWidth;
-      incoming.classList.add('visible');
-      activeCoverSlot = activeCoverSlot === 0 ? 1 : 0;
-      coverCleanupTimer = setTimeout(() => {
+
+      // Если окно скрыто в трее (document.hidden), применяем обложку мгновенно без анимации композитора,
+      // а в видимом окне выполняем плавный кроссфейд поверх предыдущей обложки без единого моргания!
+      if (document.hidden || isBgHidden) {
+        incoming.style.transition = 'none';
+        outgoing.style.transition = 'none';
+        incoming.classList.add('visible');
         outgoing.classList.remove('visible');
-      }, 260);
+        void incoming.offsetWidth;
+        incoming.style.transition = '';
+        outgoing.style.transition = '';
+        activeCoverSlot = activeCoverSlot === 0 ? 1 : 0;
+      } else {
+        void incoming.offsetWidth;
+        incoming.classList.add('visible');
+        activeCoverSlot = activeCoverSlot === 0 ? 1 : 0;
+        coverCleanupTimer = setTimeout(() => {
+          outgoing.classList.remove('visible');
+        }, 260);
+      }
     };
     incoming.onerror = () => {};
     incoming.src = nextUrl;
