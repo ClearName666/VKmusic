@@ -327,7 +327,7 @@ async function checkVkAuthenticated() {
     ]);
     return [...cookiesRu, ...cookiesCom].some(
       (c) =>
-        (c.name === 'remixsid' || c.name === 'remixnsid') &&
+        (c.name === 'remixsid' || c.name === 'remixnsid' || c.name === 'remixdsid') &&
         c.value &&
         c.value !== 'DELETED' &&
         c.value.length > 10
@@ -496,8 +496,7 @@ function openChallengePopupWindow(challengeUrl) {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      spellcheck: false,
-      webgl: false
+      spellcheck: false
     }
   });
 
@@ -585,8 +584,7 @@ async function createMainWindow() {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: false,
-      backgroundThrottling: true,
-      webgl: false
+      backgroundThrottling: true
     }
   });
 
@@ -618,8 +616,7 @@ async function createMainWindow() {
             webPreferences: {
               nodeIntegration: false,
               contextIsolation: true,
-              sandbox: true,
-              webgl: false
+              sandbox: true
             }
           }
         };
@@ -633,13 +630,30 @@ async function createMainWindow() {
     return { action: 'deny' };
   });
 
-  mainWindow.webContents.on('will-navigate', async (event, url) => {
-    const inMusicSession = isMusicSessionUrl(mainWindow.webContents.getURL());
-    const authed = await checkVkAuthenticated();
-    const decision = navGuard.evaluateUrl(url, authed, { inMusicSession });
+  // СИНХРОННЫЙ перехват навигации (event.preventDefault в Electron работает ТОЛЬКО синхронно до любых await!):
+  // 1) Пока пользователь еще НЕ вошел в музыкальный раздел (!inMusicSession), пропускаем ВСЕ редиректы входа
+  //    (id.vk.ru -> login.vk.ru -> vk.ru/feed), чтобы браузер гарантированно принял HTTP-заголовки Set-Cookie!
+  // 2) Когда пользователь УЖЕ слушает музыку (inMusicSession === true), синхронно перехватываем проверки «Вы не робот»
+  //    во всплывающее окно и блокируем уход в ленту/мессенджер!
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const currentUrl = mainWindow.webContents.getURL();
+    const inMusicSession = isMusicSessionUrl(currentUrl);
+
+    if (!inMusicSession) {
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+          event.preventDefault();
+        }
+      } catch (_) {
+        event.preventDefault();
+      }
+      return;
+    }
+
+    const decision = navGuard.evaluateUrl(url, true, { inMusicSession: true });
     if (navGuard.knownUserId) saveAppState({ userId: navGuard.knownUserId });
 
-    // Перехватываем любые проверки «Вы не робот» в отдельное всплывающее окно, не выкидывая пользователя из плеера!
     if (decision.action === 'challenge-popup') {
       event.preventDefault();
       openChallengePopupWindow(decision.target);
@@ -651,38 +665,57 @@ async function createMainWindow() {
       return;
     }
 
-    if (decision.action === 'redirect-music' || decision.action === 'redirect-login') {
+    if (decision.action === 'redirect-music') {
       event.preventDefault();
       mainWindow.webContents.loadURL(decision.target);
     }
   });
 
-  mainWindow.webContents.on('did-redirect-navigation', (_event, url, _isInPlace, isMainFrame) => {
-    if (!isMainFrame) return;
-    if (isChallengeUrl(url)) {
-      openChallengePopupWindow(url);
-    }
-  });
+  // Обработка ЗАВЕРШИВШИХСЯ переходов (когда все куки входа Set-Cookie от ВК уже получены и записаны в сессию!):
+  // Как только вход через QR / VK ID завершился и ВК перенаправил на /feed или /, мгновенно открываем личную Музыку!
+  const handlePostAuthLanding = async (url) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const uidFromUrl = navGuard.extractUserIdFromUrl(url);
+    if (uidFromUrl) saveAppState({ userId: uidFromUrl });
+    scheduleCookieFlush();
 
-  mainWindow.webContents.on('did-navigate-in-page', async (_event, url, isMainFrame) => {
+    if (isChallengeUrl(url) || isMusicSessionUrl(url)) return;
+
+    try {
+      const parsed = new URL(url);
+      const host = parsed.hostname.toLowerCase();
+      if (!VK_SOCIAL_HOSTS.has(host)) return;
+
+      const authed = await checkVkAuthenticated();
+      if (!authed) return;
+
+      // Пытаемся сразу считать числовой ID пользователя из window.vk.id на странице ВК после входа
+      if (!navGuard.knownUserId) {
+        try {
+          const pageVkId = await mainWindow.webContents.executeJavaScript(
+            '(window.vk && window.vk.id && Number(window.vk.id) > 0) ? String(window.vk.id) : ""'
+          );
+          if (pageVkId && navGuard.setKnownUserId(pageVkId)) {
+            saveAppState({ userId: pageVkId });
+          }
+        } catch (_) {}
+      }
+
+      await flushVkCookiesNow();
+      const targetMusicUrl = navGuard.getMusicHomeUrl();
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL() !== targetMusicUrl) {
+        mainWindow.webContents.loadURL(targetMusicUrl);
+      }
+    } catch (_) {}
+  };
+
+  mainWindow.webContents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
     if (!isMainFrame) return;
-    const inMusicSession = isMusicSessionUrl(mainWindow.webContents.getURL());
-    const authed = await checkVkAuthenticated();
-    const decision = navGuard.evaluateUrl(url, authed, { inMusicSession });
-    if (navGuard.knownUserId) saveAppState({ userId: navGuard.knownUserId });
-    if (decision.action === 'challenge-popup') {
-      openChallengePopupWindow(decision.target);
-      return;
-    }
-    if (decision.action === 'redirect-music' || decision.action === 'redirect-login') {
-      mainWindow.webContents.loadURL(decision.target);
-    }
+    handlePostAuthLanding(url);
   });
 
   mainWindow.webContents.on('did-navigate', (_event, url) => {
-    const uid = navGuard.extractUserIdFromUrl(url);
-    if (uid) saveAppState({ userId: uid });
-    scheduleCookieFlush();
+    handlePostAuthLanding(url);
   });
 
   if (!IS_SMOKE_TEST) {

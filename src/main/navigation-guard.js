@@ -187,10 +187,13 @@ class NavigationGuard {
     const pathname = parsed.pathname || '/';
     const lowerPath = pathname.toLowerCase();
 
-    // ВАЖНО: проверяем антибот-проверки (/challenge.html, id.vk.ru/not_robot_captcha, /captcha) ДО isAuthHost!
-    // Иначе редирект на id.vk.ru/not_robot_captcha уводил бы главное окно с музыки на экран входа!
+    // Всплывающее окно проверки «Вы не робот» открываем ТОЛЬКО тогда, когда пользователь УЖЕ находится в музыкальном плеере (inMusicSession === true)!
+    // Во время первичного входа в аккаунт (inMusicSession === false) проверка спокойно открывается прямо внутри главного окна (без двойных окон!).
     if (isChallengeUrl(rawUrl)) {
-      return { action: 'challenge-popup', target: rawUrl };
+      if (inMusicSession) {
+        return { action: 'challenge-popup', target: rawUrl };
+      }
+      return { action: 'allow', mode: 'challenge' };
     }
 
     if (isAuthHost(host)) {

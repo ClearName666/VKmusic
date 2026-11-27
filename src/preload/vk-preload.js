@@ -54,12 +54,14 @@ function isChallengeUrl(rawUrl) {
   }
 }
 
-function isAuthPageUrl(rawUrl) {
+// Внешние страницы авторизации VK ID (id.vk.ru, login.vk.ru, oauth.vk.ru и др.) УЖЕ имеют минималистичный дизайн без ленты и рекламы.
+// На них КАТЕГОРИЧЕСКИ НЕЛЬЗЯ инжектировать скрывающий CSS (у id.vk.ru корневой контейнер называется Footer_pageWrapper__*,
+// поэтому любые широкие селекторы по классам скрывали бы всю карточку входа в серый экран!).
+function isStandaloneVkIdUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
     const h = u.hostname.toLowerCase();
-    const p = u.pathname.toLowerCase();
-    if (
+    return (
       h.includes('id.vk.') ||
       h.includes('login.vk.') ||
       h.includes('oauth.vk.') ||
@@ -71,26 +73,37 @@ function isAuthPageUrl(rawUrl) {
       h.endsWith('.mail.ru') ||
       h.endsWith('.ok.ru') ||
       h.endsWith('.gosuslugi.ru')
-    ) {
-      return true;
-    }
-    if (
-      p === '/' ||
-      p.startsWith('/login') ||
-      p.startsWith('/al_login') ||
-      p.startsWith('/join') ||
-      p.startsWith('/restore') ||
-      p.startsWith('/auth')
-    ) {
-      return true;
-    }
-    return false;
+    );
   } catch (_) {
     return false;
   }
 }
 
-const AUTH_CLEAN_CSS = `
+// Страница входа непосредственно на домене vk.ru/login (где есть левая промо-колонка мобильного приложения)
+function isVkSiteLoginPageUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const h = u.hostname.toLowerCase();
+    const p = u.pathname.toLowerCase();
+    if (isStandaloneVkIdUrl(rawUrl)) return false;
+    if (h !== 'vk.ru' && h !== 'www.vk.ru' && h !== 'vk.com' && h !== 'www.vk.com') return false;
+    return (
+      p === '/' ||
+      p === '/index.php' ||
+      p.startsWith('/login') ||
+      p.startsWith('/al_login') ||
+      p.startsWith('/join') ||
+      p.startsWith('/restore') ||
+      p.startsWith('/auth')
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+// Точечный безопасный CSS ТОЛЬКО для старой обертки vk.ru/login (строго по точным ID, БЕЗ опасных wildcard-селекторов [class*=...],
+// чтобы ни один компонент VK ID Web SDK / QR / подтверждения входа никогда не перекрывался!)
+const VK_SITE_LOGIN_CLEAN_CSS = `
   html, body {
     background: #000000 !important;
     background-color: #000000 !important;
@@ -98,64 +111,33 @@ const AUTH_CLEAN_CSS = `
     overflow-x: hidden !important;
   }
   #page_header_cont,
-  [class*="TopNavigation"],
   #side_bar,
-  #layout_sidebar,
   #index_lcolumn,
   .LoginMobilePromo,
-  [class*="LoginMobilePromo"],
-  [class*="MobilePromo"],
-  .JoinForm,
-  [class*="JoinForm"],
-  [class*="VkIdForm__signUp"],
-  [class*="SignUp"],
-  a[href*="/join"],
   #footer_wrap,
-  .footer_wrap,
   #bottom_nav,
-  footer,
-  [class*="Footer"],
   #stl_left,
   #stl_bg,
   #ads_left,
   #ads_wrapper {
     display: none !important;
-    visibility: hidden !important;
-    width: 0 !important;
-    height: 0 !important;
-    overflow: hidden !important;
-    pointer-events: none !important;
   }
   #page_wrap,
   #page_layout,
   #page_body,
-  #content,
-  .IndexPageContent,
-  [class*="IndexPage"] {
-    display: flex !important;
-    flex-direction: column !important;
-    align-items: center !important;
-    justify-content: center !important;
+  #content {
     width: 100% !important;
     max-width: 100% !important;
-    min-height: calc(100vh - 40px) !important;
     margin: 0 auto !important;
-    padding: 24px 16px !important;
-    background: #000000 !important;
+    padding-top: 40px !important;
+    background: transparent !important;
     box-sizing: border-box !important;
   }
   #index_rcolumn {
     float: none !important;
     width: 100% !important;
-    max-width: 400px !important;
-    margin: 0 auto !important;
-  }
-  .VkIdForm,
-  #index_login {
-    background: #0c0c10 !important;
-    border: 1px solid rgba(255, 255, 255, 0.1) !important;
-    border-radius: 20px !important;
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.9) !important;
+    max-width: 420px !important;
+    margin: 24px auto !important;
   }
 `;
 
@@ -1097,86 +1079,56 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
 
 const assets = ipcRenderer.sendSync('get-vk-assets-sync') || {};
 
+function mountMinimalDragTitlebar(titleText) {
+  if (document.getElementById('vkm-auth-titlebar')) return;
+  const host = document.createElement('div');
+  host.id = 'vkm-auth-titlebar';
+  const sr = host.attachShadow({ mode: 'open' });
+  sr.innerHTML = `
+    <style>
+      .bar {
+        position: fixed; top: 0; left: 0; right: 0; height: 34px;
+        background: rgba(0, 0, 0, 0.88); border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 0 6px 0 14px; z-index: 2147483647; -webkit-app-region: drag;
+        font-family: 'Segoe UI', system-ui, sans-serif; color: #fff; user-select: none;
+      }
+      .title { font-size: 12.5px; font-weight: 600; color: #f4f4f6; }
+      .btns { display: flex; gap: 2px; -webkit-app-region: no-drag; }
+      button {
+        width: 34px; height: 26px; border: none; border-radius: 6px;
+        background: transparent; color: #9a9aa6; cursor: pointer; font-size: 13px;
+      }
+      button:hover { color: #ffffff; background: #1c1c24; }
+      button.cl:hover { background: #e11d48; color: #fff; }
+    </style>
+    <div class="bar">
+      <span class="title">${titleText}</span>
+      <div class="btns">
+        <button id="a-min" title="Свернуть">—</button>
+        <button id="a-cl" class="cl" title="Свернуть в трей">✕</button>
+      </div>
+    </div>
+  `;
+  document.documentElement.appendChild(host);
+  sr.getElementById('a-min').addEventListener('click', () => ipcRenderer.send('window-control', 'minimize'));
+  sr.getElementById('a-cl').addEventListener('click', () => ipcRenderer.send('window-control', 'hide-to-tray'));
+}
+
 if (isChallengeUrl(window.location.href)) {
+  // На странице проверки «Вы не робот» НИЧЕГО не скрываем и не блокируем — только рисуем тонкую шапку окна
   window.addEventListener('DOMContentLoaded', () => {
-    const host = document.createElement('div');
-    const sr = host.attachShadow({ mode: 'open' });
-    sr.innerHTML = `
-      <style>
-        .bar { position:fixed;top:0;left:0;right:0;height:34px;background:#000;display:flex;align-items:center;justify-content:space-between;padding:0 8px 0 14px;z-index:2147483647;-webkit-app-region:drag;font-family:'Segoe UI',sans-serif;color:#fff; }
-        button { width:32px;height:26px;border:none;border-radius:6px;background:transparent;color:#aaa;cursor:pointer;-webkit-app-region:no-drag; }
-        button:hover { background:#e11d48;color:#fff; }
-      </style>
-      <div class="bar"><span style="font-size:12.5px;font-weight:600">VK Музыка</span><button id="c-q">✕</button></div>
-    `;
-    document.documentElement.appendChild(host);
-    sr.getElementById('c-q').addEventListener('click', () => ipcRenderer.send('window-control', 'hide-to-tray'));
+    mountMinimalDragTitlebar('VK Музыка — Подтверждение безопасности');
   });
-} else if (isAuthPageUrl(window.location.href)) {
-  webFrame.insertCSS(AUTH_CLEAN_CSS);
-
-  let autoSwitchedToQr = false;
-  function trySwitchToQrOnce() {
-    if (autoSwitchedToQr) return;
-    const existingQrSvg = Array.from(document.querySelectorAll('svg, canvas, img')).some((el) => {
-      const r = el.getBoundingClientRect();
-      const cls = String(el.className?.baseVal ?? el.className ?? '') + ' ' + (el.alt || '');
-      return r.width >= 110 && r.height >= 110 && /qr/i.test(cls + ' ' + (el.parentElement?.className || ''));
-    });
-    if (existingQrSvg) {
-      autoSwitchedToQr = true;
-      return;
-    }
-
-    const candidates = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], a'));
-    const qrBtn = candidates.find((el) => {
-      const txt = (el.textContent || el.getAttribute('aria-label') || '').trim();
-      return /qr[-\s]?код/i.test(txt) || /по qr/i.test(txt);
-    });
-    if (qrBtn) {
-      autoSwitchedToQr = true;
-      qrBtn.click();
-    }
-  }
-
+} else if (isStandaloneVkIdUrl(window.location.href)) {
+  // На id.vk.ru / login.vk.ru / oauth.vk.ru НЕ применяем НИКАКОГО CSS к DOM страницы, чтобы форма входа/подтверждения работала на 100%!
   window.addEventListener('DOMContentLoaded', () => {
-    if (!document.getElementById('vkm-auth-titlebar')) {
-      const host = document.createElement('div');
-      host.id = 'vkm-auth-titlebar';
-      const sr = host.attachShadow({ mode: 'open' });
-      sr.innerHTML = `
-        <style>
-          .bar {
-            position: fixed; top: 0; left: 0; right: 0; height: 36px;
-            background: #000000; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-            display: flex; align-items: center; justify-content: space-between;
-            padding: 0 6px 0 14px; z-index: 2147483647; -webkit-app-region: drag;
-            font-family: 'Segoe UI', system-ui, sans-serif; color: #fff; user-select: none;
-          }
-          .title { font-size: 13px; font-weight: 600; color: #f4f4f6; }
-          .btns { display: flex; gap: 2px; -webkit-app-region: no-drag; }
-          button {
-            width: 34px; height: 28px; border: none; border-radius: 6px;
-            background: transparent; color: #8e8e98; cursor: pointer; font-size: 13px;
-          }
-          button:hover { color: #ffffff; background: #18181f; }
-          button.cl:hover { background: #e11d48; color: #fff; }
-        </style>
-        <div class="bar">
-          <span class="title">VK Музыка — Вход по QR-коду</span>
-          <div class="btns">
-            <button id="a-min" title="Свернуть">—</button>
-            <button id="a-cl" class="cl" title="Свернуть в трей">✕</button>
-          </div>
-        </div>
-      `;
-      document.documentElement.appendChild(host);
-      sr.getElementById('a-min').addEventListener('click', () => ipcRenderer.send('window-control', 'minimize'));
-      sr.getElementById('a-cl').addEventListener('click', () => ipcRenderer.send('window-control', 'hide-to-tray'));
-    }
-
-    setTimeout(trySwitchToQrOnce, 350);
-    setTimeout(trySwitchToQrOnce, 1100);
+    mountMinimalDragTitlebar('VK Музыка — Авторизация VK ID');
+  });
+} else if (isVkSiteLoginPageUrl(window.location.href)) {
+  webFrame.insertCSS(VK_SITE_LOGIN_CLEAN_CSS);
+  window.addEventListener('DOMContentLoaded', () => {
+    mountMinimalDragTitlebar('VK Музыка — Вход в аккаунт');
   });
 } else {
   if (assets.vkCleanCss) {

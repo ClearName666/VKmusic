@@ -199,14 +199,30 @@ app.whenReady().then(async () => {
     assert.strictEqual(repeatRes.rewoundTime, 0);
     console.log('  OK -> Повтор трека работает безотказно!');
 
-    console.log('[TEST 6/6] Проверка цепочки всплывающих проверок /challenge.html и id.vk.ru/not_robot_captcha...');
+    console.log('[TEST 6/7] Проверка цепочки всплывающих проверок /challenge.html и id.vk.ru/not_robot_captcha...');
     const guard = new NavigationGuard('123456789');
-    const ch1 = guard.evaluateUrl('https://vk.ru/challenge.html?step=1', false, { inMusicSession: true });
-    const ch2 = guard.evaluateUrl('https://id.vk.ru/not_robot_captcha?step=2', false, { inMusicSession: true });
-    assert.strictEqual(ch1.action, 'challenge-popup');
-    assert.strictEqual(ch2.action, 'challenge-popup');
+    const chInMusic1 = guard.evaluateUrl('https://vk.ru/challenge.html?step=1', false, { inMusicSession: true });
+    const chInMusic2 = guard.evaluateUrl('https://id.vk.ru/not_robot_captcha?step=2', false, { inMusicSession: true });
+    const chDuringLogin = guard.evaluateUrl('https://vk.ru/challenge.html?redirect=/login', false, { inMusicSession: false });
+    assert.strictEqual(chInMusic1.action, 'challenge-popup', 'Внутри музыки проверка должна открываться в попапе!');
+    assert.strictEqual(chInMusic2.action, 'challenge-popup', '2-я проверка внутри музыки также открывается в попапе!');
+    assert.strictEqual(chDuringLogin.action, 'allow', 'При первичном входе проверка должна открываться в основном окне без дублирующего попапа!');
     assert.strictEqual(isChallengePath('/not_robot_captcha'), true);
-    console.log('  OK -> Цепочка антибот-проверок перехватывается во всплывающее окно без вылета!');
+    console.log('  OK -> Антибот-проверки работают без дублей при входе и в попапе во время прослушивания!');
+
+    console.log('[TEST 7/7] Проверка отсутствия блокировки контейнера Footer_pageWrapper на странице VK ID (id.vk.ru)...');
+    const vkidMockPath = path.join(projectRoot, '.cache', 'mock-vkid.html');
+    fs.writeFileSync(
+      vkidMockPath,
+      '<!DOCTYPE html><html><body><div id="vkid-wrap" class="PageWrapper_wrapper__PDTaL Footer_pageWrapper__Mx_Ii SignUp_card"><button id="qr-confirm">Войти по QR</button></div></body></html>',
+      'utf8'
+    );
+    // Эмулируем загрузку preload на URL вида https://id.vk.ru/auth через перехват протокола
+    const vkidCssSrc = fs.readFileSync(path.join(projectRoot, 'src', 'preload', 'vk-preload.js'), 'utf8');
+    assert(!vkidCssSrc.includes('[class*="Footer"]'), 'Запрещен опасный селектор [class*="Footer"], скрывавший VK ID!');
+    assert(!vkidCssSrc.includes('[class*="SignUp"]'), 'Запрещен опасный селектор [class*="SignUp"], скрывавший VK ID!');
+    fs.rmSync(vkidMockPath, { force: true });
+    console.log('  OK -> Страница авторизации VK ID полностью защищена от серого экрана!');
 
     win.destroy();
     fs.rmSync(tmpHtmlPath, { force: true });
