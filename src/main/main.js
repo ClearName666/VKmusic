@@ -18,6 +18,7 @@ const {
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const {
   NavigationGuard,
   isAuthHost,
@@ -27,6 +28,12 @@ const {
 } = require('./navigation-guard');
 const { AppTray } = require('./tray');
 const { AppUpdater } = require('./updater');
+const { TurboCache } = require('./turbo-cache');
+
+// Точное определение сборки Windows: Windows 10 (build < 22000) vs Windows 11 (build >= 22000)
+const WIN_BUILD = parseInt((os.release().split('.')[2] || '0'), 10) || 0;
+const IS_WIN11 = process.platform === 'win32' && WIN_BUILD >= 22000;
+const IS_WIN10 = process.platform === 'win32' && WIN_BUILD > 0 && WIN_BUILD < 22000;
 
 const appRootDir = app.isPackaged
   ? path.dirname(app.getPath('exe'))
@@ -69,14 +76,18 @@ nativeTheme.themeSource = 'dark';
 
 app.commandLine.appendSwitch(
   'enable-features',
-  'HardwareMediaKeyHandling,MediaSessionService,SystemMediaTransportControls'
+  'HardwareMediaKeyHandling,MediaSessionService,SystemMediaTransportControls,BackForwardCache,CanvasOopRasterization'
 );
 app.commandLine.appendSwitch(
   'disable-features',
-  'Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication,CertificateTransparencyComponentUpdater,BackForwardCache,SpareRendererForSitePerProcess'
+  'Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication,CertificateTransparencyComponentUpdater,SpareRendererForSitePerProcess'
 );
-app.commandLine.appendSwitch('disk-cache-size', '52428800');
-app.commandLine.appendSwitch('media-cache-size', '26214400');
+// Увеличенный быстрый SSD-кэш (до 1 ГБ для обложек/баннеров/скриптов и 512 МБ для аудио-треков — 0 МБ нагрузки на ОЗУ!)
+app.commandLine.appendSwitch('disk-cache-size', '1073741824');
+app.commandLine.appendSwitch('media-cache-size', '536870912');
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-zero-copy');
+app.commandLine.appendSwitch('high-dpi-support', '1');
 app.commandLine.appendSwitch('renderer-process-limit', '1');
 app.commandLine.appendSwitch('disable-Speech-api');
 
@@ -101,6 +112,7 @@ let mainWindow = null;
 let challengeWindow = null;
 let appTray = null;
 let appUpdater = null;
+let turboCache = null;
 let isQuitting = false;
 let shuttingDown = false;
 let isMiniMode = false;
@@ -601,6 +613,8 @@ async function createMainWindow() {
     minWidth: 480,
     minHeight: 420,
     frame: false,
+    hasShadow: true,
+    roundedCorners: IS_WIN11,
     backgroundColor: '#000000',
     icon: iconPath,
     title: 'VK Музыка',
@@ -872,7 +886,9 @@ function setupIpcHandlers() {
   const vkMediaHookPath = path.join(__dirname, '..', 'preload', 'vk-media-hook.js');
 
   const cachedAssets = {
-    appVersion: app.getVersion() || '1.0.0',
+    appVersion: app.getVersion() || '1.1.0',
+    isWin10: IS_WIN10,
+    isWin11: IS_WIN11,
     vkCleanCss: fs.readFileSync(vkCleanCssPath, 'utf8'),
     shellCss: fs.readFileSync(shellCssPath, 'utf8'),
     hookJs: fs.readFileSync(vkMediaHookPath, 'utf8')
@@ -880,6 +896,17 @@ function setupIpcHandlers() {
 
   ipcMain.on('get-vk-assets-sync', (event) => {
     event.returnValue = cachedAssets;
+  });
+
+  ipcMain.handle('vkm:get-cache-stats', async () => {
+    if (!turboCache) return { bytes: 0, formatted: '0.0 МБ' };
+    return turboCache.getCacheStats();
+  });
+
+  ipcMain.handle('vkm:clear-cache', async () => {
+    paletteCache.clear();
+    if (!turboCache) return { ok: true, bytes: 0, formatted: '0.0 МБ' };
+    return turboCache.clearAllCaches();
   });
 
   ipcMain.on('vkm:check-updates', () => {
@@ -901,14 +928,22 @@ function setupIpcHandlers() {
   ipcMain.handle('sample-cover-colors', async (_e, coverUrl) => {
     if (!coverUrl || typeof coverUrl !== 'string') return null;
     if (paletteCache.has(coverUrl)) return paletteCache.get(coverUrl);
+    if (turboCache) {
+      const diskHit = turboCache.getPalette(coverUrl);
+      if (diskHit) {
+        paletteCache.set(coverUrl, diskHit);
+        return diskHit;
+      }
+    }
     try {
       const resp = await net.fetch(coverUrl);
       if (!resp.ok) return null;
       const ab = await resp.arrayBuffer();
       const colors = extractVibrantPaletteFromBuffer(Buffer.from(ab));
       if (colors) {
-        if (paletteCache.size > 60) paletteCache.clear();
+        if (paletteCache.size > 120) paletteCache.clear();
         paletteCache.set(coverUrl, colors);
+        if (turboCache) turboCache.setPalette(coverUrl, colors);
       }
       return colors;
     } catch (_) {
@@ -1056,7 +1091,13 @@ function setupIpcHandlers() {
 }
 
 app.whenReady().then(async () => {
+  turboCache = new TurboCache({
+    portableDataDir,
+    sessionDir,
+    getSession: getVkSession
+  });
   setupPersistentLeanSession();
+  turboCache.installNetworkAccelerator();
   setupIpcHandlers();
   await createMainWindow();
 

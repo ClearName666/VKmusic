@@ -576,6 +576,151 @@ svg {
   border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 
+.sp-cache-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.sp-cache-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sp-cache-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #f4f4f6;
+}
+
+.sp-cache-sub {
+  font-size: 10.5px;
+  color: #8e8e9e;
+}
+
+.sp-cache-size {
+  color: #b49cff;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-clear-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(244, 63, 94, 0.35);
+  background: rgba(244, 63, 94, 0.12);
+  color: #fda4af;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.sp-clear-btn:hover {
+  background: #e11d48;
+  border-color: #e11d48;
+  color: #ffffff;
+}
+
+.sp-clear-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Вшитая мгновенная шторка интерфейса приложения (#000000 + нативные скелетон-карточки):
+   Полностью перекрывает область загрузки ВК до тех пор, пока все стили и карточки не готовы (0% мельканий сайта!) */
+.content-curtain {
+  position: fixed;
+  top: 46px;
+  left: 220px;
+  right: 0;
+  bottom: 92px;
+  background: #000000;
+  z-index: 2147483635;
+  padding: 20px clamp(14px, 2vw, 28px);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  opacity: 1;
+  transition: opacity 0.18s ease;
+  pointer-events: auto;
+}
+
+.content-curtain.settled {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sk-hero {
+  height: 186px;
+  border-radius: 16px;
+  background: linear-gradient(110deg, #0b0b10 25%, #13131d 50%, #0b0b10 75%);
+  background-size: 200% 100%;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  animation: sk-shimmer 1.3s ease-in-out infinite;
+}
+
+.sk-list {
+  flex: 1;
+  border-radius: 16px;
+  background: #09090d;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 18px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px 20px;
+  align-content: start;
+}
+
+.sk-row {
+  height: 52px;
+  border-radius: 10px;
+  background: linear-gradient(110deg, #0f0f16 25%, #171722 50%, #0f0f16 75%);
+  background-size: 200% 100%;
+  animation: sk-shimmer 1.3s ease-in-out infinite;
+}
+
+@keyframes sk-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+@media (max-width: 1020px) {
+  .content-curtain { left: 66px; }
+}
+@media (max-width: 680px) {
+  .content-curtain { left: 0; bottom: 84px; }
+  .sk-list { grid-template-columns: 1fr; }
+}
+
+.shell.mini .content-curtain {
+  display: none !important;
+}
+
+/* Специальная оптимизация для Windows 10 (четкая рамка безрамочного окна + отключение тяжелого D3D11 blur-readback) */
+.shell.win10::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  pointer-events: none;
+  z-index: 2147483647;
+}
+
+.shell.win10 .challenge-backdrop {
+  backdrop-filter: none !important;
+  background: rgba(6, 6, 10, 0.92) !important;
+}
+
 .sp-ver {
   font-size: 11px;
   color: #8e8e9c;

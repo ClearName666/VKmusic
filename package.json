@@ -1,7 +1,7 @@
 {
   "name": "vk-music-desktop",
   "productName": "VK Музыка",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Современный отдельный десктопный плеер VK Музыки и Подкастов для Windows 10/11 на базе Chromium без лишних разделов соцсети",
   "main": "src/main/main.js",
   "author": "ClearName666",

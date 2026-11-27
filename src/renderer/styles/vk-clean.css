@@ -42,9 +42,14 @@ html {
   color-scheme: dark !important;
 }
 
-html:not(.vkm-shell-ready) body > *:not(#vkm-neon-shell):not(#vkm-ambient-bg) {
+html:not(.vkm-content-settled) body > *:not(#vkm-neon-shell):not(#vkm-ambient-bg) {
   opacity: 0 !important;
   pointer-events: none !important;
+}
+
+html.vkm-content-settled #page_wrap,
+html.vkm-content-settled #spa_root {
+  transition: opacity 0.16s ease !important;
 }
 
 /* Убираем кнопку «Перенос из других сервисов» сразу при парсинге */

@@ -12,20 +12,34 @@ const path = require('path');
 const fs = require('fs');
 const { NavigationGuard, isChallengePath } = require('../src/main/navigation-guard');
 const { compareSemver, normalizeVersion } = require('../src/main/updater');
+const { TurboCache, formatBytesRu } = require('../src/main/turbo-cache');
 
 const projectRoot = path.resolve(__dirname, '..');
-app.setPath('userData', path.join(projectRoot, '.cache', 'test-userdata'));
+const testUdDir = path.join(projectRoot, '.cache', 'test-userdata');
+app.setPath('userData', testUdDir);
 
 app.whenReady().then(async () => {
   try {
+    const tc = new TurboCache({
+      portableDataDir: testUdDir,
+      sessionDir: path.join(testUdDir, 'session'),
+      getSession: () => null
+    });
+    tc.setPalette('https://example.com/cov.jpg', [[100, 50, 200], [10, 180, 250], [255, 40, 120]]);
+    fs.writeFileSync(path.join(testUdDir, 'turbo-cache', 'dummy.bin'), Buffer.alloc(512 * 1024, 7));
+
     const cachedAssets = {
-      appVersion: '1.0.0',
+      appVersion: '1.1.0',
+      isWin10: true,
+      isWin11: false,
       vkCleanCss: fs.readFileSync(path.join(projectRoot, 'src', 'renderer', 'styles', 'vk-clean.css'), 'utf8'),
       shellCss: fs.readFileSync(path.join(projectRoot, 'src', 'renderer', 'styles', 'shell.css'), 'utf8'),
       hookJs: fs.readFileSync(path.join(projectRoot, 'src', 'preload', 'vk-media-hook.js'), 'utf8')
     };
     ipcMain.on('get-vk-assets-sync', (e) => { e.returnValue = cachedAssets; });
     ipcMain.handle('sample-cover-colors', () => [[138, 56, 255], [0, 185, 255], [255, 42, 138]]);
+    ipcMain.handle('vkm:get-cache-stats', () => tc.getCacheStats());
+    ipcMain.handle('vkm:clear-cache', () => tc.clearAllCaches());
 
     const mockVkHtml = `<!DOCTYPE html>
     <html><head><meta charset="utf-8"></head><body>
@@ -223,6 +237,30 @@ app.whenReady().then(async () => {
     assert(!vkidCssSrc.includes('[class*="SignUp"]'), 'Запрещен опасный селектор [class*="SignUp"], скрывавший VK ID!');
     fs.rmSync(vkidMockPath, { force: true });
     console.log('  OK -> Страница авторизации VK ID полностью защищена от серого экрана!');
+
+    console.log('[TEST 8/8] Проверка системы TurboCache (отображение объема кэша в настройках, очистка в 1 клик, шторка без вспышек и режим Win10)...');
+    assert.strictEqual(formatBytesRu(15 * 1024 * 1024), '15.0 МБ');
+    const cacheAndWin10 = await win.webContents.executeJavaScript(`
+      (async () => {
+        const sr = document.getElementById('vkm-neon-shell').shadowRoot;
+        const hasWin10Class = sr.querySelector('.shell').classList.contains('win10');
+        const curtainSettled = sr.getElementById('content-curtain').classList.contains('settled');
+        sr.getElementById('w-settings').click();
+        await new Promise(r => setTimeout(r, 120));
+        const beforeSize = sr.getElementById('sp-cache-val').textContent;
+        sr.getElementById('sp-clear-cache').click();
+        await new Promise(r => setTimeout(r, 150));
+        const afterSize = sr.getElementById('sp-cache-val').textContent;
+        return { hasWin10Class, curtainSettled, beforeSize, afterSize };
+      })()
+    `);
+    assert.strictEqual(cacheAndWin10.hasWin10Class, true, 'Должен применяться режим оптимизации Windows 10!');
+    assert.strictEqual(cacheAndWin10.curtainSettled, true, 'Вшитая шторка должна плавно открываться после готовности стилей!');
+    const beforeNum = parseFloat(cacheAndWin10.beforeSize);
+    const afterNum = parseFloat(cacheAndWin10.afterSize);
+    assert(beforeNum >= 0.5, 'Объем кэша должен учитывать файлы кэша (>= 0.5 МБ), получено: ' + cacheAndWin10.beforeSize);
+    assert(afterNum < beforeNum, 'Кнопка Очистить должна освобождать кэш (' + cacheAndWin10.beforeSize + ' -> ' + cacheAndWin10.afterSize + ')!');
+    console.log('  OK -> TurboCache (' + cacheAndWin10.beforeSize + ' -> ' + cacheAndWin10.afterSize + '), анти-флеш шторка и оптимизация Win10 проверены!');
 
     win.destroy();
     fs.rmSync(tmpHtmlPath, { force: true });

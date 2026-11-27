@@ -323,8 +323,16 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
   ];
 
   const root = document.createElement('div');
-  root.className = 'shell';
+  root.className = 'shell' + (bridge.isWin10 ? ' win10' : '');
   root.innerHTML = `
+    <div class="content-curtain" id="content-curtain">
+      <div class="sk-hero"></div>
+      <div class="sk-list">
+        <div class="sk-row"></div><div class="sk-row"></div>
+        <div class="sk-row"></div><div class="sk-row"></div>
+        <div class="sk-row"></div><div class="sk-row"></div>
+      </div>
+    </div>
     <header class="titlebar">
       <div class="tb-left">
         <div class="brand">
@@ -385,6 +393,14 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
           <span id="aura-val">68%</span>
         </div>
         <input type="range" class="sp-range" id="aura-range" min="10" max="100" value="68" />
+      </div>
+
+      <div class="sp-cache-box">
+        <div class="sp-cache-info">
+          <span class="sp-cache-title">Турбо-кэш: <span class="sp-cache-size" id="sp-cache-val">...</span></span>
+          <span class="sp-cache-sub">Треки, обложки, баннеры и ускорение ВК</span>
+        </div>
+        <button class="sp-clear-btn" id="sp-clear-cache" type="button">Очистить</button>
       </div>
 
       <div class="sp-note">
@@ -531,6 +547,9 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     coverA: $('p-cover-a'),
     coverB: $('p-cover-b'),
     ph: $('p-ph'),
+    curtain: $('content-curtain'),
+    spCacheVal: $('sp-cache-val'),
+    spClearCache: $('sp-clear-cache'),
     spVerLabel: $('sp-ver-label'),
     spCheckUpd: $('sp-check-upd'),
     updBanner: $('update-banner'),
@@ -877,15 +896,42 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     if (sec !== 'podcasts' && sec !== 'search') setSubbarChips(null);
   }
 
+  const refreshCacheSizeUI = async () => {
+    if (!bridge.getCacheStats) return;
+    try {
+      const st = await bridge.getCacheStats();
+      if (st && st.formatted) els.spCacheVal.textContent = st.formatted;
+    } catch (_) {}
+  };
+
   const toggleSettingsPop = () => {
-    const open = els.settingsPop.classList.toggle('hidden');
-    els.wSettings.classList.toggle('active', !open);
+    const hiddenNow = els.settingsPop.classList.toggle('hidden');
+    els.wSettings.classList.toggle('active', !hiddenNow);
+    if (!hiddenNow) {
+      refreshCacheSizeUI();
+    }
   };
   els.wSettings.addEventListener('click', toggleSettingsPop);
   $('b-settings-side').addEventListener('click', toggleSettingsPop);
   $('sp-close').addEventListener('click', () => {
     els.settingsPop.classList.add('hidden');
     els.wSettings.classList.remove('active');
+  });
+
+  els.spClearCache.addEventListener('click', async () => {
+    if (!bridge.clearCache) return;
+    els.spClearCache.disabled = true;
+    els.spClearCache.textContent = 'Очистка...';
+    try {
+      const res = await bridge.clearCache();
+      els.spCacheVal.textContent = (res && res.formatted) || '0.0 МБ';
+      toast('Кэш треков и обложек очищен (аккаунт сохранен)');
+    } catch (_) {
+      toast('Не удалось очистить кэш');
+    } finally {
+      els.spClearCache.disabled = false;
+      els.spClearCache.textContent = 'Очистить';
+    }
   });
 
   $('opt-waves').addEventListener('click', () => {
@@ -1208,11 +1254,34 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     },
     setChallengeModalOpen(isOpen) {
       els.chBackdrop.classList.toggle('hidden', !isOpen);
+    },
+    setCurtainSettled(isSettled) {
+      if (!els.curtain) return;
+      if (!isSettled) {
+        els.curtain.style.transition = 'none';
+        els.curtain.classList.remove('settled');
+        void els.curtain.offsetWidth;
+        els.curtain.style.transition = '';
+      } else {
+        els.curtain.classList.add('settled');
+      }
     }
   };
 }
 
 const assets = ipcRenderer.sendSync('get-vk-assets-sync') || {};
+
+function arePageStylesheetsLoaded() {
+  try {
+    const links = document.querySelectorAll('link[rel="stylesheet"]');
+    for (const lnk of links) {
+      if (!lnk.sheet && !lnk.disabled) return false;
+    }
+    return true;
+  } catch (_) {
+    return true;
+  }
+}
 
 function runWhenRootReady(fn) {
   if (document.documentElement) {
@@ -1286,6 +1355,10 @@ function mountUnifiedStandaloneFrame(subtitleText, showTransitLoader = false) {
       position: fixed; inset: 46px 0 0 0; background: #000000;
       display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
       z-index: 2147483640; font-family: 'Segoe UI', system-ui, sans-serif; color: #f4f4f6;
+      opacity: 1; transition: opacity 0.16s ease;
+    }
+    .loader-wrap.settled {
+      opacity: 0; pointer-events: none;
     }
     .spin {
       width: 38px; height: 38px; border-radius: 50%;
@@ -1319,13 +1392,36 @@ function mountUnifiedStandaloneFrame(subtitleText, showTransitLoader = false) {
         <button id="a-cl" class="cl" title="Свернуть в трей">✕</button>
       </div>
     </div>
-    ${showTransitLoader ? '<div class="loader-wrap"><div class="spin"></div><div style="font-size:14px;font-weight:600;">Загружаем вашу медиатеку...</div></div>' : ''}
+    ${showTransitLoader ? '<div class="loader-wrap" id="a-curtain"><div class="spin"></div><div style="font-size:14px;font-weight:600;">Загружаем вашу медиатеку...</div></div>' : '<div class="loader-wrap" id="a-curtain"><div class="spin"></div></div>'}
   `;
   sr.appendChild(wrap);
   document.documentElement.appendChild(host);
   sr.getElementById('a-min').addEventListener('click', () => ipcRenderer.send('window-control', 'minimize'));
   sr.getElementById('a-max').addEventListener('click', () => ipcRenderer.send('window-control', 'maximize'));
   sr.getElementById('a-cl').addEventListener('click', () => ipcRenderer.send('window-control', 'hide-to-tray'));
+
+  if (!showTransitLoader) {
+    const aCurtain = sr.getElementById('a-curtain');
+    const liftAuthCurtain = () => {
+      if (aCurtain) aCurtain.classList.add('settled');
+    };
+    const checkAuthReady = () => {
+      if (document.readyState !== 'loading' && arePageStylesheetsLoaded()) {
+        setTimeout(liftAuthCurtain, 45);
+      } else {
+        setTimeout(liftAuthCurtain, 480);
+      }
+    };
+    if (document.readyState !== 'loading') checkAuthReady();
+    else window.addEventListener('DOMContentLoaded', checkAuthReady, { once: true });
+    window.addEventListener('load', liftAuthCurtain, { once: true });
+    window.addEventListener('beforeunload', () => {
+      if (aCurtain) {
+        aCurtain.style.transition = 'none';
+        aCurtain.classList.remove('settled');
+      }
+    });
+  }
 }
 
 const initialHref = window.location.href;
@@ -1884,15 +1980,10 @@ if (isChallengeUrl(initialHref)) {
   ipcRenderer.on('vkm:mini-mode', (_e, mini) => {
     if (shellController) shellController.setMiniMode(mini);
   });
-  // В трее НЕ скрываем DOM через display:none (чтобы экран никогда не залипал в черный), только останавливаем анимации!
+  // В трее НЕ очищаем кэш декодированных обложек/баннеров, чтобы возврат из трея и прокрутка были мгновенными (0 мс)!
   ipcRenderer.on('vkm:visibility', (_e, { hidden }) => {
     if (shellController) shellController.setBackgroundHidden(!!hidden);
     window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'visibility', hidden: !!hidden } }));
-    if (hidden) {
-      setTimeout(() => {
-        try { webFrame.clearCache(); } catch (_) {}
-      }, 250);
-    }
   });
 
   window.addEventListener(
@@ -1926,8 +2017,54 @@ if (isChallengeUrl(initialHref)) {
     true
   );
 
-  // Монтируем оболочку плеера МГНОВЕННО при появлении <html> (до DOMContentLoaded!),
-  // чтобы интерфейс сайта ВК никогда не мог вспыхнуть на экране при загрузке или обновлении страницы!
+  // Агрессивный прогрев всех картинок, обложек и баннеров плейлистов в локальный SSD-кэш (убирает задержку подгрузки при скролле!)
+  let warmupScheduled = false;
+  function eagerWarmupVkImages() {
+    if (warmupScheduled) return;
+    warmupScheduled = true;
+    setTimeout(() => {
+      warmupScheduled = false;
+      try {
+        const imgs = document.querySelectorAll('#spa_layout_content img');
+        for (const img of imgs) {
+          if (img.loading === 'lazy') img.loading = 'eager';
+          if (img.decoding !== 'async') img.decoding = 'async';
+        }
+      } catch (_) {}
+    }, 180);
+  }
+
+  let contentRevealDone = false;
+  function revealSettledMusicContent() {
+    if (contentRevealDone) return;
+    contentRevealDone = true;
+    document.documentElement.classList.add('vkm-content-settled');
+    if (shellController) shellController.setCurtainSettled(true);
+    eagerWarmupVkImages();
+  }
+
+  function scheduleSafeContentReveal() {
+    if (window.location.protocol === 'file:') {
+      setTimeout(revealSettledMusicContent, 40);
+      return;
+    }
+
+    const startedAt = performance.now();
+    const pollSettled = () => {
+      if (contentRevealDone) return;
+      const elapsed = performance.now() - startedAt;
+      const spaReady = !!document.getElementById('spa_layout_content');
+      if ((document.readyState !== 'loading' && arePageStylesheetsLoaded() && spaReady) || elapsed >= 820) {
+        requestAnimationFrame(revealSettledMusicContent);
+      } else {
+        setTimeout(pollSettled, 45);
+      }
+    };
+    pollSettled();
+  }
+
+  // Монтируем вшитую оболочку плеера + черную скелетон-шторку МГНОВЕННО при появлении <html> (0 мс!),
+  // а контент ВК плавно открываем ТОЛЬКО после полной готовности стилей — интерфейс ВК физически не может промелькнуть!
   function mountMusicShellImmediately() {
     if (!document.documentElement) return;
     document.documentElement.classList.add('vkm-app-mode');
@@ -1946,7 +2083,8 @@ if (isChallengeUrl(initialHref)) {
       document.documentElement.appendChild(host);
 
       shellController = mountCleanShell(sr, ambientCanvas, assets.shellCss || '', {
-        appVersion: assets.appVersion || '1.0.2',
+        appVersion: assets.appVersion || '1.1.0',
+        isWin10: !!assets.isWin10,
         cmd: (c) => dispatchCommand(c),
         win: (action) => ipcRenderer.send('window-control', action),
         history: (act) => ipcRenderer.send('nav-history-action', act),
@@ -1955,6 +2093,8 @@ if (isChallengeUrl(initialHref)) {
         checkUpdates: () => ipcRenderer.send('vkm:check-updates'),
         installUpdate: () => ipcRenderer.send('vkm:install-update'),
         closeChallenge: () => ipcRenderer.send('vkm:close-challenge-modal'),
+        getCacheStats: () => ipcRenderer.invoke('vkm:get-cache-stats'),
+        clearCache: () => ipcRenderer.invoke('vkm:clear-cache'),
         syncFxState: (enabled) => {
           fxActiveFlag = enabled;
           ipcRenderer.send('sync-media-main', { fxEnabled: enabled });
@@ -1962,15 +2102,33 @@ if (isChallengeUrl(initialHref)) {
       });
       shellController.updateRoute(getActiveSection());
     }
-
-    document.documentElement.classList.add('vkm-shell-ready');
   }
 
   runWhenRootReady(mountMusicShellImmediately);
+
   window.addEventListener('DOMContentLoaded', () => {
     mountMusicShellImmediately();
     detectUserIdFromDom();
     if (shellController) shellController.updateRoute(getActiveSection());
+    scheduleSafeContentReveal();
+
+    // Подхватываем новые обложки/баннеры при скролле и переходах между вкладками для мгновенного кэширования
+    const spaNode = document.getElementById('spa_root') || document.body;
+    if (spaNode) {
+      const imgObs = new MutationObserver(() => eagerWarmupVkImages());
+      imgObs.observe(spaNode, { childList: true, subtree: true });
+    }
+  });
+
+  window.addEventListener('load', () => {
+    revealSettledMusicContent();
+  });
+
+  // Мгновенное закрытие шторки перед любым переходом/перезагрузкой страницы (0% вспышек при навигации!)
+  window.addEventListener('beforeunload', () => {
+    contentRevealDone = false;
+    document.documentElement.classList.remove('vkm-content-settled');
+    if (shellController) shellController.setCurtainSettled(false);
   });
 
   window.addEventListener('popstate', () => {
