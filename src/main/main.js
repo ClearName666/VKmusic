@@ -1,0 +1,1023 @@
+/**
+ * Главный процесс Electron (VK Музыка):
+ *  - Сверхбыстрое C++ извлечение цветовой палитры из обложки трека (nativeImage 16x16, обход CORS)
+ *  - Управление стильным кастомным меню в системном трее (0 МБ ОЗУ в закрытом виде)
+ *  - Расширенная блокировка фоновой телеметрии/клипов/историй ВК + 0,00% ЦП в трее
+ */
+const {
+  app,
+  BrowserWindow,
+  ipcMain,
+  session,
+  shell,
+  dialog,
+  nativeImage,
+  net
+} = require('electron');
+const path = require('path');
+const fs = require('fs');
+const {
+  NavigationGuard,
+  isAuthHost,
+  isChallengeUrl,
+  VK_SOCIAL_HOSTS,
+  ALLOWED_MUSIC_PREFIXES
+} = require('./navigation-guard');
+const { AppTray } = require('./tray');
+const { AppUpdater } = require('./updater');
+
+const appRootDir = app.isPackaged
+  ? path.dirname(app.getPath('exe'))
+  : path.resolve(__dirname, '..', '..');
+
+// При установке через официальный Windows-инсталлятор (installed.json) данные сессии хранятся в %APPDATA%\VKMusicDesktop
+// по стандартам Windows, чтобы автообновление программы никогда не затрагивало вход пользователя!
+// В портативном/локальном режиме используется папка user-data внутри папки приложения.
+const isInstalledBuild = fs.existsSync(path.join(appRootDir, 'installed.json'));
+const portableDataDir = isInstalledBuild
+  ? path.join(app.getPath('appData'), 'VKMusicDesktop')
+  : path.join(appRootDir, 'user-data');
+const sessionDir = path.join(portableDataDir, 'session');
+fs.mkdirSync(portableDataDir, { recursive: true });
+
+(function migratePartitionBeforeInit() {
+  try {
+    const partDir = path.join(portableDataDir, 'Partitions', 'vkmusic');
+    const partCookies = path.join(partDir, 'Network', 'Cookies');
+    const mainCookies = path.join(sessionDir, 'Network', 'Cookies');
+    if (fs.existsSync(partCookies)) {
+      const needCopy =
+        !fs.existsSync(mainCookies) ||
+        fs.statSync(partCookies).mtimeMs > fs.statSync(mainCookies).mtimeMs;
+      if (needCopy) {
+        for (const sub of ['Network', 'Local Storage', 'Session Storage']) {
+          const s = path.join(partDir, sub);
+          const d = path.join(sessionDir, sub);
+          if (fs.existsSync(s)) fs.cpSync(s, d, { recursive: true, force: true });
+        }
+      }
+    }
+  } catch (_) {}
+})();
+
+app.setPath('userData', portableDataDir);
+app.setPath('sessionData', sessionDir);
+app.setAppUserModelId('com.vkmusic.desktop.player');
+
+app.commandLine.appendSwitch(
+  'enable-features',
+  'HardwareMediaKeyHandling,MediaSessionService,SystemMediaTransportControls'
+);
+app.commandLine.appendSwitch(
+  'disable-features',
+  'Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication,CertificateTransparencyComponentUpdater,BackForwardCache,SpareRendererForSitePerProcess'
+);
+app.commandLine.appendSwitch('disk-cache-size', '52428800');
+app.commandLine.appendSwitch('media-cache-size', '26214400');
+app.commandLine.appendSwitch('renderer-process-limit', '1');
+app.commandLine.appendSwitch('disable-Speech-api');
+
+const STATE_FILE = path.join(portableDataDir, 'app-state.json');
+const IS_SMOKE_TEST = process.argv.includes('--smoke-test');
+const CHROME_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+
+const AUTH_COOKIE_NAMES = new Set([
+  'remixsid',
+  'remixnsid',
+  'remixdsid',
+  'remixstlid',
+  'remixluas2',
+  'p',
+  'l',
+  's',
+  'h'
+]);
+
+let mainWindow = null;
+let challengeWindow = null;
+let appTray = null;
+let appUpdater = null;
+let isQuitting = false;
+let shuttingDown = false;
+let isMiniMode = false;
+let lastThumbarPlaying = null;
+let flushTimer = null;
+const rewrittenCookies = new Set();
+const paletteCache = new Map();
+
+function loadSavedState() {
+  try {
+    if (fs.existsSync(STATE_FILE)) {
+      return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) || {};
+    }
+  } catch (_) {}
+  return {};
+}
+
+function saveAppState(patch) {
+  try {
+    const cur = loadSavedState();
+    const next = { ...cur, ...patch };
+    fs.writeFileSync(STATE_FILE, JSON.stringify(next, null, 2), 'utf8');
+  } catch (_) {}
+}
+
+const savedState = loadSavedState();
+let normalBounds = savedState.bounds || { width: 1260, height: 820 };
+const navGuard = new NavigationGuard(savedState.userId || null);
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.exit(0);
+} else {
+  app.on('second-instance', () => {
+    restoreFromTrayMode();
+  });
+}
+
+function getVkSession() {
+  return session.defaultSession;
+}
+
+async function flushVkCookiesNow() {
+  try {
+    await getVkSession().cookies.flushStore();
+  } catch (_) {}
+}
+
+function scheduleCookieFlush() {
+  clearTimeout(flushTimer);
+  flushTimer = setTimeout(() => {
+    flushVkCookiesNow();
+  }, 800);
+}
+
+// Сверхбыстрое извлечение 3 насыщенных цветов из обложки трека в C++ (nativeImage 16x16)
+function extractVibrantPaletteFromBuffer(buf) {
+  const img = nativeImage.createFromBuffer(buf);
+  if (img.isEmpty()) return null;
+  const small = img.resize({ width: 16, height: 16, quality: 'good' });
+  const bmp = small.toBitmap(); // BGRA
+  const candidates = [];
+
+  for (let i = 0; i < bmp.length; i += 4) {
+    const b = bmp[i];
+    const g = bmp[i + 1];
+    const r = bmp[i + 2];
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const sat = max === 0 ? 0 : (max - min) / max;
+    const lum = (r + g + b) / 3;
+    if (lum > 24 && lum < 238) {
+      candidates.push({ r, g, b, score: sat * 1.6 + (lum / 255) * 0.4 });
+    }
+  }
+
+  if (candidates.length < 3) {
+    return [[110, 65, 255], [0, 175, 255], [255, 50, 145]];
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  const picked = [[candidates[0].r, candidates[0].g, candidates[0].b]];
+
+  for (const c of candidates) {
+    if (picked.length >= 3) break;
+    const distinct = picked.every(
+      (p) => Math.hypot(p[0] - c.r, p[1] - c.g, p[2] - c.b) > 58
+    );
+    if (distinct) picked.push([c.r, c.g, c.b]);
+  }
+
+  while (picked.length < 3) {
+    const base = picked[0];
+    picked.push([
+      Math.min(255, Math.round(base[0] * 0.75 + 55)),
+      Math.min(255, Math.round(base[1] * 0.8 + 30)),
+      Math.min(255, Math.round(base[2] * 0.9 + 45))
+    ]);
+  }
+
+  // Усиливаем сочность и яркость цветов обложки, чтобы градиент выглядел насыщенно на черном фоне
+  return picked.map(([r, g, b]) => {
+    const avg = (r + g + b) / 3;
+    let nr = avg + (r - avg) * 1.65;
+    let ng = avg + (g - avg) * 1.65;
+    let nb = avg + (b - avg) * 1.65;
+    const peak = Math.max(nr, ng, nb, 1);
+    if (peak < 165) {
+      const lift = 165 / peak;
+      nr *= lift;
+      ng *= lift;
+      nb *= lift;
+    }
+    return [
+      Math.max(20, Math.min(255, Math.round(nr))),
+      Math.max(20, Math.min(255, Math.round(ng))),
+      Math.max(20, Math.min(255, Math.round(nb)))
+    ];
+  });
+}
+
+async function shutdownApplication() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  isQuitting = true;
+  clearTimeout(flushTimer);
+
+  setTimeout(() => {
+    app.exit(0);
+  }, 450);
+
+  try {
+    if (!isMiniMode && mainWindow && !mainWindow.isDestroyed() && !mainWindow.isMaximized()) {
+      saveAppState({ bounds: mainWindow.getBounds() });
+    }
+  } catch (_) {}
+
+  try {
+    if (appTray) {
+      appTray.destroy();
+      appTray = null;
+    }
+  } catch (_) {}
+
+  await Promise.race([
+    flushVkCookiesNow(),
+    new Promise((resolve) => setTimeout(resolve, 300))
+  ]);
+
+  try {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.destroy();
+    }
+  } catch (_) {}
+
+  app.exit(0);
+}
+
+function createTinyGlyphImage(drawFn) {
+  const size = 16;
+  const rgba = Buffer.alloc(size * size * 4, 0);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      if (drawFn(x, y)) {
+        const i = (y * size + x) * 4;
+        rgba[i] = 255;
+        rgba[i + 1] = 255;
+        rgba[i + 2] = 255;
+        rgba[i + 3] = 255;
+      }
+    }
+  }
+  return nativeImage.createFromBitmap(rgba, { width: size, height: size });
+}
+
+const thumbarIcons = { prev: null, play: null, pause: null, next: null };
+
+function ensureThumbarIcons() {
+  if (thumbarIcons.play) return;
+  thumbarIcons.prev = createTinyGlyphImage((x, y) =>
+    (x >= 3 && x <= 4 && y >= 3 && y <= 12) ||
+    (x >= 5 && x <= 12 && Math.abs(y - 7.5) <= (x - 4) * 0.65)
+  );
+  thumbarIcons.play = createTinyGlyphImage((x, y) =>
+    x >= 4 && x <= 13 && Math.abs(y - 7.5) <= (13 - x) * 0.62
+  );
+  thumbarIcons.pause = createTinyGlyphImage((x, y) =>
+    ((x >= 4 && x <= 6) || (x >= 9 && x <= 11)) && y >= 3 && y <= 12
+  );
+  thumbarIcons.next = createTinyGlyphImage((x, y) =>
+    (x >= 11 && x <= 12 && y >= 3 && y <= 12) ||
+    (x >= 3 && x <= 10 && Math.abs(y - 7.5) <= (11 - x) * 0.65)
+  );
+}
+
+function updateWindowsThumbar(isPlaying) {
+  if (!mainWindow || mainWindow.isDestroyed() || IS_SMOKE_TEST) return;
+  if (lastThumbarPlaying === isPlaying) return;
+  lastThumbarPlaying = isPlaying;
+  ensureThumbarIcons();
+
+  try {
+    mainWindow.setThumbarButtons([
+      { tooltip: 'Предыдущий трек', icon: thumbarIcons.prev, click: () => sendPlayerCmd({ type: 'prev' }) },
+      {
+        tooltip: isPlaying ? 'Пауза' : 'Воспроизвести',
+        icon: isPlaying ? thumbarIcons.pause : thumbarIcons.play,
+        click: () => sendPlayerCmd({ type: 'toggle-play' })
+      },
+      { tooltip: 'Следующий трек', icon: thumbarIcons.next, click: () => sendPlayerCmd({ type: 'next' }) }
+    ]);
+  } catch (_) {}
+}
+
+function sendPlayerCmd(cmdObj) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('vkm:command', cmdObj);
+  }
+}
+
+async function checkVkAuthenticated() {
+  try {
+    const ses = getVkSession();
+    const [cookiesRu, cookiesCom] = await Promise.all([
+      ses.cookies.get({ domain: 'vk.ru' }),
+      ses.cookies.get({ domain: 'vk.com' })
+    ]);
+    return [...cookiesRu, ...cookiesCom].some(
+      (c) =>
+        (c.name === 'remixsid' || c.name === 'remixnsid') &&
+        c.value &&
+        c.value !== 'DELETED' &&
+        c.value.length > 10
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+function setupPersistentLeanSession() {
+  const ses = getVkSession();
+  ses.setUserAgent(CHROME_USER_AGENT);
+  ses.clearStorageData({ storages: ['serviceworkers'] }).catch(() => {});
+
+  ses.cookies.on('changed', async (_event, cookie, _cause, removed) => {
+    if (removed || !cookie) return;
+    scheduleCookieFlush();
+
+    const dom = (cookie.domain || '').toLowerCase();
+    const isVkDomain = dom.includes('vk.ru') || dom.includes('vk.com');
+    if (!isVkDomain) return;
+
+    if (cookie.session && AUTH_COOKIE_NAMES.has(cookie.name) && cookie.value && cookie.value !== 'DELETED') {
+      const key = `${cookie.domain}|${cookie.name}|${cookie.value}`;
+      if (rewrittenCookies.has(key)) return;
+      rewrittenCookies.add(key);
+
+      const cleanHost = cookie.domain.startsWith('.') ? cookie.domain.slice(1) : cookie.domain;
+      const scheme = cookie.secure ? 'https://' : 'http://';
+      const url = `${scheme}${cleanHost}${cookie.path || '/'}`;
+      const oneYearLater = Math.floor(Date.now() / 1000) + 365 * 24 * 3600;
+
+      try {
+        await ses.cookies.set({
+          url,
+          name: cookie.name,
+          value: cookie.value,
+          domain: cookie.domain,
+          path: cookie.path || '/',
+          secure: cookie.secure,
+          httpOnly: cookie.httpOnly,
+          sameSite: cookie.sameSite || 'unspecified',
+          expirationDate: oneYearLater
+        });
+        scheduleCookieFlush();
+      } catch (_) {}
+    }
+  });
+
+  // Расширенная блокировка фоновых сервисов, телеметрии, клипов, историй и рекламы ВК
+  try {
+    ses.webRequest.onBeforeRequest(
+      {
+        urls: [
+          '*://ad.mail.ru/*',
+          '*://target.my.com/*',
+          '*://*.mradx.net/*',
+          '*://top-fwz1.mail.ru/*',
+          '*://an.yandex.ru/*',
+          '*://mc.yandex.ru/*',
+          '*://stats.vk-portal.net/*',
+          '*://vk.ru/ads_rotate.php*',
+          '*://vk.com/ads_rotate.php*',
+          '*://vk.ru/al_ad.php*',
+          '*://vk.com/al_ad.php*',
+          '*://vk.ru/al_im.php*',
+          '*://vk.com/al_im.php*',
+          '*://vk.ru/al_notifier.php*',
+          '*://vk.com/al_notifier.php*',
+          '*://vk.ru/al_stories.php*',
+          '*://vk.ru/al_clips.php*',
+          '*://vk.ru/al_video.php*',
+          '*://vk.ru/wkview.php*',
+          '*://vk.ru/sw.js*',
+          '*://vk.com/sw.js*',
+          '*://*.vkuservideo.net/*',
+          '*://*/*lottie*.json*'
+        ]
+      },
+      (_details, callback) => {
+        callback({ cancel: true });
+      }
+    );
+  } catch (_) {}
+}
+
+function setWindowPowerMode(isBackground, traySleep = false) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.setFrameRate(isBackground ? 1 : 60);
+    mainWindow.webContents.send('vkm:visibility', { hidden: isBackground, traySleep });
+  } catch (_) {}
+}
+
+function enterTrayBackgroundMode() {
+  if (!mainWindow || mainWindow.isDestroyed() || shuttingDown) return;
+  try {
+    if (!isMiniMode && !mainWindow.isMaximized()) {
+      saveAppState({ bounds: mainWindow.getBounds() });
+    }
+  } catch (_) {}
+  flushVkCookiesNow();
+  setWindowPowerMode(true, true);
+  mainWindow.setSkipTaskbar(true);
+  mainWindow.hide();
+  if (appTray) appTray.updateState({ windowVisible: false });
+}
+
+function restoreFromTrayMode() {
+  if (!mainWindow || mainWindow.isDestroyed() || shuttingDown) return;
+  setWindowPowerMode(false, false);
+  mainWindow.setSkipTaskbar(false);
+  mainWindow.show();
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.focus();
+  lastThumbarPlaying = null;
+  updateWindowsThumbar(appTray ? appTray.state.isPlaying : false);
+  if (appTray) appTray.updateState({ windowVisible: true });
+}
+
+function isMusicSessionUrl(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    const u = new URL(rawUrl);
+    const h = u.hostname.toLowerCase();
+    const p = (u.pathname || '').toLowerCase();
+    return VK_SOCIAL_HOSTS.has(h) && ALLOWED_MUSIC_PREFIXES.some((pref) => p.startsWith(pref));
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Открывает плашку «Подтвердите, что вы не робот» (/challenge.html или id.vk.ru/not_robot_captcha)
+ * как аккуратное всплывающее окно поверх плеера.
+ *  - Основное окно музыки НЕ закрывается и НЕ вылетает из аккаунта!
+ *  - Поддерживает цепочку из 2, 3 и более проверок подряд: окно остается открытым на всех шагах проверки (включая id.vk.ru)
+ *    и автоматически закрывается с сохранением кук только после финального возврата на основной сайт ВК.
+ */
+function openChallengePopupWindow(challengeUrl) {
+  if (!challengeUrl || shuttingDown) return;
+
+  if (challengeWindow && !challengeWindow.isDestroyed()) {
+    challengeWindow.loadURL(challengeUrl);
+    challengeWindow.show();
+    challengeWindow.focus();
+    return;
+  }
+
+  const iconPath = path.join(__dirname, '..', '..', 'assets', 'icon.ico');
+  challengeWindow = new BrowserWindow({
+    width: 480,
+    height: 560,
+    parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
+    modal: false,
+    resizable: true,
+    minimizable: false,
+    maximizable: false,
+    autoHideMenuBar: true,
+    roundedCorners: true,
+    backgroundColor: '#0c0c10',
+    icon: iconPath,
+    title: 'Подтвердите действие — ВКонтакте',
+    show: false,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+      webgl: false
+    }
+  });
+
+  challengeWindow.webContents.setUserAgent(CHROME_USER_AGENT);
+
+  const handlePostChallengeUrl = async (event, nextUrl, isMainFrame) => {
+    if (isMainFrame === false) return;
+    try {
+      const parsed = new URL(nextUrl);
+      const host = parsed.hostname.toLowerCase();
+      const lowerPath = (parsed.pathname || '').toLowerCase();
+
+      // Если ВК выдал СЛЕДУЮЩУЮ проверку по цепочке (/challenge.html, id.vk.ru/not_robot_captcha, /captcha, /auth) —
+      // оставляем всплывающее окно открытым, чтобы пользователь спокойно прошел все шаги подряд!
+      if (
+        isChallengeUrl(nextUrl) ||
+        isAuthHost(host) ||
+        lowerPath.startsWith('/login') ||
+        lowerPath.startsWith('/auth') ||
+        lowerPath.startsWith('/restore')
+      ) {
+        return;
+      }
+
+      // Цепочка проверок завершена: ВК перенаправляет обратно на основную страницу/музыку vk.ru / vk.com!
+      if (VK_SOCIAL_HOSTS.has(host)) {
+        if (event && typeof event.preventDefault === 'function') {
+          event.preventDefault();
+        }
+        await flushVkCookiesNow();
+        if (challengeWindow && !challengeWindow.isDestroyed()) {
+          challengeWindow.destroy();
+        }
+        challengeWindow = null;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('vkm:challenge-completed');
+        }
+      }
+    } catch (_) {}
+  };
+
+  challengeWindow.webContents.on('will-navigate', (event, nextUrl) => {
+    handlePostChallengeUrl(event, nextUrl, true);
+  });
+  challengeWindow.webContents.on('did-redirect-navigation', (event, nextUrl, _isInPlace, isMainFrame) => {
+    handlePostChallengeUrl(event, nextUrl, isMainFrame);
+  });
+  challengeWindow.webContents.on('did-navigate', (_e, nextUrl) => {
+    handlePostChallengeUrl(null, nextUrl, true);
+  });
+
+  challengeWindow.once('ready-to-show', () => {
+    if (challengeWindow && !challengeWindow.isDestroyed()) {
+      challengeWindow.show();
+      challengeWindow.focus();
+    }
+  });
+
+  challengeWindow.on('closed', () => {
+    challengeWindow = null;
+    flushVkCookiesNow();
+  });
+
+  challengeWindow.loadURL(challengeUrl);
+}
+
+async function createMainWindow() {
+  const iconPath = path.join(__dirname, '..', '..', 'assets', 'icon.ico');
+  const isAuth = await checkVkAuthenticated();
+  const startUrl = navGuard.getStartupUrl(isAuth);
+
+  mainWindow = new BrowserWindow({
+    width: normalBounds.width,
+    height: normalBounds.height,
+    minWidth: 480,
+    minHeight: 420,
+    frame: false,
+    backgroundColor: '#000000',
+    icon: iconPath,
+    title: 'VK Музыка',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, '..', 'preload', 'vk-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+      backgroundThrottling: true,
+      webgl: false
+    }
+  });
+
+  mainWindow.webContents.setUserAgent(CHROME_USER_AGENT);
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      const host = parsed.hostname.toLowerCase();
+
+      // Разрешаем нативное всплывающее окно ВК для проверок «Вы не робот» / авторизации с сохранением window.opener!
+      if (
+        isChallengeUrl(url) ||
+        isAuthHost(host) ||
+        parsed.pathname.startsWith('/login') ||
+        parsed.pathname.startsWith('/auth')
+      ) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: 480,
+            height: 580,
+            parent: mainWindow,
+            modal: false,
+            autoHideMenuBar: true,
+            backgroundColor: '#0c0c10',
+            icon: iconPath,
+            title: isChallengeUrl(url) ? 'Подтвердите действие — ВКонтакте' : 'Вход в аккаунт ВКонтакте',
+            webPreferences: {
+              nodeIntegration: false,
+              contextIsolation: true,
+              sandbox: true,
+              webgl: false
+            }
+          }
+        };
+      }
+
+      const decision = navGuard.evaluateUrl(url, true, { inMusicSession: true });
+      if (decision.action === 'allow' && decision.mode === 'music') {
+        mainWindow.webContents.loadURL(url);
+      }
+    } catch (_) {}
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-navigate', async (event, url) => {
+    const inMusicSession = isMusicSessionUrl(mainWindow.webContents.getURL());
+    const authed = await checkVkAuthenticated();
+    const decision = navGuard.evaluateUrl(url, authed, { inMusicSession });
+    if (navGuard.knownUserId) saveAppState({ userId: navGuard.knownUserId });
+
+    // Перехватываем любые проверки «Вы не робот» в отдельное всплывающее окно, не выкидывая пользователя из плеера!
+    if (decision.action === 'challenge-popup') {
+      event.preventDefault();
+      openChallengePopupWindow(decision.target);
+      return;
+    }
+
+    if (decision.action === 'block') {
+      event.preventDefault();
+      return;
+    }
+
+    if (decision.action === 'redirect-music' || decision.action === 'redirect-login') {
+      event.preventDefault();
+      mainWindow.webContents.loadURL(decision.target);
+    }
+  });
+
+  mainWindow.webContents.on('did-redirect-navigation', (_event, url, _isInPlace, isMainFrame) => {
+    if (!isMainFrame) return;
+    if (isChallengeUrl(url)) {
+      openChallengePopupWindow(url);
+    }
+  });
+
+  mainWindow.webContents.on('did-navigate-in-page', async (_event, url, isMainFrame) => {
+    if (!isMainFrame) return;
+    const inMusicSession = isMusicSessionUrl(mainWindow.webContents.getURL());
+    const authed = await checkVkAuthenticated();
+    const decision = navGuard.evaluateUrl(url, authed, { inMusicSession });
+    if (navGuard.knownUserId) saveAppState({ userId: navGuard.knownUserId });
+    if (decision.action === 'challenge-popup') {
+      openChallengePopupWindow(decision.target);
+      return;
+    }
+    if (decision.action === 'redirect-music' || decision.action === 'redirect-login') {
+      mainWindow.webContents.loadURL(decision.target);
+    }
+  });
+
+  mainWindow.webContents.on('did-navigate', (_event, url) => {
+    const uid = navGuard.extractUserIdFromUrl(url);
+    if (uid) saveAppState({ userId: uid });
+    scheduleCookieFlush();
+  });
+
+  if (!IS_SMOKE_TEST) {
+    mainWindow.show();
+    updateWindowsThumbar(false);
+  }
+
+  mainWindow.once('ready-to-show', () => {
+    if (IS_SMOKE_TEST) {
+      console.log('SMOKE_TEST_READY');
+      enterTrayBackgroundMode();
+      setTimeout(async () => {
+        const metrics = app.getAppMetrics();
+        const totalMb = metrics.reduce((sum, m) => sum + (m.memory.workingSetSize || 0), 0) / 1024;
+        const totalCpu = metrics.reduce((sum, m) => sum + (m.cpu.percentCPUUsage || 0), 0);
+        console.log(`TRAY_METRICS: processes=${metrics.length}, ramMB=${totalMb.toFixed(1)}, trayCpuPct=${totalCpu.toFixed(2)}`);
+        console.log('SMOKE_TEST_TRAY_QUIT');
+        await shutdownApplication();
+      }, 4000);
+    }
+  });
+
+  mainWindow.on('minimize', () => {
+    flushVkCookiesNow();
+    setWindowPowerMode(true, false);
+  });
+  mainWindow.on('hide', () => {
+    flushVkCookiesNow();
+    setWindowPowerMode(true, true);
+  });
+  mainWindow.on('restore', () => setWindowPowerMode(false, false));
+  mainWindow.on('show', () => {
+    setWindowPowerMode(false, false);
+    mainWindow.setSkipTaskbar(false);
+    lastThumbarPlaying = null;
+    updateWindowsThumbar(appTray ? appTray.state.isPlaying : false);
+  });
+
+  // Автоматическое восстановление, если рендер-процесс когда-либо перезапустится ОС или драйвером
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    if (!shuttingDown && details && details.reason !== 'clean-exit') {
+      try {
+        mainWindow.webContents.reload();
+      } catch (_) {}
+    }
+  });
+
+  mainWindow.webContents.on('will-prevent-unload', (event) => {
+    event.preventDefault();
+  });
+
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.alt && input.key === 'F4' && !shuttingDown) {
+      event.preventDefault();
+      enterTrayBackgroundMode();
+    }
+  });
+
+  mainWindow.on('close', (e) => {
+    if (!shuttingDown) {
+      e.preventDefault();
+      enterTrayBackgroundMode();
+    }
+  });
+
+  mainWindow.loadURL(startUrl);
+}
+
+function toggleMiniPlayerMode() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow.isVisible()) restoreFromTrayMode();
+
+  isMiniMode = !isMiniMode;
+  if (isMiniMode) {
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    normalBounds = mainWindow.getBounds();
+    mainWindow.setResizable(true);
+    mainWindow.setMinimumSize(400, 154);
+    mainWindow.setAlwaysOnTop(true, 'floating');
+    mainWindow.setBounds({
+      width: 404,
+      height: 156,
+      x: normalBounds.x + Math.max(0, normalBounds.width - 424),
+      y: normalBounds.y + 40
+    });
+    mainWindow.setResizable(false);
+  } else {
+    mainWindow.setResizable(true);
+    mainWindow.setAlwaysOnTop(false);
+    mainWindow.setMinimumSize(480, 420);
+    mainWindow.setBounds(normalBounds);
+  }
+
+  mainWindow.webContents.send('vkm:mini-mode', isMiniMode);
+  if (appTray) appTray.updateState({ isMiniMode });
+}
+
+function setupIpcHandlers() {
+  const vkCleanCssPath = path.join(__dirname, '..', 'renderer', 'styles', 'vk-clean.css');
+  const shellCssPath = path.join(__dirname, '..', 'renderer', 'styles', 'shell.css');
+  const vkMediaHookPath = path.join(__dirname, '..', 'preload', 'vk-media-hook.js');
+
+  const cachedAssets = {
+    appVersion: app.getVersion() || '1.0.0',
+    vkCleanCss: fs.readFileSync(vkCleanCssPath, 'utf8'),
+    shellCss: fs.readFileSync(shellCssPath, 'utf8'),
+    hookJs: fs.readFileSync(vkMediaHookPath, 'utf8')
+  };
+
+  ipcMain.on('get-vk-assets-sync', (event) => {
+    event.returnValue = cachedAssets;
+  });
+
+  ipcMain.on('vkm:check-updates', () => {
+    if (appUpdater) {
+      appUpdater.checkForUpdates({ manual: true });
+    }
+  });
+
+  ipcMain.on('vkm:install-update', () => {
+    if (appUpdater) {
+      appUpdater.downloadAndInstall();
+    }
+  });
+
+  ipcMain.handle('sample-cover-colors', async (_e, coverUrl) => {
+    if (!coverUrl || typeof coverUrl !== 'string') return null;
+    if (paletteCache.has(coverUrl)) return paletteCache.get(coverUrl);
+    try {
+      const resp = await net.fetch(coverUrl);
+      if (!resp.ok) return null;
+      const ab = await resp.arrayBuffer();
+      const colors = extractVibrantPaletteFromBuffer(Buffer.from(ab));
+      if (colors) {
+        if (paletteCache.size > 60) paletteCache.clear();
+        paletteCache.set(coverUrl, colors);
+      }
+      return colors;
+    } catch (_) {
+      return null;
+    }
+  });
+
+  ipcMain.handle('tray-get-state', () => {
+    if (!appTray) return {};
+    return {
+      ...appTray.state,
+      windowVisible: mainWindow && !mainWindow.isDestroyed() ? mainWindow.isVisible() : false
+    };
+  });
+
+  ipcMain.on('tray-menu-action', (_e, { action, value }) => {
+    switch (action) {
+      case 'prev':
+      case 'toggle-play':
+      case 'next':
+      case 'toggle-like':
+        sendPlayerCmd({ type: action });
+        break;
+      case 'set-volume':
+        sendPlayerCmd({ type: 'set-volume', volume: value });
+        if (appTray) appTray.updateState({ volume: value });
+        break;
+      case 'toggle-window':
+        if (appTray) appTray.closePopup();
+        if (mainWindow && mainWindow.isVisible()) enterTrayBackgroundMode();
+        else restoreFromTrayMode();
+        break;
+      case 'toggle-mini':
+        if (appTray) appTray.closePopup();
+        toggleMiniPlayerMode();
+        break;
+      case 'toggle-fx':
+        sendPlayerCmd({ type: 'toggle-fx' });
+        break;
+      case 'close-menu':
+        if (appTray) appTray.closePopup();
+        break;
+      case 'quit':
+        if (appTray) appTray.closePopup();
+        shutdownApplication();
+        break;
+    }
+  });
+
+  ipcMain.on('set-known-uid', (_e, uid) => {
+    if (navGuard.setKnownUserId(uid)) {
+      saveAppState({ userId: String(uid) });
+      scheduleCookieFlush();
+    }
+  });
+
+  ipcMain.on('sync-media-main', (_e, state) => {
+    if (!state) return;
+    if (appTray) appTray.updateState(state);
+    if (typeof state.isPlaying === 'boolean') {
+      updateWindowsThumbar(state.isPlaying);
+    }
+  });
+
+  ipcMain.on('nav-history-action', (_e, action) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const wc = mainWindow.webContents;
+    if (action === 'back' && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
+    else if (action === 'forward' && wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
+    else if (action === 'reload') wc.reload();
+  });
+
+  ipcMain.on('window-control', (_e, action) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    switch (action) {
+      case 'minimize':
+        mainWindow.minimize();
+        break;
+      case 'maximize':
+        if (isMiniMode) toggleMiniPlayerMode();
+        else if (mainWindow.isMaximized()) mainWindow.unmaximize();
+        else mainWindow.maximize();
+        break;
+      case 'hide-to-tray':
+        enterTrayBackgroundMode();
+        break;
+      case 'quit':
+        shutdownApplication();
+        break;
+      case 'toggle-mini':
+        toggleMiniPlayerMode();
+        break;
+    }
+  });
+
+  ipcMain.handle('logout-vk', async () => {
+    const ses = getVkSession();
+    rewrittenCookies.clear();
+    await ses.clearStorageData({
+      storages: ['cookies', 'localstorage', 'sessionstorage', 'indexdb', 'serviceworkers']
+    });
+    await flushVkCookiesNow();
+    navGuard.knownUserId = null;
+    saveAppState({ userId: null });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.loadURL('https://vk.ru/login');
+    }
+    return true;
+  });
+
+  ipcMain.handle('create-desktop-shortcut', async () => {
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'question',
+      buttons: ['Создать ярлык', 'Отмена'],
+      defaultId: 0,
+      cancelId: 1,
+      title: 'Ярлык на рабочем столе',
+      message: 'Создать ярлык «VK Музыка» на вашем Рабочем столе Windows?'
+    });
+
+    if (response !== 0) return { created: false };
+
+    const desktopDir = app.getPath('desktop');
+    const shortcutPath = path.join(desktopDir, 'VK Музыка.lnk');
+    const iconPath = path.join(__dirname, '..', '..', 'assets', 'icon.ico');
+    const distExe = path.join(appRootDir, 'dist', 'VK Music-win32-x64', 'VK Music.exe');
+    const targetExe = app.isPackaged
+      ? process.execPath
+      : fs.existsSync(distExe)
+        ? distExe
+        : process.execPath;
+    const args = !app.isPackaged && targetExe === process.execPath ? `"${appRootDir}"` : '';
+
+    const ok = shell.writeShortcutLink(shortcutPath, 'create', {
+      target: targetExe,
+      args,
+      cwd: path.dirname(targetExe),
+      description: 'VK Музыка — Плеер музыки и подкастов',
+      icon: iconPath,
+      iconIndex: 0
+    });
+
+    return { created: ok, shortcutPath };
+  });
+}
+
+app.whenReady().then(async () => {
+  setupPersistentLeanSession();
+  setupIpcHandlers();
+  await createMainWindow();
+
+  appTray = new AppTray({
+    isMainWindowVisible: () => mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible(),
+    onToggleWindow: () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (mainWindow.isVisible()) enterTrayBackgroundMode();
+      else restoreFromTrayMode();
+    }
+  });
+
+  appUpdater = new AppUpdater({
+    getMainWindow: () => mainWindow,
+    getUserDataDir: () => portableDataDir,
+    getInstallDir: () => (app.isPackaged ? appRootDir : ''),
+    onReadyToQuitForUpdate: async () => {
+      shuttingDown = true;
+      isQuitting = true;
+      clearTimeout(flushTimer);
+      if (appTray) {
+        appTray.destroy();
+        appTray = null;
+      }
+      await Promise.race([
+        flushVkCookiesNow(),
+        new Promise((r) => setTimeout(r, 400))
+      ]);
+    }
+  });
+
+  // Автоматическая фоновая проверка обновлений на GitHub сразу при запуске приложения
+  if (!IS_SMOKE_TEST) {
+    setTimeout(() => {
+      if (!shuttingDown && appUpdater) {
+        appUpdater.checkForUpdates({ manual: false });
+      }
+    }, 1800);
+  }
+});
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  if (appTray) {
+    appTray.destroy();
+    appTray = null;
+  }
+});
+
+app.on('window-all-closed', () => {
+  if (shuttingDown) {
+    app.exit(0);
+  }
+});

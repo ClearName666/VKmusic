@@ -1,0 +1,30 @@
+# Зависимости и локальные сборки
+node_modules/
+dist/
+release/
+out/
+
+# СТРОГАЯ ЗАЩИТА СЕССИИ, КУК И КЭШЕЙ (никогда не попадают в Git!)
+.cache/
+user-data/
+**/user-data/
+**/Partitions/
+**/Session Storage/
+**/Local Storage/
+**/IndexedDB/
+**/Network/
+**/Cookies*
+*.cookies
+*.session
+app-state.json
+installed.json
+
+# Временные файлы и логи ОС
+*.log
+npm-debug.log*
+*.tmp
+*.bak
+*.part
+Thumbs.db
+Desktop.ini
+.DS_Store
