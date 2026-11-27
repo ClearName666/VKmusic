@@ -7,6 +7,8 @@
 const {
   app,
   BrowserWindow,
+  WebContentsView,
+  nativeTheme,
   ipcMain,
   session,
   shell,
@@ -63,6 +65,7 @@ fs.mkdirSync(portableDataDir, { recursive: true });
 app.setPath('userData', portableDataDir);
 app.setPath('sessionData', sessionDir);
 app.setAppUserModelId('com.vkmusic.desktop.player');
+nativeTheme.themeSource = 'dark';
 
 app.commandLine.appendSwitch(
   'enable-features',
@@ -236,6 +239,10 @@ async function shutdownApplication() {
   } catch (_) {}
 
   try {
+    closeInAppChallengeModal(false);
+  } catch (_) {}
+
+  try {
     if (appTray) {
       appTray.destroy();
       appTray = null;
@@ -341,6 +348,13 @@ function setupPersistentLeanSession() {
   const ses = getVkSession();
   ses.setUserAgent(CHROME_USER_AGENT);
   ses.clearStorageData({ storages: ['serviceworkers'] }).catch(() => {});
+
+  // Сразу задаем системные куки темной темы ВКонтакте, чтобы даже на чистой установке ВК отдавал темную цветовую схему!
+  const oneYear = Math.floor(Date.now() / 1000) + 365 * 24 * 3600;
+  for (const [url, domain] of [['https://vk.ru/', '.vk.ru'], ['https://vk.com/', '.vk.com']]) {
+    ses.cookies.set({ url, domain, name: 'remixdark_color_scheme', value: '1', path: '/', secure: true, expirationDate: oneYear }).catch(() => {});
+    ses.cookies.set({ url, domain, name: 'remixcolor_scheme_mode', value: 'dark', path: '/', secure: true, expirationDate: oneYear }).catch(() => {});
+  }
 
   ses.cookies.on('changed', async (_event, cookie, _cause, removed) => {
     if (removed || !cookie) return;
@@ -460,45 +474,76 @@ function isMusicSessionUrl(rawUrl) {
   }
 }
 
+function layoutEmbeddedChallengeView() {
+  if (!challengeWindow || !mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    const [winW, winH] = mainWindow.getContentSize();
+    const cardW = Math.min(448, Math.max(320, winW - 32));
+    const cardH = Math.min(486, Math.max(320, winH - 128));
+    const x = Math.max(16, Math.round((winW - cardW) / 2));
+    const y = 108;
+    challengeWindow.setBounds({ x, y, width: cardW, height: cardH });
+  } catch (_) {}
+}
+
+function closeInAppChallengeModal(completed = false) {
+  if (challengeWindow) {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.contentView) {
+        mainWindow.contentView.removeChildView(challengeWindow);
+      }
+    } catch (_) {}
+    try {
+      if (challengeWindow.webContents && !challengeWindow.webContents.isDestroyed()) {
+        challengeWindow.webContents.close();
+      }
+    } catch (_) {}
+    challengeWindow = null;
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('vkm:challenge-modal', { open: false });
+    if (completed) {
+      mainWindow.webContents.send('vkm:challenge-completed');
+    }
+  }
+}
+
 /**
- * Открывает плашку «Подтвердите, что вы не робот» (/challenge.html или id.vk.ru/not_robot_captcha)
- * как аккуратное всплывающее окно поверх плеера.
- *  - Основное окно музыки НЕ закрывается и НЕ вылетает из аккаунта!
- *  - Поддерживает цепочку из 2, 3 и более проверок подряд: окно остается открытым на всех шагах проверки (включая id.vk.ru)
- *    и автоматически закрывается с сохранением кук только после финального возврата на основной сайт ВК.
+ * Встраивает плашку «Подтвердите, что вы не робот» СТРОГО ВНУТРИ интерфейса приложения (через WebContentsView поверх плеера):
+ *  - Никакие отдельные окна Windows не выскакивают наружу!
+ *  - Музыка продолжает играть, а цепочка из 1, 2 и более проверок проходит прямо внутри темной карточки плеера.
  */
 function openChallengePopupWindow(challengeUrl) {
-  if (!challengeUrl || shuttingDown) return;
+  if (!challengeUrl || shuttingDown || !mainWindow || mainWindow.isDestroyed()) return;
 
-  if (challengeWindow && !challengeWindow.isDestroyed()) {
-    challengeWindow.loadURL(challengeUrl);
-    challengeWindow.show();
-    challengeWindow.focus();
+  if (!mainWindow.isVisible()) {
+    restoreFromTrayMode();
+  }
+
+  if (challengeWindow && challengeWindow.webContents && !challengeWindow.webContents.isDestroyed()) {
+    challengeWindow.webContents.loadURL(challengeUrl);
+    layoutEmbeddedChallengeView();
+    mainWindow.webContents.send('vkm:challenge-modal', { open: true });
     return;
   }
 
-  const iconPath = path.join(__dirname, '..', '..', 'assets', 'icon.ico');
-  challengeWindow = new BrowserWindow({
-    width: 480,
-    height: 560,
-    parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
-    modal: false,
-    resizable: true,
-    minimizable: false,
-    maximizable: false,
-    autoHideMenuBar: true,
-    roundedCorners: true,
-    backgroundColor: '#0c0c10',
-    icon: iconPath,
-    title: 'Подтвердите действие — ВКонтакте',
-    show: false,
+  challengeWindow = new WebContentsView({
     webPreferences: {
+      preload: path.join(__dirname, '..', 'preload', 'vk-preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
       spellcheck: false
     }
   });
+
+  try {
+    challengeWindow.setBackgroundColor('#0d0d14');
+    if (typeof challengeWindow.setBorderRadius === 'function') {
+      challengeWindow.setBorderRadius(18);
+    }
+  } catch (_) {}
 
   challengeWindow.webContents.setUserAgent(CHROME_USER_AGENT);
 
@@ -509,8 +554,6 @@ function openChallengePopupWindow(challengeUrl) {
       const host = parsed.hostname.toLowerCase();
       const lowerPath = (parsed.pathname || '').toLowerCase();
 
-      // Если ВК выдал СЛЕДУЮЩУЮ проверку по цепочке (/challenge.html, id.vk.ru/not_robot_captcha, /captcha, /auth) —
-      // оставляем всплывающее окно открытым, чтобы пользователь спокойно прошел все шаги подряд!
       if (
         isChallengeUrl(nextUrl) ||
         isAuthHost(host) ||
@@ -521,19 +564,12 @@ function openChallengePopupWindow(challengeUrl) {
         return;
       }
 
-      // Цепочка проверок завершена: ВК перенаправляет обратно на основную страницу/музыку vk.ru / vk.com!
       if (VK_SOCIAL_HOSTS.has(host)) {
         if (event && typeof event.preventDefault === 'function') {
           event.preventDefault();
         }
         await flushVkCookiesNow();
-        if (challengeWindow && !challengeWindow.isDestroyed()) {
-          challengeWindow.destroy();
-        }
-        challengeWindow = null;
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('vkm:challenge-completed');
-        }
+        closeInAppChallengeModal(true);
       }
     } catch (_) {}
   };
@@ -548,19 +584,10 @@ function openChallengePopupWindow(challengeUrl) {
     handlePostChallengeUrl(null, nextUrl, true);
   });
 
-  challengeWindow.once('ready-to-show', () => {
-    if (challengeWindow && !challengeWindow.isDestroyed()) {
-      challengeWindow.show();
-      challengeWindow.focus();
-    }
-  });
-
-  challengeWindow.on('closed', () => {
-    challengeWindow = null;
-    flushVkCookiesNow();
-  });
-
-  challengeWindow.loadURL(challengeUrl);
+  mainWindow.contentView.addChildView(challengeWindow);
+  layoutEmbeddedChallengeView();
+  mainWindow.webContents.send('vkm:challenge-modal', { open: true });
+  challengeWindow.webContents.loadURL(challengeUrl);
 }
 
 async function createMainWindow() {
@@ -594,26 +621,39 @@ async function createMainWindow() {
     try {
       const parsed = new URL(url);
       const host = parsed.hostname.toLowerCase();
+      const inMusicSession = isMusicSessionUrl(mainWindow.webContents.getURL());
 
-      // Разрешаем нативное всплывающее окно ВК для проверок «Вы не робот» / авторизации с сохранением window.opener!
+      // Все проверки «Вы не робот» открываются СТРОГО внутри главного окна плеера (никаких внешних окон!)
+      if (isChallengeUrl(url)) {
+        if (inMusicSession) openChallengePopupWindow(url);
+        else mainWindow.webContents.loadURL(url);
+        return { action: 'deny' };
+      }
+
       if (
-        isChallengeUrl(url) ||
         isAuthHost(host) ||
         parsed.pathname.startsWith('/login') ||
         parsed.pathname.startsWith('/auth')
       ) {
+        // Во время входа на vk.ru/login открываем VK ID прямо в основном окне с темным дизайном, без второго окна!
+        if (!inMusicSession && (host.includes('vk.ru') || host.includes('vk.com'))) {
+          mainWindow.webContents.loadURL(url);
+          return { action: 'deny' };
+        }
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
             width: 480,
             height: 580,
             parent: mainWindow,
+            frame: false,
             modal: false,
             autoHideMenuBar: true,
-            backgroundColor: '#0c0c10',
+            backgroundColor: '#000000',
             icon: iconPath,
-            title: isChallengeUrl(url) ? 'Подтвердите действие — ВКонтакте' : 'Вход в аккаунт ВКонтакте',
+            title: 'VK Музыка — Авторизация',
             webPreferences: {
+              preload: path.join(__dirname, '..', 'preload', 'vk-preload.js'),
               nodeIntegration: false,
               contextIsolation: true,
               sandbox: true
@@ -718,12 +758,19 @@ async function createMainWindow() {
     handlePostAuthLanding(url);
   });
 
-  if (!IS_SMOKE_TEST) {
+  let windowShownOnce = false;
+  const showCleanMainWindowOnce = () => {
+    if (windowShownOnce || IS_SMOKE_TEST || shuttingDown || !mainWindow || mainWindow.isDestroyed()) return;
+    windowShownOnce = true;
     mainWindow.show();
     updateWindowsThumbar(false);
-  }
+  };
+
+  // Показываем окно только после первичной отрисовки черного интерфейса (или через 450 мс офлайн), исключая стартовую вспышку!
+  const fallbackShowTimer = !IS_SMOKE_TEST ? setTimeout(showCleanMainWindowOnce, 450) : null;
 
   mainWindow.once('ready-to-show', () => {
+    if (fallbackShowTimer) clearTimeout(fallbackShowTimer);
     if (IS_SMOKE_TEST) {
       console.log('SMOKE_TEST_READY');
       enterTrayBackgroundMode();
@@ -735,7 +782,13 @@ async function createMainWindow() {
         console.log('SMOKE_TEST_TRAY_QUIT');
         await shutdownApplication();
       }, 4000);
+    } else {
+      showCleanMainWindowOnce();
     }
+  });
+
+  mainWindow.on('resize', () => {
+    layoutEmbeddedChallengeView();
   });
 
   mainWindow.on('minimize', () => {
@@ -839,6 +892,10 @@ function setupIpcHandlers() {
     if (appUpdater) {
       appUpdater.downloadAndInstall();
     }
+  });
+
+  ipcMain.on('vkm:close-challenge-modal', () => {
+    closeInAppChallengeModal(false);
   });
 
   ipcMain.handle('sample-cover-colors', async (_e, coverUrl) => {

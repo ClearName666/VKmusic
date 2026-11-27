@@ -30,18 +30,35 @@ canvas[data-testid="lottie"],
   pointer-events: none !important;
 }
 
-/* Убираем кнопку «Перенос из других сервисов» по запросу пользователя */
-html.vkm-app-mode button[aria-label="Перенос из других сервисов"],
-html.vkm-app-mode [aria-label*="Перенос из других сервисов" i] {
+/* АНТИ-ВСПЫШКА САЙТА ВК (0 мс): пока наша оболочка #vkm-neon-shell не смонтирована,
+   контент страницы полностью прозрачен на чисто черном фоне #000000 — интерфейс ВК не может мелькнуть ни на 1 кадр! */
+html {
+  --layout-width: 100% !important;
+  --page-body-width: 100% !important;
+  --scroll-fixed-width: 100% !important;
+  --vkm-side-w: 220px;
+  background: #000000 !important;
+  background-color: #000000 !important;
+  color-scheme: dark !important;
+}
+
+html:not(.vkm-shell-ready) body > *:not(#vkm-neon-shell):not(#vkm-ambient-bg) {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+/* Убираем кнопку «Перенос из других сервисов» сразу при парсинге */
+button[aria-label="Перенос из других сервисов"],
+[aria-label*="Перенос из других сервисов" i] {
   display: none !important;
 }
 
-/* Визуально уводим верхний встроенный плеер ВК за пределы экрана (НЕ через display:none!),
-   чтобы его нативные React-кнопки Shuffle, Repeat и Лайк текущего трека всегда оставались живыми в DOM! */
-html.vkm-app-mode #spa_layout_content > div > section:first-child:has(svg[class*="repeat_"]):not(:has([role="tablist"])),
-html.vkm-app-mode #spa_layout_content > div > div:first-child:has(svg[class*="repeat_"]):not(:has([role="tablist"])),
-html.vkm-app-mode #spa_layout_content section:has(svg[class*="volume_"]):not(:has([role="tablist"])),
-html.vkm-app-mode #spa_layout_content section:has(svg[class*="mute_"]):not(:has([role="tablist"])) {
+/* Визуально уводим верхний встроенный плеер ВК за пределы экрана СРАЗУ с 0-й миллисекунды (НЕ через display:none!),
+   чтобы его нативные React-кнопки Shuffle, Repeat и Лайк оставались живыми в DOM и никогда не мелькали на экране! */
+#spa_layout_content > div > section:first-child:has(svg[class*="repeat_"]):not(:has([role="tablist"])),
+#spa_layout_content > div > div:first-child:has(svg[class*="repeat_"]):not(:has([role="tablist"])),
+#spa_layout_content section:has(svg[class*="volume_"]):not(:has([role="tablist"])),
+#spa_layout_content section:has(svg[class*="mute_"]):not(:has([role="tablist"])) {
   position: fixed !important;
   top: -260px !important;
   left: 0 !important;
@@ -56,17 +73,17 @@ html.vkm-app-mode #spa_layout_content section:has(svg[class*="mute_"]):not(:has(
   z-index: -1 !important;
 }
 
-/* Если ВК показывает встроенное модальное окно капчи/подтверждения внутри страницы — выводим его поверх всего по центру! */
-html.vkm-app-mode #boxes,
-html.vkm-app-mode .box_layout,
-html.vkm-app-mode [id*="box_layer"],
-html.vkm-app-mode [class*="ModalRoot" i],
-html.vkm-app-mode [class*="vkuiModalRoot" i],
-html.vkm-app-mode [class*="Captcha" i],
-html.vkm-app-mode [class*="NotRobot" i],
-html.vkm-app-mode body > div:has(iframe[src*="captcha" i]),
-html.vkm-app-mode body > div:has(iframe[src*="not_robot" i]),
-html.vkm-app-mode body > div:has(iframe[src*="challenge" i]) {
+/* Если ВК показывает встроенное модальное окно капчи/подтверждения внутри страницы — оформляем в темном стиле поверх всего по центру! */
+#boxes,
+.box_layout,
+[id*="box_layer"],
+[class*="ModalRoot" i],
+[class*="vkuiModalRoot" i],
+[class*="Captcha" i],
+[class*="NotRobot" i],
+body > div:has(iframe[src*="captcha" i]),
+body > div:has(iframe[src*="not_robot" i]),
+body > div:has(iframe[src*="challenge" i]) {
   z-index: 2147483647 !important;
 }
 
@@ -85,27 +102,19 @@ html.vkm-app-mode body > div:has(iframe[src*="challenge" i]) {
   background: #3e3e48;
 }
 
-html.vkm-app-mode {
-  --layout-width: 100% !important;
-  --page-body-width: 100% !important;
-  --scroll-fixed-width: 100% !important;
-  --vkm-side-w: 220px;
-  background: #000000 !important;
-}
-
 @media (max-width: 1020px) {
-  html.vkm-app-mode {
+  html {
     --vkm-side-w: 66px;
   }
 }
 
 @media (max-width: 680px) {
-  html.vkm-app-mode {
+  html {
     --vkm-side-w: 0px;
   }
 }
 
-/* Единый холст плавающего сочного градиента в нижних 52% экрана (охватывает и левое меню, и контент, а верх остается чисто черным #000000!) */
+/* Единый холст плавающего сочного градиента в нижних 52% экрана */
 #vkm-ambient-bg {
   position: fixed !important;
   left: 0 !important;
@@ -119,7 +128,7 @@ html.vkm-app-mode {
   mask-image: linear-gradient(to top, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.85) 38%, rgba(0, 0, 0, 0.25) 74%, rgba(0, 0, 0, 0) 100%) !important;
 }
 
-html.vkm-app-mode body {
+body {
   margin: 0 !important;
   padding-top: var(--vkm-top-offset, 46px) !important;
   padding-left: var(--vkm-side-w, 220px) !important;
@@ -187,8 +196,10 @@ html.vkm-mini-active #vkm-ambient-bg {
   mask-image: none !important;
 }
 
-html.vkm-app-mode #page_header_cont,
-html.vkm-app-mode [class*="TopNavigationWrapper__root"] {
+#page_header_cont,
+#page_header_wrap,
+[class*="TopNavigationWrapper__root"],
+[class*="TopNavigation__"] {
   position: fixed !important;
   top: -220px !important;
   left: 0 !important;
@@ -198,16 +209,16 @@ html.vkm-app-mode [class*="TopNavigationWrapper__root"] {
   pointer-events: none !important;
 }
 
-html.vkm-app-mode #page_wrap,
-html.vkm-app-mode #spa_root,
-html.vkm-app-mode #spa_root > .vkui__root,
-html.vkm-app-mode #layout_wrapper_root,
-html.vkm-app-mode #page_layout,
-html.vkm-app-mode [class*="LayoutWrapper__root"],
-html.vkm-app-mode [class*="LayoutWrapper__inner"],
-html.vkm-app-mode [class*="LayoutWrapper__body"],
-html.vkm-app-mode #page_body,
-html.vkm-app-mode [class*="LayoutWrapper__content"] {
+#page_wrap,
+#spa_root,
+#spa_root > .vkui__root,
+#layout_wrapper_root,
+#page_layout,
+[class*="LayoutWrapper__root"],
+[class*="LayoutWrapper__inner"],
+[class*="LayoutWrapper__body"],
+#page_body,
+[class*="LayoutWrapper__content"] {
   position: relative;
   z-index: 1;
   display: block !important;
@@ -224,7 +235,7 @@ html.vkm-app-mode [class*="LayoutWrapper__content"] {
   background: transparent !important;
 }
 
-html.vkm-app-mode #spa_layout_content {
+#spa_layout_content {
   display: block !important;
   width: 100% !important;
   max-width: clamp(820px, 96%, 1520px) !important;
@@ -234,7 +245,7 @@ html.vkm-app-mode #spa_layout_content {
   background: transparent !important;
 }
 
-html.vkm-app-mode #spa_layout_content section.vkuiInternalGroup {
+#spa_layout_content section.vkuiInternalGroup {
   background: rgba(10, 10, 14, 0.72) !important;
   border: 1px solid rgba(255, 255, 255, 0.075) !important;
   border-radius: 16px !important;
@@ -242,36 +253,36 @@ html.vkm-app-mode #spa_layout_content section.vkuiInternalGroup {
   margin-bottom: 16px !important;
 }
 
-html.vkm-app-mode [role="tablist"] a[role="tab"] {
+[role="tablist"] a[role="tab"] {
   border-radius: 10px !important;
 }
 
-html.vkm-app-mode [role="tablist"] a[role="tab"][aria-selected="true"] {
+[role="tablist"] a[role="tab"][aria-selected="true"] {
   background: rgba(255, 255, 255, 0.11) !important;
   color: #ffffff !important;
 }
 
-html.vkm-app-mode [data-testentitytag="audio"] {
+[data-testentitytag="audio"] {
   border-radius: 10px !important;
   contain: layout style;
 }
 
-html.vkm-app-mode [data-testentitytag="audio"]:hover {
+[data-testentitytag="audio"]:hover {
   background-color: rgba(255, 255, 255, 0.06) !important;
 }
 
-html.vkm-app-mode [data-testentitytag="audio"] img {
+[data-testentitytag="audio"] img {
   border-radius: 8px !important;
 }
 
-html.vkm-app-mode body > div > div.qvz1Bd {
+body > div > div.qvz1Bd {
   inset: 56px auto auto calc(50% + (var(--vkm-side-w, 220px) * 0.5)) !important;
   transform: translateX(-50%) !important;
   max-width: calc(100vw - var(--vkm-side-w, 220px) - 24px) !important;
   z-index: 2147483600 !important;
 }
 
-html.vkm-app-mode body > div div[role="dialog"] {
+body > div div[role="dialog"] {
   background: #0c0c10 !important;
   border: 1px solid rgba(255, 255, 255, 0.14) !important;
   border-radius: 18px !important;

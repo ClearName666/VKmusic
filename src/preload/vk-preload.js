@@ -101,16 +101,69 @@ function isVkSiteLoginPageUrl(rawUrl) {
   }
 }
 
-// Точечный безопасный CSS ТОЛЬКО для старой обертки vk.ru/login (строго по точным ID, БЕЗ опасных wildcard-селекторов [class*=...],
-// чтобы ни один компонент VK ID Web SDK / QR / подтверждения входа никогда не перекрывался!)
-const VK_SITE_LOGIN_CLEAN_CSS = `
+function isMusicPageOrLocalTestUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol === 'file:') return true;
+    const h = u.hostname.toLowerCase();
+    const p = (u.pathname || '').toLowerCase();
+    const isVkMain =
+      h === 'vk.ru' || h === 'www.vk.ru' || h === 'm.vk.ru' ||
+      h === 'vk.com' || h === 'www.vk.com' || h === 'm.vk.com';
+    if (!isVkMain) return false;
+    return (
+      p.startsWith('/audio') ||
+      p.startsWith('/music') ||
+      p.startsWith('/artist/') ||
+      p.startsWith('/artist?') ||
+      p.startsWith('/podcast') ||
+      p.startsWith('/al_audio.php')
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+// Единая черная тема (#000000) для ВСЕХ экранов входа (и vk.ru/login, и id.vk.ru):
+//  - Полностью убирает ярко-синий фон ВК (rgb(0,119,255) и фоновые обои sun9-*.vkuserphoto.ru)
+//  - Убирает верхнюю шапку «Создать страницу для бизнеса» и нижний копирайт сайта
+//  - Строго защищает корневой контейнер PageWrapper / Footer_pageWrapper через :not(...), чтобы карточка QR/входа всегда была видна!
+const UNIFIED_AUTH_DARK_CSS = `
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: #000000; }
+  ::-webkit-scrollbar-thumb { background: #22222b; border-radius: 99px; }
   html, body {
     background: #000000 !important;
     background-color: #000000 !important;
+    background-image: none !important;
     color: #f4f4f6 !important;
+    color-scheme: dark !important;
     overflow-x: hidden !important;
+    margin: 0 !important;
+  }
+  #root,
+  .vkui__root,
+  .vkuiAppRoot__host,
+  [class*="AuthRoot-module__rootContainer"],
+  [class*="PageWrapper_wrapper"],
+  [class*="DefaultSkin-module__root"],
+  #page_wrap,
+  #page_layout,
+  #page_body,
+  #content {
+    background: #000000 !important;
+    background-color: #000000 !important;
+    background-image: none !important;
   }
   #page_header_cont,
+  #page_header_wrap,
+  [class*="TopNavigation"],
+  header:not([class*="ContentHeader"]),
+  footer,
+  [class*="Footer_body"]:not([class*="PageWrapper"]):not([class*="pageWrapper"]),
+  [class*="Footer__"]:not([class*="PageWrapper"]):not([class*="pageWrapper"]),
+  [class*="LoginFooter"]:not([class*="PageWrapper"]):not([class*="pageWrapper"]),
+  [class*="PromoBox-module__mobileBox"],
   #side_bar,
   #index_lcolumn,
   .LoginMobilePromo,
@@ -119,7 +172,9 @@ const VK_SITE_LOGIN_CLEAN_CSS = `
   #stl_left,
   #stl_bg,
   #ads_left,
-  #ads_wrapper {
+  #ads_wrapper,
+  a[href*="vk.ru/business"],
+  a[href*="vk.com/business"] {
     display: none !important;
   }
   #page_wrap,
@@ -129,8 +184,7 @@ const VK_SITE_LOGIN_CLEAN_CSS = `
     width: 100% !important;
     max-width: 100% !important;
     margin: 0 auto !important;
-    padding-top: 40px !important;
-    background: transparent !important;
+    padding-top: 52px !important;
     box-sizing: border-box !important;
   }
   #index_rcolumn {
@@ -138,6 +192,74 @@ const VK_SITE_LOGIN_CLEAN_CSS = `
     width: 100% !important;
     max-width: 420px !important;
     margin: 24px auto !important;
+  }
+  #index_login,
+  .VkIdForm,
+  [class*="PromoBox-module__promoBoxWithQr"],
+  [class*="DefaultSkin-module__content"] {
+    background: #0d0d14 !important;
+    color: #f4f4f6 !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
+    border-radius: 20px !important;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.92) !important;
+  }
+  /* Сохраняем четкую белую подложку под самим SVG QR-кодом для мгновенного считывания камерой телефона */
+  svg[class*="QRCode"] {
+    background: #ffffff !important;
+    padding: 10px !important;
+    border-radius: 14px !important;
+    box-sizing: content-box !important;
+  }
+`;
+
+// Единая черная тема (#000000) для экрана «Подтвердите, что вы человек / не робот» (/challenge.html и not_robot_captcha)
+const UNIFIED_CHALLENGE_DARK_CSS = `
+  html, body, #root, .vkui__root, [class*="AuthRoot-module__rootContainer"] {
+    background: #06060a !important;
+    background-color: #06060a !important;
+    background-image: none !important;
+    color: #f4f4f6 !important;
+    color-scheme: dark !important;
+    margin: 0 !important;
+    overflow-x: hidden !important;
+  }
+  header, footer, #page_header_cont, #footer_wrap {
+    display: none !important;
+  }
+  .modal {
+    background: #0e0e16 !important;
+    color: #f4f4f6 !important;
+    border: 1px solid rgba(255, 255, 255, 0.12) !important;
+    border-radius: 20px !important;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.92) !important;
+  }
+  .modal h1, .modal h2, .modal p, .modal div, .modal span {
+    color: #f4f4f6 !important;
+  }
+  .modal button, .modal .button, .modal input[type="submit"] {
+    background: linear-gradient(135deg, #0077ff 0%, #8f2bff 52%, #ff2a8a 100%) !important;
+    color: #ffffff !important;
+    border: none !important;
+    border-radius: 10px !important;
+    font-weight: 600 !important;
+    cursor: pointer !important;
+  }
+`;
+
+// Черный защитный экран на время транзитных редиректов (/feed -> /audios после QR-входа), чтобы сайт ВК не мелькнул ни на 1 мс!
+const TRANSIT_SHIELD_CSS = `
+  html, body {
+    background: #000000 !important;
+    background-color: #000000 !important;
+    margin: 0 !important;
+    overflow: hidden !important;
+    color-scheme: dark !important;
+  }
+  body > *:not(#vkm-auth-titlebar) {
+    opacity: 0 !important;
+    pointer-events: none !important;
+    position: fixed !important;
+    top: -9999px !important;
   }
 `;
 
@@ -380,6 +502,13 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     </footer>
 
     <div class="toast hidden" id="toast"></div>
+
+    <div class="challenge-backdrop hidden" id="challenge-backdrop">
+      <div class="cb-bar">
+        <span>Подтверждение безопасности ВКонтакте</span>
+        <button class="cb-close" id="cb-close" type="button">Закрыть ✕</button>
+      </div>
+    </div>
   `;
 
   shadowRoot.appendChild(root);
@@ -414,6 +543,8 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     ubInstall: $('ub-install'),
     ubLater: $('ub-later'),
     ubClose: $('ub-close'),
+    chBackdrop: $('challenge-backdrop'),
+    cbClose: $('cb-close'),
     title: $('p-title'),
     artist: $('p-artist'),
     likeBtn: $('c-like'),
@@ -867,6 +998,7 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
   const hideUpdateBanner = () => els.updBanner.classList.add('hidden');
   els.ubLater.addEventListener('click', hideUpdateBanner);
   els.ubClose.addEventListener('click', hideUpdateBanner);
+  els.cbClose.addEventListener('click', () => bridge.closeChallenge());
 
   els.speed.addEventListener('click', () => {
     const i = RATES.findIndex((r) => Math.abs(r - curRate) < 0.01);
@@ -1073,62 +1205,149 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
         els.ubLater.classList.remove('hidden');
         toast(u.message || 'Не удалось проверить обновления');
       }
+    },
+    setChallengeModalOpen(isOpen) {
+      els.chBackdrop.classList.toggle('hidden', !isOpen);
     }
   };
 }
 
 const assets = ipcRenderer.sendSync('get-vk-assets-sync') || {};
 
-function mountMinimalDragTitlebar(titleText) {
+function runWhenRootReady(fn) {
+  if (document.documentElement) {
+    fn();
+    return;
+  }
+  const obs = new MutationObserver(() => {
+    if (document.documentElement) {
+      obs.disconnect();
+      fn();
+    }
+  });
+  obs.observe(document, { childList: true });
+  window.addEventListener(
+    'DOMContentLoaded',
+    () => {
+      obs.disconnect();
+      fn();
+    },
+    { once: true }
+  );
+}
+
+// Фирменная единая шапка приложения 46px + нижнее фоновое свечение для экранов входа, проверки и загрузки
+// Использует Constructable Stylesheets (adoptedStyleSheets), которые не блокируются строгим CSP на id.vk.ru!
+function mountUnifiedStandaloneFrame(subtitleText, showTransitLoader = false) {
   if (document.getElementById('vkm-auth-titlebar')) return;
   const host = document.createElement('div');
   host.id = 'vkm-auth-titlebar';
   const sr = host.attachShadow({ mode: 'open' });
-  sr.innerHTML = `
-    <style>
-      .bar {
-        position: fixed; top: 0; left: 0; right: 0; height: 34px;
-        background: rgba(0, 0, 0, 0.88); border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-        display: flex; align-items: center; justify-content: space-between;
-        padding: 0 6px 0 14px; z-index: 2147483647; -webkit-app-region: drag;
-        font-family: 'Segoe UI', system-ui, sans-serif; color: #fff; user-select: none;
-      }
-      .title { font-size: 12.5px; font-weight: 600; color: #f4f4f6; }
-      .btns { display: flex; gap: 2px; -webkit-app-region: no-drag; }
-      button {
-        width: 34px; height: 26px; border: none; border-radius: 6px;
-        background: transparent; color: #9a9aa6; cursor: pointer; font-size: 13px;
-      }
-      button:hover { color: #ffffff; background: #1c1c24; }
-      button.cl:hover { background: #e11d48; color: #fff; }
-    </style>
+  const frameCss = `
+    :host { all: initial; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    .bar {
+      position: fixed; top: 0; left: 0; right: 0; height: 46px;
+      background: #000000; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 6px 0 14px; z-index: 2147483647; -webkit-app-region: drag;
+      font-family: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif; color: #fff; user-select: none;
+    }
+    .left { display: flex; align-items: center; gap: 10px; }
+    .brand-icon {
+      width: 27px; height: 27px; border-radius: 8px;
+      background: linear-gradient(135deg, #0077ff 0%, #8f2bff 52%, #ff2a8a 100%);
+      display: flex; align-items: center; justify-content: center; gap: 2px;
+    }
+    .brand-icon i { display: block; width: 2.3px; border-radius: 99px; background: #fff; }
+    .brand-icon i:nth-child(1) { height: 6px; }
+    .brand-icon i:nth-child(2) { height: 12px; }
+    .brand-icon i:nth-child(3) { height: 16px; }
+    .brand-icon i:nth-child(4) { height: 11px; }
+    .brand-icon i:nth-child(5) { height: 6px; }
+    .name { font-size: 14px; font-weight: 700; color: #ffffff; }
+    .sub {
+      font-size: 11.5px; font-weight: 600; color: #a498ff;
+      padding: 2px 9px; border-radius: 99px;
+      background: rgba(143, 43, 255, 0.14); border: 1px solid rgba(143, 43, 255, 0.3);
+    }
+    .btns { display: flex; gap: 2px; -webkit-app-region: no-drag; }
+    button {
+      width: 36px; height: 30px; border: none; border-radius: 7px;
+      background: transparent; color: #9a9aa6; cursor: pointer; font-size: 13px;
+    }
+    button:hover { color: #ffffff; background: #181820; }
+    button.cl:hover { background: #e11d48; color: #fff; }
+    .ambient {
+      position: fixed; left: 0; right: 0; bottom: 0; height: 48vh; pointer-events: none; z-index: 0;
+      background: radial-gradient(ellipse at 50% 100%, rgba(138, 45, 255, 0.22) 0%, rgba(0, 119, 255, 0.08) 45%, transparent 75%);
+    }
+    .loader-wrap {
+      position: fixed; inset: 46px 0 0 0; background: #000000;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+      z-index: 2147483640; font-family: 'Segoe UI', system-ui, sans-serif; color: #f4f4f6;
+    }
+    .spin {
+      width: 38px; height: 38px; border-radius: 50%;
+      border: 3px solid rgba(255,255,255,0.12); border-top-color: #8f2bff;
+      animation: sp 0.75s linear infinite;
+    }
+    @keyframes sp { to { transform: rotate(360deg); } }
+  `;
+  try {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(frameCss);
+    sr.adoptedStyleSheets = [sheet];
+  } catch (_) {
+    const st = document.createElement('style');
+    st.textContent = frameCss;
+    sr.appendChild(st);
+  }
+
+  const wrap = document.createElement('div');
+  wrap.innerHTML = `
+    <div class="ambient"></div>
     <div class="bar">
-      <span class="title">${titleText}</span>
+      <div class="left">
+        <div class="brand-icon"><i></i><i></i><i></i><i></i><i></i></div>
+        <span class="name">VK Музыка</span>
+        <span class="sub">${subtitleText}</span>
+      </div>
       <div class="btns">
         <button id="a-min" title="Свернуть">—</button>
+        <button id="a-max" title="Развернуть">□</button>
         <button id="a-cl" class="cl" title="Свернуть в трей">✕</button>
       </div>
     </div>
+    ${showTransitLoader ? '<div class="loader-wrap"><div class="spin"></div><div style="font-size:14px;font-weight:600;">Загружаем вашу медиатеку...</div></div>' : ''}
   `;
+  sr.appendChild(wrap);
   document.documentElement.appendChild(host);
   sr.getElementById('a-min').addEventListener('click', () => ipcRenderer.send('window-control', 'minimize'));
+  sr.getElementById('a-max').addEventListener('click', () => ipcRenderer.send('window-control', 'maximize'));
   sr.getElementById('a-cl').addEventListener('click', () => ipcRenderer.send('window-control', 'hide-to-tray'));
 }
 
-if (isChallengeUrl(window.location.href)) {
-  // На странице проверки «Вы не робот» НИЧЕГО не скрываем и не блокируем — только рисуем тонкую шапку окна
-  window.addEventListener('DOMContentLoaded', () => {
-    mountMinimalDragTitlebar('VK Музыка — Подтверждение безопасности');
+const initialHref = window.location.href;
+
+if (isChallengeUrl(initialHref)) {
+  webFrame.insertCSS(UNIFIED_CHALLENGE_DARK_CSS);
+  runWhenRootReady(() => {
+    // Если проверка открыта во встроенной карточке поверх плеера (ширина <= 500px), внешняя шапка уже есть у главного окна!
+    if (!window.innerWidth || window.innerWidth > 500) {
+      mountUnifiedStandaloneFrame('Подтверждение безопасности', false);
+    }
   });
-} else if (isStandaloneVkIdUrl(window.location.href)) {
-  // На id.vk.ru / login.vk.ru / oauth.vk.ru НЕ применяем НИКАКОГО CSS к DOM страницы, чтобы форма входа/подтверждения работала на 100%!
-  window.addEventListener('DOMContentLoaded', () => {
-    mountMinimalDragTitlebar('VK Музыка — Авторизация VK ID');
+} else if (isStandaloneVkIdUrl(initialHref) || isVkSiteLoginPageUrl(initialHref)) {
+  webFrame.insertCSS(UNIFIED_AUTH_DARK_CSS);
+  runWhenRootReady(() => {
+    mountUnifiedStandaloneFrame('Вход в аккаунт', false);
   });
-} else if (isVkSiteLoginPageUrl(window.location.href)) {
-  webFrame.insertCSS(VK_SITE_LOGIN_CLEAN_CSS);
-  window.addEventListener('DOMContentLoaded', () => {
-    mountMinimalDragTitlebar('VK Музыка — Вход в аккаунт');
+} else if (!isMusicPageOrLocalTestUrl(initialHref)) {
+  // Транзитные страницы после входа (/feed и др.) полностью закрыты черным экраном загрузки — сайт ВК не мелькает ни на 1 мс!
+  webFrame.insertCSS(TRANSIT_SHIELD_CSS);
+  runWhenRootReady(() => {
+    mountUnifiedStandaloneFrame('Синхронизация входа', true);
   });
 } else {
   if (assets.vkCleanCss) {
@@ -1655,6 +1874,12 @@ if (isChallengeUrl(window.location.href)) {
     }
   });
 
+  ipcRenderer.on('vkm:challenge-modal', (_e, payload) => {
+    if (shellController) {
+      shellController.setChallengeModalOpen(!!(payload && payload.open));
+    }
+  });
+
   ipcRenderer.on('vkm:command', (_e, cmd) => dispatchCommand(cmd));
   ipcRenderer.on('vkm:mini-mode', (_e, mini) => {
     if (shellController) shellController.setMiniMode(mini);
@@ -1701,11 +1926,12 @@ if (isChallengeUrl(window.location.href)) {
     true
   );
 
-  window.addEventListener('DOMContentLoaded', () => {
+  // Монтируем оболочку плеера МГНОВЕННО при появлении <html> (до DOMContentLoaded!),
+  // чтобы интерфейс сайта ВК никогда не мог вспыхнуть на экране при загрузке или обновлении страницы!
+  function mountMusicShellImmediately() {
+    if (!document.documentElement) return;
     document.documentElement.classList.add('vkm-app-mode');
-    detectUserIdFromDom();
 
-    // Монтируем фоновый холст нижних 50% экрана под левым меню и контентом
     let ambientCanvas = document.getElementById('vkm-ambient-bg');
     if (!ambientCanvas) {
       ambientCanvas = document.createElement('canvas');
@@ -1720,7 +1946,7 @@ if (isChallengeUrl(window.location.href)) {
       document.documentElement.appendChild(host);
 
       shellController = mountCleanShell(sr, ambientCanvas, assets.shellCss || '', {
-        appVersion: assets.appVersion || '1.0.0',
+        appVersion: assets.appVersion || '1.0.2',
         cmd: (c) => dispatchCommand(c),
         win: (action) => ipcRenderer.send('window-control', action),
         history: (act) => ipcRenderer.send('nav-history-action', act),
@@ -1728,6 +1954,7 @@ if (isChallengeUrl(window.location.href)) {
         logout: () => ipcRenderer.invoke('logout-vk'),
         checkUpdates: () => ipcRenderer.send('vkm:check-updates'),
         installUpdate: () => ipcRenderer.send('vkm:install-update'),
+        closeChallenge: () => ipcRenderer.send('vkm:close-challenge-modal'),
         syncFxState: (enabled) => {
           fxActiveFlag = enabled;
           ipcRenderer.send('sync-media-main', { fxEnabled: enabled });
@@ -1735,6 +1962,15 @@ if (isChallengeUrl(window.location.href)) {
       });
       shellController.updateRoute(getActiveSection());
     }
+
+    document.documentElement.classList.add('vkm-shell-ready');
+  }
+
+  runWhenRootReady(mountMusicShellImmediately);
+  window.addEventListener('DOMContentLoaded', () => {
+    mountMusicShellImmediately();
+    detectUserIdFromDom();
+    if (shellController) shellController.updateRoute(getActiveSection());
   });
 
   window.addEventListener('popstate', () => {

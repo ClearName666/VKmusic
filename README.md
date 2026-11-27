@@ -4,7 +4,7 @@
 
 **Отдельное быстрое десктопное приложение для ВКонтакте Музыки и Подкастов на движке Chromium — без ленты новостей, мессенджера, клипов и рекламы.**
 
-[![Скачать установщик](https://img.shields.io/badge/⬇_СКАЧАТЬ_УСТАНОВЩИК-VK--Music--Setup--1.0.1.exe-8f2bff?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/ClearName666/VKmusic/releases/latest/download/VK-Music-Setup-1.0.1.exe)
+[![Скачать установщик](https://img.shields.io/badge/⬇_СКАЧАТЬ_УСТАНОВЩИК-VK--Music--Setup--1.0.2.exe-8f2bff?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/ClearName666/VKmusic/releases/latest/download/VK-Music-Setup-1.0.2.exe)
 [![Все релизы](https://img.shields.io/github/v/release/ClearName666/VKmusic?style=for-the-badge&label=Версия&color=0077ff)](https://github.com/ClearName666/VKmusic/releases/latest)
 [![Платформа](https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64)-14141d?style=for-the-badge&logo=windows)](https://github.com/ClearName666/VKmusic/releases)
 [![Лицензия](https://img.shields.io/badge/License-MIT-ff2a8a?style=for-the-badge)](./LICENSE)
@@ -18,8 +18,8 @@
 Вам **не нужно** устанавливать Node.js или распаковывать архивы вручную — проект распространяется как полноценный стандартный установщик Windows:
 
 1. **Скачайте единый файл установщика:**  
-   👉 **[Скачать `VK-Music-Setup-1.0.1.exe` (Windows 10/11 x64)](https://github.com/ClearName666/VKmusic/releases/latest/download/VK-Music-Setup-1.0.1.exe)** *(или выберите нужную версию во вкладке **[Releases](https://github.com/ClearName666/VKmusic/releases)** справа)*.
-2. Запустите скачанный файл `VK-Music-Setup-1.0.1.exe` и нажмите **«Установить VK Музыку»**.
+   👉 **[Скачать `VK-Music-Setup-1.0.2.exe` (Windows 10/11 x64)](https://github.com/ClearName666/VKmusic/releases/latest/download/VK-Music-Setup-1.0.2.exe)** *(или выберите нужную версию во вкладке **[Releases](https://github.com/ClearName666/VKmusic/releases)** справа)*.
+2. Запустите скачанный файл `VK-Music-Setup-1.0.2.exe` и нажмите **«Установить VK Музыку»**.
    - Программа аккуратно установится в `%LOCALAPPDATA%\Programs\VKMusic`, создаст ярлыки на **Рабочем столе** и в меню **«Пуск»**, а также появится в стандартном списке *«Установленные приложения»* Windows со штатным деинсталлятором.
 3. При первом запуске отсканируйте **QR-код** камерой телефона (или войдите через VK ID) — **сессия надёжно сохраняется**, повторно входить при перезапусках и обновлениях не нужно!
 
@@ -35,7 +35,7 @@
 ### Мини-плеер поверх окон (без прокрутки), кастомное меню системного трея и настройки 144 FPS
 ![Мини-плеер, трей и настройки](./docs/screenshots/mini-and-tray.png)
 
-### Современный установщик Windows 11 (`VK-Music-Setup-1.0.1.exe`)
+### Современный установщик Windows 11 (`VK-Music-Setup-1.0.2.exe`)
 ![Установщик VK Музыки](./docs/screenshots/installer-preview.png)
 
 ---
@@ -87,7 +87,7 @@ npm test
 # 5. Сборка портативной папки .exe (dist/)
 npm run build
 
-# 6. Сборка единого Windows-инсталлятора Setup EXE (release/VK-Music-Setup-1.0.1.exe)
+# 6. Сборка единого Windows-инсталлятора Setup EXE (release/VK-Music-Setup-1.0.2.exe)
 npm run dist
 ```
 
