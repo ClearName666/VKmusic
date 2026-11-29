@@ -79,13 +79,17 @@ const SELFTEST_MOCK_VK_HTML: &str = r#"<!DOCTYPE html>
       <svg class="vkuiIcon--volume_24"></svg>
     </section>
     <section id="main-tabs-sec" class="vkuiInternalGroup" style="height: 2400px;">
-      <div role="tablist"><a role="tab" href="?section=general">Главная</a></div>
+      <div role="tablist">
+        <a role="tab" href="?section=general" onclick="event.preventDefault()">Главная</a>
+        <a role="tab" href="?section=all" onclick="event.preventDefault()">Моя музыка</a>
+      </div>
       <div role="group">
         <button id="btn-upload" aria-label="Загрузить аудиозапись">Upload</button>
         <button id="btn-transfer" aria-label="Перенос из других сервисов">Transfer</button>
       </div>
       <div data-testentitytag="audio" data-audio-id="100_1" id="track-1">
         <div role="button"><span>&#12501;&#12463;&#12525;&#12454;</span></div>
+        <a href="/artist/synth" id="t1-artist-link" onclick="event.preventDefault()">Turbo Artist</a>
       </div>
       <div data-testentitytag="audio" data-audio-id="100_2" id="track-2">
         <img id="t2-cov" alt="" />
@@ -445,8 +449,11 @@ fn main() {
         turbo_cache.set_section_snapshot(
             "general",
             json!({
-                "playlists": [{ "title": "Cached Synthwave", "sub": "2026", "href": "/music/playlist/1_1", "thumb": "" }],
-                "tracks": [{ "audioId": "100_99", "title": "Cached Track One", "artist": "Turbo Artist", "duration": 185, "durText": "3:05", "cover": "", "thumb": "" }]
+                "version": 3,
+                "domHtml": "<section class=\"vkuiInternalGroup\"><div>Cached Synthwave</div><div data-testentitytag=\"audio\" data-audio-id=\"100_1\"><div role=\"button\"><span>Cached Track One</span></div></div></section>",
+                "inlineCss": "",
+                "trackKeys": ["100_1"],
+                "playlistKeys": []
             }),
         );
         app_state.last_track = Some(LastTrackSnapshot {
@@ -1688,7 +1695,7 @@ fn run_e2e_self_test_step(
                 .unwrap();
         }
         4 => {
-            // Тест 4: Проверка восстановленного Shuffle, Лайка, Повтора (Repeat), громкости и TurboCache
+            // Тест 4: Умная подгрузка (.vkm-smart-added ТОЛЬКО у нового трека), защита от рассинхрона при кликах по вкладкам и артистам, Shuffle, Лайк, Repeat, громкость и TurboCache
             toggle_mini_mode(main_window, main_webview, rt);
             let before = rt.turbo_cache.get_cache_stats();
             let after = rt.turbo_cache.clear_all_caches();
@@ -1696,12 +1703,37 @@ fn run_e2e_self_test_step(
                 let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err("TurboCache clear failed".into())));
                 return;
             }
+            // Восстанавливаем снимок раздела для последующего офлайн-теста Шага 8
+            rt.turbo_cache.set_section_snapshot(
+                "general",
+                json!({
+                    "version": 3,
+                    "domHtml": "<section class=\"vkuiInternalGroup\"><div>Cached Synthwave</div><div data-testentitytag=\"audio\" data-audio-id=\"100_1\"><div role=\"button\"><span>Cached Track One</span></div></div></section>",
+                    "inlineCss": "",
+                    "trackKeys": ["100_1"],
+                    "playlistKeys": []
+                }),
+            );
 
             let p = proxy.clone();
             main_webview
                 .evaluate_script_with_callback(
                     r#"
                     (() => {
+                        const sr = document.getElementById('vkm-neon-shell').shadowRoot;
+                        const track1Animated = document.getElementById('track-1').classList.contains('vkm-smart-added');
+                        const track2Animated = document.getElementById('track-2').classList.contains('vkm-smart-added');
+                        const mirrorUnmounted = !document.getElementById('vkm-dom-mirror');
+
+                        // Имитируем быстрые переключения Главная <-> Моя музыка и клик по ссылке артиста другого трека
+                        document.getElementById('t1-artist-link').click();
+                        sr.querySelector('.nav-btn[data-sec="all"]').click();
+                        sr.querySelector('.nav-btn[data-sec="general"]').click();
+                        sr.querySelector('.nav-btn[data-sec="all"]').click();
+                        sr.querySelector('.nav-btn[data-sec="general"]').click();
+
+                        const stayedSettled = document.documentElement.classList.contains('vkm-content-settled');
+                        const bottomTitle = sr.getElementById('p-title').textContent;
                         const addClicks = window.__stats.inlineAddClicks;
                         const shufActive = document.getElementById('vk-shuf-btn').getAttribute('data-testactive');
                         const a = new Audio();
@@ -1710,6 +1742,11 @@ fn run_e2e_self_test_step(
                         a.volume = 1.0;
                         const palSnap = window.__vkmDebugPalette ? window.__vkmDebugPalette() : null;
                         return JSON.stringify({
+                            track1Animated,
+                            track2Animated,
+                            mirrorUnmounted,
+                            stayedSettled,
+                            bottomTitle,
                             addClicks,
                             shufActive,
                             loopFlag: a.loop,
@@ -1725,6 +1762,15 @@ fn run_e2e_self_test_step(
                             let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 4 JSON: {unq}"))));
                             return;
                         };
+                        if v["track1Animated"] != json!(false)
+                            || v["track2Animated"] != json!(true)
+                            || v["mirrorUnmounted"] != json!(true)
+                            || v["stayedSettled"] != json!(true)
+                            || v["bottomTitle"] != json!("Track Two")
+                        {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 4 smart diff / track sync failed: {v}"))));
+                            return;
+                        }
                         if v["addClicks"] != json!(1) || v["shufActive"] != json!("true") || v["loopFlag"] != json!(true) {
                             let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 4 audio/shuffle failed: {v}"))));
                             return;
@@ -1831,11 +1877,14 @@ fn run_e2e_self_test_step(
                         const sr = document.getElementById('vkm-neon-shell').shadowRoot;
                         const obHidden = sr.getElementById('offline-banner').classList.contains('hidden-state');
                         const obTitle = sr.getElementById('ob-title').textContent;
-                        const stageHtml = sr.getElementById('content-curtain').innerHTML;
+                        const mir = document.getElementById('vkm-dom-mirror');
+                        const stageHtml = mir ? mir.innerHTML : '';
+                        const curtainSettled = sr.getElementById('content-curtain').classList.contains('settled');
                         const lastSongTitle = sr.getElementById('p-title').textContent;
                         return JSON.stringify({
                             obHidden,
                             obTitle,
+                            curtainSettled,
                             hasCachedPlaylist: stageHtml.includes('Cached Synthwave'),
                             hasCachedTrack: stageHtml.includes('Cached Track One'),
                             lastSongTitle
@@ -1850,11 +1899,12 @@ fn run_e2e_self_test_step(
                         };
                         if v["obHidden"] != json!(false)
                             || v["obTitle"] != json!("Нет подключения к интернету")
+                            || v["curtainSettled"] != json!(true)
                             || v["hasCachedPlaylist"] != json!(true)
                             || v["hasCachedTrack"] != json!(true)
                             || v["lastSongTitle"] != json!("Cached Last Song")
                         {
-                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Offline cache stage check failed: {v}"))));
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Offline cache mirror check failed: {v}"))));
                             return;
                         }
                         let _ = p.send_event(UserEvent::MainNavigateTo("http://vkm.localhost/login".into()));

@@ -23,13 +23,20 @@ fn find_webview2_loader_dll(cargo_home: &Path) -> Option<PathBuf> {
 }
 
 fn compile_utf16_rc(icon_path: &Path, out_dir: &Path, file_desc: &str, orig_name: &str) {
+    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.0.2".to_string());
+    let parts: Vec<u32> = ver.split('.').map(|s| s.parse().unwrap_or(0)).collect();
+    let (maj, min, pat) = (
+        *parts.first().unwrap_or(&2),
+        *parts.get(1).unwrap_or(&0),
+        *parts.get(2).unwrap_or(&2),
+    );
     let ico_escaped = icon_path.to_string_lossy().replace('\\', "\\\\");
     let rc_text = format!(
         "#pragma code_page(65001)\r\n\
          1 ICON \"{ico_escaped}\"\r\n\
          1 VERSIONINFO\r\n\
-         FILEVERSION 2,0,0,0\r\n\
-         PRODUCTVERSION 2,0,0,0\r\n\
+         FILEVERSION {maj},{min},{pat},0\r\n\
+         PRODUCTVERSION {maj},{min},{pat},0\r\n\
          BEGIN\r\n\
            BLOCK \"StringFileInfo\"\r\n\
            BEGIN\r\n\
@@ -37,11 +44,11 @@ fn compile_utf16_rc(icon_path: &Path, out_dir: &Path, file_desc: &str, orig_name
              BEGIN\r\n\
                VALUE \"CompanyName\", \"VK Music Desktop\\0\"\r\n\
                VALUE \"FileDescription\", \"{file_desc}\\0\"\r\n\
-               VALUE \"FileVersion\", \"2.0.0.0\\0\"\r\n\
+               VALUE \"FileVersion\", \"{maj}.{min}.{pat}.0\\0\"\r\n\
                VALUE \"InternalName\", \"{orig_name}\\0\"\r\n\
                VALUE \"OriginalFilename\", \"{orig_name}\\0\"\r\n\
                VALUE \"ProductName\", \"VK Музыка\\0\"\r\n\
-               VALUE \"ProductVersion\", \"2.0.0.0\\0\"\r\n\
+               VALUE \"ProductVersion\", \"{maj}.{min}.{pat}.0\\0\"\r\n\
              END\r\n\
            END\r\n\
            BLOCK \"VarFileInfo\"\r\n\

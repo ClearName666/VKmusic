@@ -47,14 +47,19 @@ html {
   color-scheme: dark !important;
 }
 
-html:not(.vkm-content-settled) body > *:not(#vkm-neon-shell):not(#vkm-ambient-bg) {
+html:not(.vkm-content-settled) body > *:not(#vkm-neon-shell):not(#vkm-ambient-bg):not(#vkm-dom-mirror) {
   opacity: 0 !important;
   pointer-events: none !important;
+  position: fixed !important;
+  top: var(--vkm-top-offset, 46px) !important;
+  left: var(--vkm-side-w, 220px) !important;
+  right: 0 !important;
+  z-index: -1 !important;
 }
 
 html.vkm-content-settled #page_wrap,
 html.vkm-content-settled #spa_root {
-  transition: opacity 0.16s ease !important;
+  opacity: 1 !important;
 }
 
 /* Убираем кнопку «Перенос из других сервисов» сразу при парсинге */
@@ -261,8 +266,11 @@ html.vkm-mini-active #vkm-ambient-bg {
   background: transparent !important;
 }
 
-#spa_layout_content {
+#spa_layout_content,
+#vkm-dom-mirror {
   display: block !important;
+  position: relative !important;
+  z-index: 1 !important;
   width: 100% !important;
   max-width: clamp(820px, 96%, 1520px) !important;
   margin: 0 auto !important;
@@ -271,12 +279,51 @@ html.vkm-mini-active #vkm-ambient-bg {
   background: transparent !important;
 }
 
-#spa_layout_content section.vkuiInternalGroup {
+#spa_layout_content section.vkuiInternalGroup,
+#vkm-dom-mirror section.vkuiInternalGroup {
   background: rgba(10, 10, 14, 0.72) !important;
   border: 1px solid rgba(255, 255, 255, 0.075) !important;
   border-radius: 16px !important;
   box-shadow: none !important;
   margin-bottom: 16px !important;
+}
+
+/* Умная плавная анимация ТОЛЬКО для новых треков и изменившихся плейлистов при фоновой синхронизации! */
+@keyframes vkmSmartAdded {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+    background-color: rgba(168, 85, 247, 0.14);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    background-color: rgba(168, 85, 247, 0.07);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    background-color: transparent;
+  }
+}
+
+@keyframes vkmSmartRowEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.vkm-smart-added {
+  animation: vkmSmartAdded 0.38s cubic-bezier(0.22, 1, 0.36, 1) both !important;
+}
+
+.vkm-smart-row-enter {
+  animation: vkmSmartRowEnter 0.22s cubic-bezier(0.22, 1, 0.36, 1) both !important;
 }
 
 [role="tablist"] a[role="tab"] {

@@ -144,8 +144,12 @@ impl TurboCache {
         if legacy_palette_file.exists() {
             let _ = fs::remove_file(&legacy_palette_file);
         }
-        let palette_file = turbo_dir.join("palettes-v2.json");
-        let section_snap_file = turbo_dir.join("section-snapshots.json");
+        let legacy_palette_v2 = turbo_dir.join("palettes-v2.json");
+        if legacy_palette_v2.exists() {
+            let _ = fs::remove_file(&legacy_palette_v2);
+        }
+        let palette_file = turbo_dir.join("palettes-v3.json");
+        let section_snap_file = turbo_dir.join("dom-mirror-v3.json");
 
         let _ = fs::create_dir_all(&media_dir);
 

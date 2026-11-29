@@ -174,7 +174,8 @@
     artist: '',
     cover: '',
     audioId: '',
-    duration: 0
+    duration: 0,
+    setAt: 0
   };
 
   let lastSmtcSignature = '';
@@ -470,8 +471,18 @@
               const parsed = extractMetaObj(val);
               if (parsed) {
                 cachedVkMeta = parsed;
-                if (parsed.title && externalTrackHint.title && parsed.title !== externalTrackHint.title) {
-                  externalTrackHint = { title: '', artist: '', cover: '', audioId: '', duration: 0 };
+                if (parsed.title) {
+                  const sameSong =
+                    externalTrackHint.title &&
+                    parsed.title.toLowerCase().trim() === externalTrackHint.title.toLowerCase().trim();
+                  externalTrackHint = {
+                    title: parsed.title,
+                    artist: parsed.artist || (sameSong ? externalTrackHint.artist : ''),
+                    cover: parsed.cover || (sameSong ? externalTrackHint.cover : ''),
+                    audioId: sameSong ? externalTrackHint.audioId : '',
+                    duration: sameSong ? externalTrackHint.duration : 0,
+                    setAt: 0
+                  };
                 }
                 setTimeout(() => broadcastMediaState(true), 0);
               }
@@ -553,6 +564,53 @@
     } catch (_) {}
   }
 
+  // Читает 100% реальный играющий трек напрямую из встроенной полосы плеера ВК (СТРОГО исключая списки треков и вкладки!)
+  function readTrueVkInlinePlayerMeta() {
+    try {
+      const sections = document.querySelectorAll('#spa_layout_content section');
+      for (const sec of sections) {
+        if (sec.querySelector('[role="tablist"], [data-testentitytag="audio"]')) continue;
+        if (!sec.querySelector('svg[class*="repeat_"]')) continue;
+        if (!sec.querySelector('svg[class*="volume_"], svg[class*="mute_"], svg[class*="shuffle_"]')) continue;
+
+        const img = sec.querySelector('img');
+        const cover = img ? img.currentSrc || img.src || '' : '';
+        const titleLink = sec.querySelector('a[href^="/audio"]');
+        const artistLinks = sec.querySelectorAll('a[href*="/artist/"], a[href*="performer=1"]');
+        let title = titleLink ? decodeEntities(titleLink.textContent.trim()) : '';
+        let artist =
+          artistLinks.length > 0
+            ? decodeEntities(
+                Array.from(artistLinks)
+                  .map((a) => a.textContent.trim())
+                  .filter(Boolean)
+                  .join(', ')
+              )
+            : '';
+
+        if (!title || !artist) {
+          const texts = Array.from(sec.querySelectorAll('span, div, a'))
+            .filter(
+              (el) =>
+                el.children.length === 0 &&
+                !el.closest('button') &&
+                el.textContent.trim().length > 0 &&
+                !/^\d{1,2}:\d{2}(:\d{2})?$/.test(el.textContent.trim()) &&
+                !/^\d+%$/.test(el.textContent.trim())
+            )
+            .map((el) => decodeEntities(el.textContent.trim()));
+          if (!title && texts[0]) title = texts[0];
+          if (!artist && texts[1] && texts[1] !== title) artist = texts[1];
+        }
+
+        if (title || cover) {
+          return { title, artist, cover };
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   function broadcastMediaState(forceImmediate) {
     const now = performance.now();
     if (!forceImmediate && now - lastTimeEmitMs < 950) {
@@ -561,6 +619,7 @@
     lastTimeEmitMs = now;
 
     const msMeta = readVkMediaSessionMeta();
+    const inlineMeta = readTrueVkInlinePlayerMeta();
     const apMeta = extractApMeta();
 
     let isPlaying = false;
@@ -573,9 +632,30 @@
       duration = Number.isFinite(activeMedia.duration) ? activeMedia.duration : 0;
     }
 
-    const title = decodeEntities((msMeta && msMeta.title) || (apMeta && apMeta.title) || externalTrackHint.title || '');
-    const artist = decodeEntities((msMeta && msMeta.artist) || (apMeta && apMeta.artist) || externalTrackHint.artist || '');
-    const cover = (msMeta && msMeta.cover) || (apMeta && apMeta.cover) || externalTrackHint.cover || '';
+    const hintFresh = externalTrackHint.setAt > 0 && now - externalTrackHint.setAt < 1400;
+    const authMeta = msMeta || inlineMeta || apMeta;
+
+    const title = decodeEntities(
+      (hintFresh && externalTrackHint.title) ||
+        (authMeta && authMeta.title) ||
+        (inlineMeta && inlineMeta.title) ||
+        externalTrackHint.title ||
+        ''
+    );
+    const artist = decodeEntities(
+      (hintFresh && externalTrackHint.artist) ||
+        (authMeta && authMeta.artist) ||
+        (inlineMeta && inlineMeta.artist) ||
+        externalTrackHint.artist ||
+        ''
+    );
+    const cover =
+      (hintFresh && externalTrackHint.cover) ||
+      (msMeta && msMeta.cover) ||
+      (inlineMeta && inlineMeta.cover) ||
+      (apMeta && apMeta.cover) ||
+      externalTrackHint.cover ||
+      '';
     const audioId = (apMeta && apMeta.audioId) || externalTrackHint.audioId || '';
     if (!duration) {
       duration = (apMeta && apMeta.duration) || externalTrackHint.duration || 0;
@@ -628,6 +708,10 @@
     el.addEventListener('loadstart', () => {
       if (!activeMedia || activeMedia === el) {
         applySettingsToElement(el);
+        cachedVkMeta = null;
+        if (performance.now() - (externalTrackHint.setAt || 0) > 1500) {
+          externalTrackHint = { title: '', artist: '', cover: '', audioId: '', duration: 0, setAt: 0 };
+        }
       }
     });
     el.addEventListener('play', onPlay);
@@ -732,7 +816,7 @@
   window.addEventListener('__vkm_exec_cmd', (event) => {
     const cmd = event.detail || {};
     if (cmd.type === 'track-hint') {
-      externalTrackHint = { ...externalTrackHint, ...cmd.hint };
+      externalTrackHint = { ...externalTrackHint, ...cmd.hint, setAt: performance.now() };
       broadcastMediaState(true);
       return;
     }
