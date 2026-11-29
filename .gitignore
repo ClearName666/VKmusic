@@ -1,5 +1,6 @@
 # Зависимости и локальные сборки
 node_modules/
+target/
 dist/
 release/
 out/
@@ -8,6 +9,9 @@ out/
 .cache/
 user-data/
 **/user-data/
+**/webview2-profile/
+**/EBWebView/
+**/turbo-cache/
 **/Partitions/
 **/Session Storage/
 **/Local Storage/
@@ -28,3 +32,7 @@ npm-debug.log*
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Локальный граф знаний Graphify и правила ИИ-агента
+graphify-out/
+.agents/

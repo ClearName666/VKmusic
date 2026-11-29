@@ -1,0 +1,21 @@
+[package]
+name = "vkm-player"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vk-music"
+path = "src/main.rs"
+
+[dependencies]
+vkm-core = { path = "../vkm-core" }
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+image.workspace = true
+tao.workspace = true
+wry.workspace = true
+tray-icon.workspace = true
+windows-sys.workspace = true

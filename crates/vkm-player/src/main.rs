@@ -1,0 +1,1721 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tao::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+use tao::window::{Icon as TaoIcon, ResizeDirection, Window, WindowBuilder};
+use tray_icon::{
+    Icon as TrayIconImg, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
+use url::Url;
+use vkm_core::nav_guard::{
+    is_auth_host, is_challenge_url, NavAction, NavigationGuard, ALLOWED_MUSIC_PREFIXES,
+    VK_SOCIAL_HOSTS,
+};
+use vkm_core::palette::RgbTriplet;
+use vkm_core::state::{
+    create_windows_shortcut, detect_windows_os_profile, AppPaths, AppState, WindowBounds,
+    APP_VERSION,
+};
+use vkm_core::turbo_cache::TurboCache;
+use vkm_core::updater::{
+    check_github_latest_release, download_and_verify_installer, spawn_silent_update, UpdateInfo,
+    UpdateStatePayload,
+};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, POINT, RECT,
+};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowRect, SetForegroundWindow, ShowWindow,
+    SystemParametersInfoW, SPI_GETWORKAREA, SW_RESTORE,
+};
+use wry::{
+    http::{Request, Response, StatusCode},
+    BackgroundThrottlingPolicy, PageLoadEvent, Rect as WryRect, RequestAsyncResponder, WebContext,
+    WebView, WebViewBuilder, WebViewBuilderExtWindows,
+};
+
+static SHELL_CSS: &str = include_str!("../ui/shell.css");
+static VK_CLEAN_CSS: &str = include_str!("../ui/vk-clean.css");
+static VK_PRELOAD_JS: &str = include_str!("../ui/vk-preload.js");
+static UI_TRAY_HTML: &[u8] = include_bytes!("../ui/tray.html");
+static EMBEDDED_TRAY_PNG: &[u8] = include_bytes!("../../../assets/tray.png");
+static EMBEDDED_APP_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
+
+const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --enable-features=msWebView2EnableDraggableRegions,HardwareMediaKeyHandling,MediaSessionService,SystemMediaTransportControls,BackForwardCache --autoplay-policy=no-user-gesture-required --disk-cache-size=1073741824 --media-cache-size=536870912 --enable-gpu-rasterization --enable-zero-copy";
+
+const SELFTEST_MOCK_VK_HTML: &str = r#"<!DOCTYPE html>
+<html><head><meta charset="utf-8"></head><body>
+  <div id="spa_root"><div id="spa_layout_content"><div>
+    <section id="dup-top-player" class="vkuiInternalGroup">
+      <button id="vk-shuf-btn" data-testactive="false"><svg class="vkuiIcon--shuffle_20"></svg></button>
+      <button id="vk-rep-btn" data-testactive="false"><svg class="vkuiIcon--repeat_20"></svg></button>
+      <button id="vk-inline-add-btn"><svg class="vkuiIcon--add_20"></svg></button>
+      <svg class="vkuiIcon--volume_24"></svg>
+    </section>
+    <section id="main-tabs-sec" class="vkuiInternalGroup" style="height: 2400px;">
+      <div role="tablist"><a role="tab" href="?section=general">Главная</a></div>
+      <div role="group">
+        <button id="btn-upload" aria-label="Загрузить аудиозапись">Upload</button>
+        <button id="btn-transfer" aria-label="Перенос из других сервисов">Transfer</button>
+      </div>
+      <div data-testentitytag="audio" data-audio-id="100_1" id="track-1">
+        <div role="button"><span>&#12501;&#12463;&#12525;&#12454;</span></div>
+      </div>
+      <div data-testentitytag="audio" data-audio-id="100_2" id="track-2">
+        <img id="t2-cov" alt="" />
+        <div role="button"><span>Track Two</span></div>
+      </div>
+    </section>
+  </div></div></div>
+  <script>
+    (() => {
+      const c = document.createElement('canvas');
+      c.width = 24; c.height = 24;
+      const g = c.getContext('2d');
+      g.fillStyle = '#14c85a';
+      g.fillRect(0, 0, 12, 24);
+      g.fillStyle = '#00e5a8';
+      g.fillRect(12, 0, 12, 24);
+      document.getElementById('t2-cov').src = c.toDataURL('image/png');
+    })();
+    window.__stats = { shufClicks: 0, inlineAddClicks: 0 };
+    const sb = document.getElementById('vk-shuf-btn');
+    sb.onclick = () => {
+      window.__stats.shufClicks++;
+      const cur = sb.getAttribute('data-testactive') === 'true';
+      sb.setAttribute('data-testactive', cur ? 'false' : 'true');
+    };
+    document.getElementById('vk-inline-add-btn').onclick = () => {
+      window.__stats.inlineAddClicks++;
+    };
+    document.getElementById('track-2').addEventListener('click', () => {
+      sb.setAttribute('data-testactive', 'false');
+    });
+  </script>
+</body></html>"#;
+
+const SELFTEST_MOCK_LOGIN_HTML: &str = r##"<!DOCTYPE html>
+<html><head><meta charset="utf-8"></head><body>
+  <div id="vkid-wrap" class="PageWrapper_wrapper__PDTaL Footer_pageWrapper__Mx_Ii SignUp_card">
+    <svg class="QRCode_svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#000"/></svg>
+    <button id="qr-confirm">Войти по QR</button>
+  </div>
+</body></html>"##;
+
+const SELFTEST_MOCK_CHALLENGE_HTML: &str = r##"<!DOCTYPE html>
+<html><head><meta charset="utf-8"></head><body>
+  <header id="raw-vk-header">Raw VK Header</header>
+  <div class="modal" id="ch-card">
+    <h2>Подтвердите, что вы не робот</h2>
+    <button id="ch-btn">Продолжить</button>
+  </div>
+</body></html>"##;
+
+#[derive(Debug)]
+enum UserEvent {
+    MainIpc(String),
+    TrayIpc(String),
+    TrayClick(TrayIconEvent),
+    CloseTrayPopup,
+    MainNavigateTo(String),
+    MainPageLoaded(String),
+    OpenChallengePopup(String),
+    CloseChallengeModal { completed: bool },
+    RpcReply { req_id: u64, result: Value },
+    PaletteSynced(RgbTriplet),
+    UpdateState(UpdateStatePayload),
+    UpdateLatestInfo(Option<UpdateInfo>),
+    VerifyStartupCookies,
+    RunSelfTestStep(u8),
+    SelfTestCompleted(Result<(), String>),
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn apply_dwm_window_theme(hwnd: HWND, is_win11: bool, round_corners: bool) {
+    unsafe {
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as _, 4);
+        if is_win11 {
+            let pref: i32 = if round_corners { 2 } else { 1 };
+            let _ = DwmSetWindowAttribute(hwnd, 33, &pref as *const _ as _, 4);
+        }
+    }
+}
+
+fn get_primary_work_area() -> RECT {
+    unsafe {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut _ as _, 0);
+        rc
+    }
+}
+
+fn decode_png_rgba(png_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(png_bytes).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
+fn parse_resize_dir(dir: &str) -> Option<ResizeDirection> {
+    match dir {
+        "North" => Some(ResizeDirection::North),
+        "South" => Some(ResizeDirection::South),
+        "East" => Some(ResizeDirection::East),
+        "West" => Some(ResizeDirection::West),
+        "NorthEast" => Some(ResizeDirection::NorthEast),
+        "NorthWest" => Some(ResizeDirection::NorthWest),
+        "SouthEast" => Some(ResizeDirection::SouthEast),
+        "SouthWest" => Some(ResizeDirection::SouthWest),
+        _ => None,
+    }
+}
+
+fn is_music_session_url(raw_url: &str) -> bool {
+    let Ok(u) = Url::parse(raw_url) else {
+        return false;
+    };
+    let host = u.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host == "vkm.localhost" {
+        return u.path().starts_with("/__selftest__");
+    }
+    let path = u.path().to_ascii_lowercase();
+    VK_SOCIAL_HOSTS.contains(&host.as_str())
+        && ALLOWED_MUSIC_PREFIXES.iter().any(|pref| path.starts_with(pref))
+}
+
+fn has_vk_auth_cookies(wv: &WebView) -> bool {
+    let check_url = |u: &str| -> bool {
+        wv.cookies_for_url(u)
+            .map(|list| {
+                list.iter().any(|c| {
+                    let name = c.name();
+                    let val = c.value();
+                    matches!(name, "remixsid" | "remixnsid" | "remixdsid")
+                        && !val.is_empty()
+                        && val != "DELETED"
+                        && val.len() > 10
+                })
+            })
+            .unwrap_or(false)
+    };
+    check_url("https://vk.ru/") || check_url("https://vk.com/")
+}
+
+fn emit_to_preload(wv: &WebView, channel: &str, payload: &Value) {
+    if let (Ok(ch_js), Ok(pay_js)) = (serde_json::to_string(channel), serde_json::to_string(payload)) {
+        let _ = wv.evaluate_script(&format!(
+            "window.__vkmRustEmit && window.__vkmRustEmit({ch_js}, {pay_js});"
+        ));
+    }
+}
+
+fn deliver_rpc_reply(wv: &WebView, req_id: u64, result: &Value) {
+    if let Ok(res_js) = serde_json::to_string(result) {
+        let _ = wv.evaluate_script(&format!(
+            "window.__vkmRustDeliverRpc && window.__vkmRustDeliverRpc({req_id}, {res_js});"
+        ));
+    }
+}
+
+fn build_full_init_script(is_win10: bool, is_win11: bool) -> String {
+    let boot_assets = json!({
+        "appVersion": APP_VERSION,
+        "isWin10": is_win10,
+        "isWin11": is_win11,
+        "vkCleanCss": VK_CLEAN_CSS,
+        "shellCss": SHELL_CSS,
+        "hookJs": "/* built-in */"
+    });
+    let assets_json = serde_json::to_string(&boot_assets).unwrap_or_else(|_| "{}".to_string());
+    format!("window.__VKM_BOOT_ASSETS__ = {assets_json};\n{VK_PRELOAD_JS}")
+}
+
+fn layout_challenge_bounds(main_window: &Window) -> WryRect {
+    let scale = main_window.scale_factor();
+    let log_sz = main_window.inner_size().to_logical::<f64>(scale);
+    let card_w = (log_sz.width - 32.0).clamp(320.0, 448.0);
+    let card_h = (log_sz.height - 128.0).clamp(320.0, 486.0);
+    let x = ((log_sz.width - card_w) / 2.0).max(16.0).round();
+    let y = 108.0;
+    WryRect {
+        position: LogicalPosition::new(x, y).into(),
+        size: LogicalSize::new(card_w, card_h).into(),
+    }
+}
+
+fn handle_vkm_protocol(req: Request<Vec<u8>>, responder: RequestAsyncResponder) {
+    let uri = req.uri().to_string();
+    let path = Url::parse(&uri)
+        .ok()
+        .map(|u| u.path().to_string())
+        .unwrap_or_else(|| "/".to_string());
+
+    let (mime, bytes): (&str, &'static [u8]) = match path.as_str() {
+        "/tray.html" => ("text/html; charset=utf-8", UI_TRAY_HTML),
+        "/__selftest__" => ("text/html; charset=utf-8", SELFTEST_MOCK_VK_HTML.as_bytes()),
+        "/login" => ("text/html; charset=utf-8", SELFTEST_MOCK_LOGIN_HTML.as_bytes()),
+        "/challenge.html" => ("text/html; charset=utf-8", SELFTEST_MOCK_CHALLENGE_HTML.as_bytes()),
+        _ => ("text/plain; charset=utf-8", b"Not Found"),
+    };
+
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", mime)
+        .header("Cache-Control", "no-store")
+        .body(Cow::Borrowed(bytes))
+        .unwrap();
+    responder.respond(resp);
+}
+
+/// Следит за кликом вне всплывающего меню трея (с защитой 400 мс после открытия по ПКМ, чтобы панель НЕ исчезала мгновенно!)
+fn spawn_tray_outside_click_watcher(
+    tray_hwnd_val: isize,
+    open_flag: Arc<AtomicBool>,
+    proxy: EventLoopProxy<UserEvent>,
+) {
+    thread::spawn(move || {
+        // Даём пользователю спокойно отпустить ПКМ по иконке трея и перевести курсор на меню
+        thread::sleep(Duration::from_millis(420));
+
+        while open_flag.load(Ordering::SeqCst) {
+            unsafe {
+                let hwnd = tray_hwnd_val as HWND;
+                let mut rc: RECT = std::mem::zeroed();
+                if GetWindowRect(hwnd, &mut rc) != 0 {
+                    let mut pt: POINT = std::mem::zeroed();
+                    let _ = GetCursorPos(&mut pt);
+                    let inside = pt.x >= rc.left
+                        && pt.x <= rc.right
+                        && pt.y >= rc.top
+                        && pt.y <= rc.bottom;
+
+                    let l_down = (GetAsyncKeyState(i32::from(VK_LBUTTON)) as u16 & 0x8000) != 0;
+                    let r_down = (GetAsyncKeyState(i32::from(VK_RBUTTON)) as u16 & 0x8000) != 0;
+
+                    if !inside && (l_down || r_down) {
+                        open_flag.store(false, Ordering::SeqCst);
+                        let _ = proxy.send_event(UserEvent::CloseTrayPopup);
+                        break;
+                    }
+
+                    let fg = GetForegroundWindow();
+                    if !inside && !fg.is_null() && fg != hwnd {
+                        open_flag.store(false, Ordering::SeqCst);
+                        let _ = proxy.send_event(UserEvent::CloseTrayPopup);
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(55));
+        }
+    });
+}
+
+struct PlayerRuntime {
+    paths: AppPaths,
+    app_state: AppState,
+    nav_guard: Arc<Mutex<NavigationGuard>>,
+    turbo_cache: TurboCache,
+    is_mini_mode: bool,
+    in_music_session: Arc<Mutex<bool>>,
+    challenge_open: bool,
+    normal_size: LogicalSize<f64>,
+    latest_update: Option<UpdateInfo>,
+    tray_popup_open_flag: Arc<AtomicBool>,
+    tray_state_json: Value,
+}
+
+fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let args: Vec<String> = env::args().skip(1).collect();
+    let is_self_test = args.iter().any(|a| a == "--self-test");
+
+    let mut mutex_handle = null_mut();
+    if !is_self_test {
+        unsafe {
+            let mutex_name = wide("Local\\VKMusicRustSingleInstance_v2");
+            mutex_handle = CreateMutexW(null(), 1, mutex_name.as_ptr());
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let existing = FindWindowW(null(), wide("VK Музыка").as_ptr());
+                if !existing.is_null() {
+                    ShowWindow(existing, SW_RESTORE);
+                    SetForegroundWindow(existing);
+                }
+                if !mutex_handle.is_null() {
+                    CloseHandle(mutex_handle);
+                }
+                return;
+            }
+        }
+    }
+
+    let custom_test_dir = if is_self_test {
+        let d = env::temp_dir().join(format!("vkm-rust-selftest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        Some(d)
+    } else {
+        None
+    };
+
+    let os_profile = detect_windows_os_profile();
+    let paths = AppPaths::resolve(custom_test_dir.clone());
+    let app_state = AppState::load(&paths.state_file);
+    let turbo_cache = TurboCache::new(&paths.portable_data_dir, &paths.webview_data_dir);
+
+    if is_self_test {
+        turbo_cache.set_palette(
+            "https://example.com/cov.jpg",
+            [[100, 50, 200], [10, 180, 250], [255, 40, 120]],
+        );
+        let _ = fs::write(
+            turbo_cache.turbo_dir().join("selftest_audio.bin"),
+            vec![7u8; 600 * 1024],
+        );
+    }
+
+    // Проверяем реальное наличие файла кук в профиле WebView2, чтобы не открывать гостевую страницу при первом запуске!
+    let cookies_db_exists = paths
+        .webview_data_dir
+        .join("EBWebView")
+        .join("Default")
+        .join("Network")
+        .join("Cookies")
+        .exists();
+    let likely_authed = app_state.webview_authenticated && cookies_db_exists;
+
+    let nav_guard = Arc::new(Mutex::new(NavigationGuard::new(
+        app_state.user_id.as_deref(),
+    )));
+    let in_music_session = Arc::new(Mutex::new(likely_authed));
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let window_icon = decode_png_rgba(EMBEDDED_APP_PNG)
+        .and_then(|(rgba, w, h)| TaoIcon::from_rgba(rgba, w, h).ok());
+
+    let init_w = f64::from(app_state.bounds.width.max(920));
+    let init_h = f64::from(app_state.bounds.height.max(620));
+
+    let main_window = WindowBuilder::new()
+        .with_title("VK Музыка")
+        .with_inner_size(LogicalSize::new(init_w, init_h))
+        .with_min_inner_size(LogicalSize::new(480.0, 420.0))
+        .with_decorations(false)
+        .with_visible(false)
+        .with_window_icon(window_icon)
+        .build(&event_loop)
+        .expect("Failed to create VK Music main window");
+
+    apply_dwm_window_theme(main_window.hwnd() as HWND, os_profile.is_win11, true);
+
+    let tray_popup_window = WindowBuilder::new()
+        .with_title("VK Музыка — Меню трея")
+        .with_inner_size(LogicalSize::new(288.0, 352.0))
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_always_on_top(true)
+        .with_skip_taskbar(true)
+        .with_visible(false)
+        .build(&event_loop)
+        .expect("Failed to create tray popup window");
+
+    apply_dwm_window_theme(tray_popup_window.hwnd() as HWND, os_profile.is_win11, true);
+
+    let mut web_context = WebContext::new(Some(paths.webview_data_dir.clone()));
+
+    let phys_size = main_window.inner_size();
+    let full_bounds = WryRect {
+        position: PhysicalPosition::new(0, 0).into(),
+        size: PhysicalSize::new(phys_size.width, phys_size.height).into(),
+    };
+    let hidden_bounds = WryRect {
+        position: PhysicalPosition::new(0, 0).into(),
+        size: PhysicalSize::new(1, 1).into(),
+    };
+
+    let init_script = build_full_init_script(os_profile.is_win10 || is_self_test, os_profile.is_win11);
+
+    let start_url = if is_self_test {
+        "http://vkm.localhost/__selftest__".to_string()
+    } else {
+        nav_guard
+            .lock()
+            .map(|g| g.get_startup_url(likely_authed))
+            .unwrap_or_else(|_| "https://vk.ru/login".to_string())
+    };
+
+    // 1. Главный WebView с ТОЧНЫМ эталонным интерфейсом v1.1.0 (#vkm-neon-shell + нативное аудио и обложки)
+    let proxy_main_ipc = proxy.clone();
+    let proxy_main_nav = proxy.clone();
+    let proxy_main_popup = proxy.clone();
+    let proxy_main_load = proxy.clone();
+    let guard_nav = nav_guard.clone();
+    let in_music_nav = in_music_session.clone();
+    let guard_popup = nav_guard.clone();
+    let in_music_popup = in_music_session.clone();
+
+    let main_webview = WebViewBuilder::with_web_context(&mut web_context)
+        .with_bounds(full_bounds)
+        .with_background_color((0, 0, 0, 255))
+        .with_visible(true)
+        .with_autoplay(true)
+        .with_hotkeys_zoom(false)
+        .with_user_agent(CHROME_USER_AGENT)
+        .with_additional_browser_args(WEBVIEW_BROWSER_ARGS)
+        .with_background_throttling(BackgroundThrottlingPolicy::Disabled)
+        .with_initialization_script_for_main_only(&init_script, true)
+        .with_asynchronous_custom_protocol("vkm".to_string(), move |_id, req, responder| {
+            handle_vkm_protocol(req, responder);
+        })
+        .with_ipc_handler(move |req: Request<String>| {
+            let _ = proxy_main_ipc.send_event(UserEvent::MainIpc(req.body().clone()));
+        })
+        .with_navigation_handler(move |url: String| {
+            if url.starts_with("http://vkm.localhost") || url == "about:blank" {
+                return true;
+            }
+            let in_music = in_music_nav.lock().map(|b| *b).unwrap_or(false);
+            if !in_music {
+                return url.starts_with("https://") || url.starts_with("http://");
+            }
+
+            let decision = guard_nav
+                .lock()
+                .map(|mut g| g.evaluate_url(&url, true, true))
+                .unwrap_or(vkm_core::nav_guard::NavDecision {
+                    action: NavAction::Allow,
+                    mode: None,
+                    target: None,
+                });
+
+            match decision.action {
+                NavAction::Allow => true,
+                NavAction::ChallengePopup => {
+                    if let Some(target) = decision.target {
+                        let _ = proxy_main_nav.send_event(UserEvent::OpenChallengePopup(target));
+                    }
+                    false
+                }
+                NavAction::RedirectMusic | NavAction::RedirectLogin => {
+                    if let Some(target) = decision.target {
+                        let _ = proxy_main_nav.send_event(UserEvent::MainNavigateTo(target));
+                    }
+                    false
+                }
+                NavAction::Block => false,
+            }
+        })
+        .with_new_window_req_handler(move |url: String| {
+            let in_music = in_music_popup.lock().map(|b| *b).unwrap_or(false);
+            if is_challenge_url(&url) {
+                if in_music {
+                    let _ = proxy_main_popup.send_event(UserEvent::OpenChallengePopup(url));
+                } else {
+                    let _ = proxy_main_popup.send_event(UserEvent::MainNavigateTo(url));
+                }
+                return false;
+            }
+
+            if let Ok(parsed) = Url::parse(&url) {
+                let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+                let path = parsed.path().to_ascii_lowercase();
+                if is_auth_host(&host) || path.starts_with("/login") || path.starts_with("/auth") {
+                    if !in_music {
+                        let _ = proxy_main_popup.send_event(UserEvent::MainNavigateTo(url));
+                    } else {
+                        let _ = proxy_main_popup.send_event(UserEvent::OpenChallengePopup(url));
+                    }
+                    return false;
+                }
+            }
+
+            if let Ok(mut g) = guard_popup.lock() {
+                let dec = g.evaluate_url(&url, true, true);
+                if dec.action == NavAction::Allow && dec.mode.as_deref() == Some("music") {
+                    let _ = proxy_main_popup.send_event(UserEvent::MainNavigateTo(url));
+                }
+            }
+            false
+        })
+        .with_on_page_load_handler(move |ev, url| {
+            if matches!(ev, PageLoadEvent::Finished) {
+                let _ = proxy_main_load.send_event(UserEvent::MainPageLoaded(url));
+            }
+        })
+        .with_url(&start_url)
+        .build_as_child(&main_window)
+        .expect("Failed to create main VK Music WebView");
+
+    // 2. Встроенный дочерний WebView для чистой внутренней карточки «Подтвердите, что вы не робот» (по цепочке 1->2->...)
+    let proxy_ch_nav = proxy.clone();
+    let proxy_ch_ipc = proxy.clone();
+    let challenge_webview = WebViewBuilder::with_web_context(&mut web_context)
+        .with_bounds(hidden_bounds)
+        .with_background_color((13, 13, 20, 255))
+        .with_visible(false)
+        .with_hotkeys_zoom(false)
+        .with_user_agent(CHROME_USER_AGENT)
+        .with_additional_browser_args(WEBVIEW_BROWSER_ARGS)
+        .with_initialization_script_for_main_only(&init_script, true)
+        .with_asynchronous_custom_protocol("vkm".to_string(), move |_id, req, responder| {
+            handle_vkm_protocol(req, responder);
+        })
+        .with_ipc_handler(move |req: Request<String>| {
+            if let Ok(msg) = serde_json::from_str::<Value>(req.body()) {
+                let channel = msg.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                if channel == "vkm:challenge-done" {
+                    let _ = proxy_ch_ipc.send_event(UserEvent::CloseChallengeModal { completed: true });
+                } else if channel == "vkm:close-challenge-modal" {
+                    let _ = proxy_ch_ipc.send_event(UserEvent::CloseChallengeModal { completed: false });
+                }
+            }
+        })
+        .with_navigation_handler(move |next_url: String| {
+            if next_url == "about:blank" || next_url.starts_with("http://vkm.localhost") {
+                return true;
+            }
+            if let Ok(parsed) = Url::parse(&next_url) {
+                let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+                let lower_path = parsed.path().to_ascii_lowercase();
+                if is_challenge_url(&next_url)
+                    || is_auth_host(&host)
+                    || lower_path.starts_with("/login")
+                    || lower_path.starts_with("/auth")
+                    || lower_path.starts_with("/restore")
+                {
+                    return true;
+                }
+                if VK_SOCIAL_HOSTS.contains(&host.as_str()) {
+                    let _ = proxy_ch_nav.send_event(UserEvent::CloseChallengeModal { completed: true });
+                    return false;
+                }
+            }
+            false
+        })
+        .with_url("about:blank")
+        .build_as_child(&main_window)
+        .expect("Failed to create embedded challenge WebView");
+
+    // 3. WebView кастомного всплывающего меню системного трея
+    let proxy_tray_ipc = proxy.clone();
+    let tray_webview = WebViewBuilder::with_web_context(&mut web_context)
+        .with_background_color((10, 10, 15, 255))
+        .with_hotkeys_zoom(false)
+        .with_additional_browser_args(WEBVIEW_BROWSER_ARGS)
+        .with_asynchronous_custom_protocol("vkm".to_string(), move |_id, req, responder| {
+            handle_vkm_protocol(req, responder);
+        })
+        .with_ipc_handler(move |req: Request<String>| {
+            let _ = proxy_tray_ipc.send_event(UserEvent::TrayIpc(req.body().clone()));
+        })
+        .with_url("http://vkm.localhost/tray.html")
+        .build(&tray_popup_window)
+        .expect("Failed to create tray popup WebView");
+
+    let tray_icon_handle: Option<TrayIcon> = if !is_self_test {
+        let proxy_tray_ev = proxy.clone();
+        TrayIconEvent::set_event_handler(Some(move |ev| {
+            let _ = proxy_tray_ev.send_event(UserEvent::TrayClick(ev));
+        }));
+
+        decode_png_rgba(EMBEDDED_TRAY_PNG)
+            .and_then(|(rgba, w, h)| TrayIconImg::from_rgba(rgba, w, h).ok())
+            .and_then(|ico| {
+                TrayIconBuilder::new()
+                    .with_tooltip("VK Музыка")
+                    .with_icon(ico)
+                    .with_menu_on_left_click(false)
+                    .build()
+                    .ok()
+            })
+    } else {
+        None
+    };
+
+    let rt = Rc::new(RefCell::new(PlayerRuntime {
+        paths,
+        app_state: app_state.clone(),
+        nav_guard,
+        turbo_cache,
+        is_mini_mode: false,
+        in_music_session,
+        challenge_open: false,
+        normal_size: LogicalSize::new(init_w, init_h),
+        latest_update: None,
+        tray_popup_open_flag: Arc::new(AtomicBool::new(false)),
+        tray_state_json: json!({
+            "title": "VK Музыка",
+            "artist": "Готов к воспроизведению",
+            "cover": "",
+            "isPlaying": false,
+            "isLiked": false,
+            "volume": app_state.volume,
+            "isMiniMode": false,
+            "windowVisible": !is_self_test,
+            "fxEnabled": true,
+            "palette": [[138, 56, 255], [0, 185, 255], [255, 42, 138]],
+        }),
+    }));
+
+    if !is_self_test {
+        // Проверяем реальные куки сразу после инициализации WebView2
+        let p_cookie = proxy.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(250));
+            let _ = p_cookie.send_event(UserEvent::VerifyStartupCookies);
+        });
+
+        // Фоновая проверка обновлений на GitHub
+        let p_upd = proxy.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(3));
+            if let Ok(Some(info)) = check_github_latest_release(APP_VERSION) {
+                let _ = p_upd.send_event(UserEvent::UpdateState(UpdateStatePayload {
+                    status: "available".to_string(),
+                    current_version: Some(info.current_version.clone()),
+                    latest_version: Some(info.latest_version.clone()),
+                    title: Some(info.title.clone()),
+                    notes: Some(info.notes.clone()),
+                    percent: None,
+                    message: None,
+                }));
+                let _ = p_upd.send_event(UserEvent::UpdateLatestInfo(Some(info)));
+            }
+        });
+    } else {
+        let p_test = proxy.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(420));
+            let _ = p_test.send_event(UserEvent::RunSelfTestStep(1));
+        });
+    }
+
+    let main_win_id = main_window.id();
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        match event {
+            Event::NewEvents(StartCause::Init) => {
+                if !is_self_test {
+                    main_window.set_visible(true);
+                    main_window.set_focus();
+                }
+            }
+
+            Event::WindowEvent { window_id, event, .. } => {
+                if window_id == main_win_id {
+                    match event {
+                        WindowEvent::Resized(new_size) => {
+                            if new_size.width > 0 && new_size.height > 0 {
+                                let _ = main_webview.set_bounds(WryRect {
+                                    position: PhysicalPosition::new(0, 0).into(),
+                                    size: PhysicalSize::new(new_size.width, new_size.height).into(),
+                                });
+                                let ch_open = {
+                                    let mut r = rt.borrow_mut();
+                                    if !r.is_mini_mode && !main_window.is_maximized() && !main_window.is_minimized() {
+                                        let scale = main_window.scale_factor();
+                                        let log_sz = new_size.to_logical::<f64>(scale);
+                                        if log_sz.width >= 480.0 && log_sz.height >= 420.0 {
+                                            r.normal_size = log_sz;
+                                            r.app_state.bounds = WindowBounds {
+                                                x: None,
+                                                y: None,
+                                                width: log_sz.width.round() as u32,
+                                                height: log_sz.height.round() as u32,
+                                            };
+                                        }
+                                    }
+                                    r.challenge_open
+                                };
+                                if ch_open {
+                                    let _ = challenge_webview.set_bounds(layout_challenge_bounds(&main_window));
+                                }
+                            }
+                        }
+                        WindowEvent::CloseRequested => {
+                            close_tray_popup(&tray_popup_window, &rt.borrow());
+                            enter_tray_mode(&main_window, &main_webview, &mut rt.borrow_mut());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            Event::UserEvent(ue) => match ue {
+                UserEvent::VerifyStartupCookies => {
+                    let authed = has_vk_auth_cookies(&main_webview);
+                    let cur_url = main_webview.url().unwrap_or_default();
+                    if authed && cur_url.contains("/login") {
+                        let mut r = rt.borrow_mut();
+                        r.app_state.webview_authenticated = true;
+                        r.app_state.save(&r.paths.state_file);
+                        if let Ok(mut im) = r.in_music_session.lock() {
+                            *im = true;
+                        };
+                        if let Ok(g) = r.nav_guard.lock() {
+                            let _ = main_webview.load_url(&g.get_music_home_url());
+                        };
+                    }
+                }
+
+                UserEvent::MainPageLoaded(url) => {
+                    if is_self_test {
+                        return;
+                    }
+                    let uid_found = rt
+                        .borrow()
+                        .nav_guard
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.extract_user_id_from_url(&url));
+
+                    if let Some(uid) = uid_found {
+                        let mut r = rt.borrow_mut();
+                        r.app_state.user_id = Some(uid);
+                        r.app_state.save(&r.paths.state_file);
+                    }
+
+                    if is_music_session_url(&url) {
+                        // checkGuestOnMusicPage() в vk-preload.js сам переведет на /login при window.vk.id === 0;
+                        // здесь только подтверждаем активную сессию при window.vk.id > 0!
+                        let p_uid = proxy.clone();
+                        main_webview
+                            .evaluate_script_with_callback(
+                                "(window.vk && Number(window.vk.id) > 0) ? String(window.vk.id) : ''",
+                                move |res| {
+                                    let uid: String = serde_json::from_str(&res).unwrap_or_default();
+                                    if !uid.is_empty() {
+                                        let _ = p_uid.send_event(UserEvent::MainIpc(
+                                            json!({ "kind": "send", "channel": "set-known-uid", "payload": uid }).to_string(),
+                                        ));
+                                    }
+                                },
+                            )
+                            .ok();
+                        return;
+                    }
+
+                    if is_challenge_url(&url) {
+                        return;
+                    }
+
+                    // Как только QR/VK ID вход завершился и ВК перенаправил на /feed или /, мгновенно переходим в личную Музыку!
+                    if let Ok(parsed) = Url::parse(&url) {
+                        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+                        let path_lower = parsed.path().to_ascii_lowercase();
+                        let is_login_route = path_lower.starts_with("/login")
+                            || path_lower.starts_with("/al_login")
+                            || path_lower.starts_with("/join")
+                            || path_lower.starts_with("/restore")
+                            || path_lower.starts_with("/auth");
+                        if VK_SOCIAL_HOSTS.contains(&host.as_str()) && !is_login_route {
+                            let cookie_authed = has_vk_auth_cookies(&main_webview);
+                            let p_nav = proxy.clone();
+                            let guard_clone = rt.borrow().nav_guard.clone();
+                            main_webview
+                                .evaluate_script_with_callback(
+                                    "(window.vk && window.vk.id && Number(window.vk.id) > 0) ? String(window.vk.id) : ''",
+                                    move |res| {
+                                        let uid: String = serde_json::from_str(&res).unwrap_or_default();
+                                        if !uid.is_empty() || cookie_authed {
+                                            if !uid.is_empty() {
+                                                let _ = p_nav.send_event(UserEvent::MainIpc(
+                                                    json!({ "kind": "send", "channel": "set-known-uid", "payload": uid }).to_string(),
+                                                ));
+                                            }
+                                            let target = if let Ok(mut g) = guard_clone.lock() {
+                                                if !uid.is_empty() {
+                                                    g.set_known_user_id(&uid);
+                                                }
+                                                g.get_music_home_url()
+                                            } else {
+                                                "https://vk.ru/audio".to_string()
+                                            };
+                                            let _ = p_nav.send_event(UserEvent::MainNavigateTo(target));
+                                        }
+                                    },
+                                )
+                                .ok();
+                        }
+                    }
+                }
+
+                UserEvent::MainNavigateTo(target_url) => {
+                    let _ = main_webview.load_url(&target_url);
+                }
+
+                UserEvent::OpenChallengePopup(challenge_url) => {
+                    if !is_self_test && !main_window.is_visible() {
+                        restore_from_tray_mode(&main_window, &main_webview, &mut rt.borrow_mut());
+                    }
+                    rt.borrow_mut().challenge_open = true;
+                    emit_to_preload(&main_webview, "vkm:challenge-modal", &json!({ "open": true }));
+                    let bounds = layout_challenge_bounds(&main_window);
+                    let _ = challenge_webview.set_bounds(bounds);
+                    let _ = challenge_webview.set_visible(true);
+                    let _ = challenge_webview.load_url(&challenge_url);
+                    let _ = challenge_webview.focus();
+                }
+
+                UserEvent::CloseChallengeModal { completed } => {
+                    rt.borrow_mut().challenge_open = false;
+                    let _ = challenge_webview.set_visible(false);
+                    let _ = challenge_webview.set_bounds(WryRect {
+                        position: PhysicalPosition::new(0, 0).into(),
+                        size: PhysicalSize::new(1, 1).into(),
+                    });
+                    let _ = challenge_webview.load_url("about:blank");
+                    emit_to_preload(&main_webview, "vkm:challenge-modal", &json!({ "open": false }));
+                    if completed {
+                        emit_to_preload(&main_webview, "vkm:challenge-completed", &json!(true));
+                    }
+                }
+
+                UserEvent::MainIpc(raw) => {
+                    let Ok(msg) = serde_json::from_str::<Value>(&raw) else { return; };
+                    let kind = msg.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                    let channel = msg.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                    let payload = msg.get("payload").cloned().unwrap_or(Value::Null);
+
+                    if kind == "send" {
+                        match channel {
+                            "window-drag" => {
+                                let _ = main_window.drag_window();
+                            }
+                            "window-resize" => {
+                                if let Some(dir_s) = payload.as_str() {
+                                    if let Some(dir) = parse_resize_dir(dir_s) {
+                                        let _ = main_window.drag_resize_window(dir);
+                                    }
+                                }
+                            }
+                            "window-control" => {
+                                match payload.as_str().unwrap_or("") {
+                                    "minimize" => main_window.set_minimized(true),
+                                    "maximize" => {
+                                        let is_mini = rt.borrow().is_mini_mode;
+                                        if is_mini {
+                                            toggle_mini_mode(&main_window, &main_webview, &mut rt.borrow_mut());
+                                        } else {
+                                            main_window.set_maximized(!main_window.is_maximized());
+                                        }
+                                    }
+                                    "hide-to-tray" => {
+                                        close_tray_popup(&tray_popup_window, &rt.borrow());
+                                        enter_tray_mode(&main_window, &main_webview, &mut rt.borrow_mut());
+                                    }
+                                    "toggle-mini" => {
+                                        toggle_mini_mode(&main_window, &main_webview, &mut rt.borrow_mut());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            "guest-detected" => {
+                                let mut r = rt.borrow_mut();
+                                r.app_state.webview_authenticated = false;
+                                r.app_state.save(&r.paths.state_file);
+                                if let Ok(mut im) = r.in_music_session.lock() {
+                                    *im = false;
+                                };
+                            }
+                            "set-known-uid" => {
+                                if let Some(uid) = payload.as_str() {
+                                    let mut r = rt.borrow_mut();
+                                    let changed = r
+                                        .nav_guard
+                                        .lock()
+                                        .map(|mut g| g.set_known_user_id(uid))
+                                        .unwrap_or(false);
+                                    if changed {
+                                        r.app_state.user_id = Some(uid.to_string());
+                                        r.app_state.webview_authenticated = true;
+                                        if let Ok(mut im) = r.in_music_session.lock() {
+                                            *im = true;
+                                        }
+                                        r.app_state.save(&r.paths.state_file);
+                                    }
+                                }
+                            }
+                            "cache-cover-palette" => {
+                                if let (Some(u), Some(arr)) = (
+                                    payload.get("url").and_then(|v| v.as_str()),
+                                    payload.get("palette"),
+                                ) {
+                                    if let Ok(colors) = serde_json::from_value::<RgbTriplet>(arr.clone()) {
+                                        rt.borrow().turbo_cache.set_palette(u, colors);
+                                    }
+                                }
+                            }
+                            "sync-media-main" => {
+                                if let Some(obj) = payload.as_object() {
+                                    let mut r = rt.borrow_mut();
+                                    for (k, v) in obj {
+                                        r.tray_state_json[k] = v.clone();
+                                    }
+                                    if let Some(vol) = obj.get("volume").and_then(|v| v.as_f64()) {
+                                        r.app_state.volume = vol;
+                                    }
+                                    if let Some(ref tray) = tray_icon_handle {
+                                        let t = r.tray_state_json["title"].as_str().unwrap_or("");
+                                        let a = r.tray_state_json["artist"].as_str().unwrap_or("");
+                                        let has_track = !t.is_empty() && t != "VK Музыка" && t != "VK Музыка готова";
+                                        let tip = if has_track {
+                                            if a.is_empty() { t.to_string() } else { format!("{a} — {t}") }
+                                        } else {
+                                            "VK Музыка".to_string()
+                                        };
+                                        let _ = tray.set_tooltip(Some(&tip));
+                                    }
+                                    if tray_popup_window.is_visible() {
+                                        if let Ok(arg) = serde_json::to_string(&r.tray_state_json) {
+                                            let _ = tray_webview.evaluate_script(&format!(
+                                                "window.__vkmTraySync && window.__vkmTraySync({arg});"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            "vkm:close-challenge-modal" => {
+                                let _ = proxy.send_event(UserEvent::CloseChallengeModal { completed: false });
+                            }
+                            "vkm:check-updates" => {
+                                emit_to_preload(
+                                    &main_webview,
+                                    "vkm:update-state",
+                                    &json!({ "status": "checking", "currentVersion": APP_VERSION }),
+                                );
+                                let p = proxy.clone();
+                                thread::spawn(move || match check_github_latest_release(APP_VERSION) {
+                                    Ok(Some(info)) => {
+                                        let _ = p.send_event(UserEvent::UpdateState(UpdateStatePayload {
+                                            status: "available".to_string(),
+                                            current_version: Some(info.current_version.clone()),
+                                            latest_version: Some(info.latest_version.clone()),
+                                            title: Some(info.title.clone()),
+                                            notes: Some(info.notes.clone()),
+                                            percent: None,
+                                            message: None,
+                                        }));
+                                        let _ = p.send_event(UserEvent::UpdateLatestInfo(Some(info)));
+                                    }
+                                    Ok(None) => {
+                                        let _ = p.send_event(UserEvent::UpdateState(UpdateStatePayload {
+                                            status: "up-to-date".to_string(),
+                                            current_version: Some(APP_VERSION.to_string()),
+                                            latest_version: None,
+                                            title: None,
+                                            notes: None,
+                                            percent: None,
+                                            message: None,
+                                        }));
+                                    }
+                                    Err(err) => {
+                                        let _ = p.send_event(UserEvent::UpdateState(UpdateStatePayload {
+                                            status: "error".to_string(),
+                                            current_version: Some(APP_VERSION.to_string()),
+                                            latest_version: None,
+                                            title: None,
+                                            notes: None,
+                                            percent: None,
+                                            message: Some(err),
+                                        }));
+                                    }
+                                });
+                            }
+                            "vkm:install-update" => {
+                                let (maybe_info, ud_dir, app_root, is_inst) = {
+                                    let r = rt.borrow();
+                                    (
+                                        r.latest_update.clone(),
+                                        r.paths.portable_data_dir.clone(),
+                                        r.paths.app_root_dir.clone(),
+                                        r.paths.is_installed_build,
+                                    )
+                                };
+                                if let Some(info) = maybe_info {
+                                    let p = proxy.clone();
+                                    thread::spawn(move || {
+                                        let latest_v = info.latest_version.clone();
+                                        let p_prog = p.clone();
+                                        match download_and_verify_installer(&info, &ud_dir, move |pct| {
+                                            let _ = p_prog.send_event(UserEvent::UpdateState(
+                                                UpdateStatePayload {
+                                                    status: "downloading".to_string(),
+                                                    current_version: None,
+                                                    latest_version: Some(latest_v.clone()),
+                                                    title: None,
+                                                    notes: None,
+                                                    percent: Some(pct),
+                                                    message: None,
+                                                },
+                                            ));
+                                        }) {
+                                            Ok(exe_path) => {
+                                                let _ = p.send_event(UserEvent::UpdateState(
+                                                    UpdateStatePayload {
+                                                        status: "installing".to_string(),
+                                                        current_version: None,
+                                                        latest_version: Some(info.latest_version.clone()),
+                                                        title: None,
+                                                        notes: None,
+                                                        percent: Some(100),
+                                                        message: None,
+                                                    },
+                                                ));
+                                                let inst_dir =
+                                                    if is_inst { Some(app_root.as_path()) } else { None };
+                                                if spawn_silent_update(&exe_path, inst_dir).is_ok() {
+                                                    std::process::exit(0);
+                                                }
+                                            }
+                                            Err(e) => {
+                                                let _ = p.send_event(UserEvent::UpdateState(
+                                                    UpdateStatePayload {
+                                                        status: "error".to_string(),
+                                                        current_version: Some(APP_VERSION.to_string()),
+                                                        latest_version: Some(info.latest_version),
+                                                        title: None,
+                                                        notes: None,
+                                                        percent: None,
+                                                        message: Some(e),
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if kind == "invoke" {
+                        let req_id = msg.get("reqId").and_then(|v| v.as_u64()).unwrap_or(0);
+                        match channel {
+                            "sample-cover-colors" => {
+                                let cover_url = payload.as_str().unwrap_or("").to_string();
+                                if cover_url.is_empty() {
+                                    deliver_rpc_reply(&main_webview, req_id, &Value::Null);
+                                } else {
+                                    let tc = rt.borrow().turbo_cache.clone();
+                                    if let Some(hit) = tc.get_palette(&cover_url) {
+                                        rt.borrow_mut().tray_state_json["palette"] = json!(hit);
+                                        deliver_rpc_reply(&main_webview, req_id, &json!(hit));
+                                    } else {
+                                        let p = proxy.clone();
+                                        thread::spawn(move || {
+                                            let res = tc
+                                                .fetch_or_cache_image(&cover_url)
+                                                .and_then(|(_, _, pal)| pal);
+                                            if let Some(colors) = res {
+                                                let _ = p.send_event(UserEvent::PaletteSynced(colors));
+                                                let _ = p.send_event(UserEvent::RpcReply {
+                                                    req_id,
+                                                    result: json!(colors),
+                                                });
+                                            } else {
+                                                let _ = p.send_event(UserEvent::RpcReply {
+                                                    req_id,
+                                                    result: Value::Null,
+                                                });
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            "vkm:get-cache-stats" => {
+                                let stats = rt.borrow().turbo_cache.get_cache_stats();
+                                deliver_rpc_reply(&main_webview, req_id, &json!(stats));
+                            }
+                            "vkm:clear-cache" => {
+                                let tc = rt.borrow().turbo_cache.clone();
+                                let p = proxy.clone();
+                                thread::spawn(move || {
+                                    let after = tc.clear_all_caches();
+                                    let _ = p.send_event(UserEvent::RpcReply {
+                                        req_id,
+                                        result: json!(after),
+                                    });
+                                });
+                            }
+                            "create-desktop-shortcut" => {
+                                let mut created = false;
+                                if let (Ok(exe), Some(up)) =
+                                    (env::current_exe(), env::var_os("USERPROFILE").map(PathBuf::from))
+                                {
+                                    let work = exe.parent().unwrap_or(exe.as_path());
+                                    let lnk = up.join("Desktop").join("VK Музыка.lnk");
+                                    created = create_windows_shortcut(
+                                        &lnk,
+                                        &exe,
+                                        work,
+                                        "VK Музыка — Десктопный плеер",
+                                    );
+                                }
+                                deliver_rpc_reply(&main_webview, req_id, &json!({ "created": created }));
+                            }
+                            "logout-vk" => {
+                                {
+                                    let mut r = rt.borrow_mut();
+                                    r.challenge_open = false;
+                                    r.app_state.user_id = None;
+                                    r.app_state.webview_authenticated = false;
+                                    r.app_state.save(&r.paths.state_file);
+                                    if let Ok(mut g) = r.nav_guard.lock() {
+                                        g.clear_known_user_id();
+                                    }
+                                    if let Ok(mut im) = r.in_music_session.lock() {
+                                        *im = false;
+                                    };
+                                }
+                                let _ = challenge_webview.set_visible(false);
+                                let _ = main_webview.clear_all_browsing_data();
+                                let _ = main_webview.load_url("https://vk.ru/login");
+                                deliver_rpc_reply(&main_webview, req_id, &json!({ "ok": true }));
+                            }
+                            _ => {
+                                deliver_rpc_reply(&main_webview, req_id, &Value::Null);
+                            }
+                        }
+                    }
+                }
+
+                UserEvent::RpcReply { req_id, result } => {
+                    deliver_rpc_reply(&main_webview, req_id, &result);
+                }
+
+                UserEvent::PaletteSynced(colors) => {
+                    rt.borrow_mut().tray_state_json["palette"] = json!(colors);
+                }
+
+                UserEvent::TrayClick(ev) => {
+                    if let TrayIconEvent::Click {
+                        button,
+                        button_state: MouseButtonState::Up,
+                        position,
+                        ..
+                    } = ev
+                    {
+                        match button {
+                            MouseButton::Left => {
+                                close_tray_popup(&tray_popup_window, &rt.borrow());
+                                if main_window.is_visible() {
+                                    enter_tray_mode(&main_window, &main_webview, &mut rt.borrow_mut());
+                                } else {
+                                    restore_from_tray_mode(&main_window, &main_webview, &mut rt.borrow_mut());
+                                }
+                            }
+                            MouseButton::Right => {
+                                if tray_popup_window.is_visible() {
+                                    close_tray_popup(&tray_popup_window, &rt.borrow());
+                                } else {
+                                    let wa = get_primary_work_area();
+                                    let scale: f64 = tray_popup_window.scale_factor();
+                                    let pw = (288.0_f64 * scale).round() as i32;
+                                    let ph = (352.0_f64 * scale).round() as i32;
+                                    let cx = position.x.round() as i32;
+                                    let cy = position.y.round() as i32;
+                                    let x = (cx - pw / 2).clamp(wa.left + 10, wa.right - pw - 10);
+                                    let y = (cy - ph - 12).clamp(wa.top + 10, wa.bottom - ph - 12);
+                                    tray_popup_window.set_outer_position(PhysicalPosition::new(x, y));
+
+                                    let open_flag = {
+                                        let mut r = rt.borrow_mut();
+                                        r.tray_state_json["windowVisible"] = json!(main_window.is_visible());
+                                        if let Ok(arg) = serde_json::to_string(&r.tray_state_json) {
+                                            let _ = tray_webview.evaluate_script(&format!(
+                                                "window.__vkmTraySync && window.__vkmTraySync({arg});"
+                                            ));
+                                        }
+                                        r.tray_popup_open_flag.store(true, Ordering::SeqCst);
+                                        r.tray_popup_open_flag.clone()
+                                    };
+
+                                    tray_popup_window.set_visible(true);
+                                    unsafe {
+                                        SetForegroundWindow(tray_popup_window.hwnd() as HWND);
+                                    }
+                                    tray_popup_window.set_focus();
+
+                                    spawn_tray_outside_click_watcher(
+                                        tray_popup_window.hwnd() as isize,
+                                        open_flag,
+                                        proxy.clone(),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                UserEvent::CloseTrayPopup => {
+                    close_tray_popup(&tray_popup_window, &rt.borrow());
+                }
+
+                UserEvent::TrayIpc(raw) => {
+                    let Ok(msg) = serde_json::from_str::<Value>(&raw) else { return; };
+                    let action = msg.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                    match action {
+                        "tray-ready" => {
+                            let r = rt.borrow();
+                            if let Ok(arg) = serde_json::to_string(&r.tray_state_json) {
+                                let _ = tray_webview.evaluate_script(&format!(
+                                    "window.__vkmTraySync && window.__vkmTraySync({arg});"
+                                ));
+                            }
+                        }
+                        "prev" | "toggle-play" | "next" | "toggle-like" => {
+                            emit_to_preload(&main_webview, "vkm:command", &json!({ "type": action }));
+                        }
+                        "set-volume" => {
+                            if let Some(v) = msg.get("value").and_then(|x| x.as_f64()) {
+                                let cl = v.clamp(0.0, 1.0);
+                                rt.borrow_mut().tray_state_json["volume"] = json!(cl);
+                                emit_to_preload(
+                                    &main_webview,
+                                    "vkm:command",
+                                    &json!({ "type": "set-volume", "volume": cl }),
+                                );
+                            }
+                        }
+                        "toggle-window" => {
+                            close_tray_popup(&tray_popup_window, &rt.borrow());
+                            if main_window.is_visible() {
+                                enter_tray_mode(&main_window, &main_webview, &mut rt.borrow_mut());
+                            } else {
+                                restore_from_tray_mode(&main_window, &main_webview, &mut rt.borrow_mut());
+                            }
+                        }
+                        "toggle-mini" => {
+                            close_tray_popup(&tray_popup_window, &rt.borrow());
+                            if !main_window.is_visible() {
+                                restore_from_tray_mode(&main_window, &main_webview, &mut rt.borrow_mut());
+                            }
+                            toggle_mini_mode(&main_window, &main_webview, &mut rt.borrow_mut());
+                        }
+                        "toggle-fx" => {
+                            emit_to_preload(&main_webview, "vkm:command", &json!({ "type": "toggle-fx" }));
+                        }
+                        "close-menu" => {
+                            close_tray_popup(&tray_popup_window, &rt.borrow());
+                        }
+                        "quit" => {
+                            close_tray_popup(&tray_popup_window, &rt.borrow());
+                            {
+                                let r = rt.borrow();
+                                r.app_state.save(&r.paths.state_file);
+                            }
+                            *control_flow = ControlFlow::Exit;
+                        }
+                        _ => {}
+                    }
+                }
+
+                UserEvent::UpdateState(payload) => {
+                    emit_to_preload(&main_webview, "vkm:update-state", &json!(payload));
+                }
+
+                UserEvent::UpdateLatestInfo(info) => {
+                    rt.borrow_mut().latest_update = info;
+                }
+
+                UserEvent::RunSelfTestStep(step) => {
+                    run_e2e_self_test_step(
+                        step,
+                        &main_window,
+                        &main_webview,
+                        &challenge_webview,
+                        &mut rt.borrow_mut(),
+                        proxy.clone(),
+                    );
+                }
+
+                UserEvent::SelfTestCompleted(result) => {
+                    if let Some(ref d) = custom_test_dir {
+                        let _ = fs::remove_dir_all(d);
+                    }
+                    if !mutex_handle.is_null() {
+                        unsafe { CloseHandle(mutex_handle); }
+                    }
+                    match result {
+                        Ok(()) => {
+                            println!("ALL RUST v2.0 E2E SELF-TESTS PASSED!");
+                            std::process::exit(0);
+                        }
+                        Err(e) => {
+                            eprintln!("RUST E2E SELF-TEST FAILED: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            },
+
+            Event::LoopDestroyed => {
+                if !mutex_handle.is_null() {
+                    unsafe { CloseHandle(mutex_handle); }
+                }
+            }
+
+            _ => {}
+        }
+    });
+}
+
+fn close_tray_popup(tray_popup_window: &Window, r: &PlayerRuntime) {
+    r.tray_popup_open_flag.store(false, Ordering::SeqCst);
+    tray_popup_window.set_visible(false);
+}
+
+fn enter_tray_mode(main_window: &Window, main_webview: &WebView, r: &mut PlayerRuntime) {
+    main_window.set_visible(false);
+    let _ = main_webview.set_visible(false);
+    emit_to_preload(main_webview, "vkm:visibility", &json!({ "hidden": true, "traySleep": true }));
+    r.tray_state_json["windowVisible"] = json!(false);
+    r.app_state.save(&r.paths.state_file);
+}
+
+fn restore_from_tray_mode(main_window: &Window, main_webview: &WebView, r: &mut PlayerRuntime) {
+    let _ = main_webview.set_visible(true);
+    main_window.set_visible(true);
+    main_window.set_minimized(false);
+    main_window.set_focus();
+    emit_to_preload(main_webview, "vkm:visibility", &json!({ "hidden": false, "traySleep": false }));
+    r.tray_state_json["windowVisible"] = json!(true);
+}
+
+fn toggle_mini_mode(main_window: &Window, main_webview: &WebView, r: &mut PlayerRuntime) {
+    r.is_mini_mode = !r.is_mini_mode;
+    r.tray_state_json["isMiniMode"] = json!(r.is_mini_mode);
+    if r.is_mini_mode {
+        if main_window.is_maximized() {
+            main_window.set_maximized(false);
+        }
+        main_window.set_resizable(true);
+        main_window.set_min_inner_size(Some(LogicalSize::new(400.0, 154.0)));
+        main_window.set_always_on_top(true);
+        main_window.set_inner_size(LogicalSize::new(404.0, 156.0));
+        main_window.set_resizable(false);
+    } else {
+        main_window.set_resizable(true);
+        main_window.set_always_on_top(false);
+        main_window.set_min_inner_size(Some(LogicalSize::new(480.0, 420.0)));
+        main_window.set_inner_size(r.normal_size);
+    }
+    emit_to_preload(main_webview, "vkm:mini-mode", &json!(r.is_mini_mode));
+}
+
+/// Полный 8-этапный E2E-тест эталонного интерфейса v1.1.0 на движке Rust (`--self-test`).
+fn run_e2e_self_test_step(
+    step: u8,
+    main_window: &Window,
+    main_webview: &WebView,
+    challenge_webview: &WebView,
+    rt: &mut PlayerRuntime,
+    proxy: EventLoopProxy<UserEvent>,
+) {
+    match step {
+        1 => {
+            // Тест 1: Эталонная оболочка #vkm-neon-shell, отсутствие Очереди ВК, скрытие Переноса, двойной буфер обложки
+            let p = proxy.clone();
+            main_webview
+                .evaluate_script_with_callback(
+                    r#"
+                    (() => {
+                        const host = document.getElementById('vkm-neon-shell');
+                        if (!host || !host.shadowRoot) return JSON.stringify({ err: 'no-shell' });
+                        const sr = host.shadowRoot;
+                        return JSON.stringify({
+                            hasQueueBtn: !!sr.getElementById('c-queue'),
+                            hasFakeHeroMix: !!sr.getElementById('hero-mix'),
+                            hasDualCover: !!(sr.getElementById('p-cover-a') && sr.getElementById('p-cover-b')),
+                            transferDisp: getComputedStyle(document.getElementById('btn-transfer')).display,
+                            hasWin10Class: sr.querySelector('.shell').classList.contains('win10')
+                        });
+                    })()
+                    "#,
+                    move |res| {
+                        let unq: String = serde_json::from_str(&res).unwrap_or(res);
+                        let Ok(v) = serde_json::from_str::<Value>(&unq) else {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 1 JSON: {unq}"))));
+                            return;
+                        };
+                        if v["hasQueueBtn"] != json!(false) || v["hasFakeHeroMix"] != json!(false) {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err("Unexpected queue or fake hero-mix".into())));
+                            return;
+                        }
+                        if v["hasDualCover"] != json!(true) || v["transferDisp"] != json!("none") || v["hasWin10Class"] != json!(true) {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 1 UI check failed: {v}"))));
+                            return;
+                        }
+                        let _ = p.send_event(UserEvent::RunSelfTestStep(2));
+                    },
+                )
+                .unwrap();
+        }
+        2 => {
+            // Тест 2: Мини-плеер поверх окон + плашка обновления 64% + Лайк + удержание Shuffle после клика на трек
+            toggle_mini_mode(main_window, main_webview, rt);
+            emit_to_preload(
+                main_webview,
+                "vkm:update-state",
+                &json!({
+                    "status": "downloading",
+                    "latestVersion": "2.1.0",
+                    "percent": 64
+                }),
+            );
+            emit_to_preload(main_webview, "vkm:command", &json!({ "type": "toggle-like" }));
+            emit_to_preload(main_webview, "vkm:command", &json!({ "type": "toggle-shuffle" }));
+
+            let p = proxy.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                let _ = p.send_event(UserEvent::RunSelfTestStep(3));
+            });
+        }
+        3 => {
+            let p = proxy.clone();
+            main_webview
+                .evaluate_script_with_callback(
+                    r#"
+                    (() => {
+                        const sr = document.getElementById('vkm-neon-shell').shadowRoot;
+                        const htmlOv = getComputedStyle(document.documentElement).overflow;
+                        const spaDisp = getComputedStyle(document.getElementById('spa_root')).display;
+                        const ambDisp = getComputedStyle(document.getElementById('vkm-ambient-bg')).display;
+                        const waveDisp = getComputedStyle(sr.getElementById('wave-canvas')).display;
+                        const updFill = sr.getElementById('ub-prog-fill').style.width;
+                        document.querySelector('#track-2 [role="button"]').click();
+                        return JSON.stringify({ htmlOv, spaDisp, ambDisp, waveDisp, updFill });
+                    })()
+                    "#,
+                    move |res| {
+                        let unq: String = serde_json::from_str(&res).unwrap_or(res);
+                        let Ok(v) = serde_json::from_str::<Value>(&unq) else {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 3 JSON: {unq}"))));
+                            return;
+                        };
+                        if v["htmlOv"] != json!("hidden")
+                            || v["spaDisp"] != json!("none")
+                            || v["ambDisp"] != json!("block")
+                            || v["waveDisp"] != json!("block")
+                            || v["updFill"] != json!("64%")
+                        {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 3 check failed: {v}"))));
+                            return;
+                        }
+                        let p2 = p.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(550));
+                            let _ = p2.send_event(UserEvent::RunSelfTestStep(4));
+                        });
+                    },
+                )
+                .unwrap();
+        }
+        4 => {
+            // Тест 4: Проверка восстановленного Shuffle, Лайка, Повтора (Repeat), громкости и TurboCache
+            toggle_mini_mode(main_window, main_webview, rt);
+            let before = rt.turbo_cache.get_cache_stats();
+            let after = rt.turbo_cache.clear_all_caches();
+            if after.bytes >= before.bytes || rt.turbo_cache.turbo_dir().join("selftest_audio.bin").exists() {
+                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err("TurboCache clear failed".into())));
+                return;
+            }
+
+            let p = proxy.clone();
+            main_webview
+                .evaluate_script_with_callback(
+                    r#"
+                    (() => {
+                        const addClicks = window.__stats.inlineAddClicks;
+                        const shufActive = document.getElementById('vk-shuf-btn').getAttribute('data-testactive');
+                        const a = new Audio();
+                        window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'set-volume', volume: 0.43 } }));
+                        window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'toggle-repeat' } }));
+                        a.volume = 1.0;
+                        const palSnap = window.__vkmDebugPalette ? window.__vkmDebugPalette() : null;
+                        return JSON.stringify({
+                            addClicks,
+                            shufActive,
+                            loopFlag: a.loop,
+                            gain: Number(a.volume.toFixed(4)),
+                            targetG: palSnap && palSnap.target ? palSnap.target[0][1] : 0,
+                            targetR: palSnap && palSnap.target ? palSnap.target[0][0] : 255
+                        });
+                    })()
+                    "#,
+                    move |res| {
+                        let unq: String = serde_json::from_str(&res).unwrap_or(res);
+                        let Ok(v) = serde_json::from_str::<Value>(&unq) else {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 4 JSON: {unq}"))));
+                            return;
+                        };
+                        if v["addClicks"] != json!(1) || v["shufActive"] != json!("true") || v["loopFlag"] != json!(true) {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 4 audio/shuffle failed: {v}"))));
+                            return;
+                        }
+                        let tg = v["targetG"].as_i64().unwrap_or(0);
+                        let tr = v["targetR"].as_i64().unwrap_or(255);
+                        if tg < 190 || tg <= tr {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Cover palette did not change to green: {v}"))));
+                            return;
+                        }
+                        let gain = v["gain"].as_f64().unwrap_or(0.0);
+                        if (gain - 0.1849).abs() > 0.002 {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Volume hook failed: {gain}"))));
+                            return;
+                        }
+                        let _ = p.send_event(UserEvent::RunSelfTestStep(5));
+                    },
+                )
+                .unwrap();
+        }
+        5 => {
+            // Тест 5: Внутренняя модальная плашка «Подтвердите, что вы не робот» строго внутри интерфейса плеера (без вылета из аккаунта!)
+            let _ = proxy.send_event(UserEvent::OpenChallengePopup(
+                "http://vkm.localhost/challenge.html".to_string(),
+            ));
+            let p = proxy.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(320));
+                let _ = p.send_event(UserEvent::RunSelfTestStep(6));
+            });
+        }
+        6 => {
+            let p = proxy.clone();
+            challenge_webview
+                .evaluate_script_with_callback(
+                    r#"
+                    (() => {
+                        const rawHeaderDisp = getComputedStyle(document.getElementById('raw-vk-header')).display;
+                        const modalBg = getComputedStyle(document.getElementById('ch-card')).borderRadius;
+                        window.close();
+                        return JSON.stringify({ rawHeaderDisp, modalBg });
+                    })()
+                    "#,
+                    move |res| {
+                        let unq: String = serde_json::from_str(&res).unwrap_or(res);
+                        let Ok(v) = serde_json::from_str::<Value>(&unq) else {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 6 JSON: {unq}"))));
+                            return;
+                        };
+                        if v["rawHeaderDisp"] != json!("none") || v["modalBg"] != json!("20px") {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Challenge CSS failed: {v}"))));
+                            return;
+                        }
+                        let p2 = p.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(180));
+                            let _ = p2.send_event(UserEvent::RunSelfTestStep(7));
+                        });
+                    },
+                )
+                .unwrap();
+        }
+        7 => {
+            // Проверяем, что после подтверждения плашка закрылась и показала тост «Проверка успешно пройдена!», после чего тестируем экран QR-входа
+            let p = proxy.clone();
+            main_webview
+                .evaluate_script_with_callback(
+                    r#"
+                    (() => {
+                        const sr = document.getElementById('vkm-neon-shell').shadowRoot;
+                        return JSON.stringify({
+                            backdropHidden: sr.getElementById('challenge-backdrop').classList.contains('hidden'),
+                            toastTxt: sr.getElementById('toast').textContent
+                        });
+                    })()
+                    "#,
+                    move |res| {
+                        let unq: String = serde_json::from_str(&res).unwrap_or(res);
+                        let Ok(v) = serde_json::from_str::<Value>(&unq) else {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 7 JSON: {unq}"))));
+                            return;
+                        };
+                        if v["backdropHidden"] != json!(true) || v["toastTxt"] != json!("Проверка успешно пройдена!") {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Challenge close check failed: {v}"))));
+                            return;
+                        }
+                        let _ = p.send_event(UserEvent::MainNavigateTo("http://vkm.localhost/login".into()));
+                        let p2 = p.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(350));
+                            let _ = p2.send_event(UserEvent::RunSelfTestStep(8));
+                        });
+                    },
+                )
+                .unwrap();
+        }
+        8 => {
+            let p = proxy.clone();
+            main_webview
+                .evaluate_script_with_callback(
+                    r#"
+                    (() => {
+                        const hasPlayerShellOnLogin = !!document.getElementById('vkm-neon-shell');
+                        const hasCleanAuthBar = !!document.getElementById('vkm-auth-titlebar');
+                        const qrVisible = getComputedStyle(document.getElementById('vkid-wrap')).display !== 'none';
+                        return JSON.stringify({ hasPlayerShellOnLogin, hasCleanAuthBar, qrVisible });
+                    })()
+                    "#,
+                    move |res| {
+                        let unq: String = serde_json::from_str(&res).unwrap_or(res);
+                        let Ok(v) = serde_json::from_str::<Value>(&unq) else {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 8 JSON: {unq}"))));
+                            return;
+                        };
+                        if v["hasPlayerShellOnLogin"] != json!(false) {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err("Player bar must NOT render on login screen!".into())));
+                            return;
+                        }
+                        if v["hasCleanAuthBar"] != json!(true) || v["qrVisible"] != json!(true) {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Login screen check failed: {v}"))));
+                            return;
+                        }
+                        let _ = p.send_event(UserEvent::SelfTestCompleted(Ok(())));
+                    },
+                )
+                .unwrap();
+        }
+        _ => {}
+    }
+}

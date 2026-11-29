@@ -1,0 +1,15 @@
+[package]
+name = "vkm-uninstaller"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vkm-uninstall"
+path = "src/main.rs"
+
+[dependencies]
+vkm-core = { path = "../vkm-core" }
+image.workspace = true
+windows-sys.workspace = true

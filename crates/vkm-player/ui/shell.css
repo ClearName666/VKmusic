@@ -915,7 +915,9 @@ svg {
   height: 80px;
   pointer-events: none;
   z-index: 0;
-  opacity: 0.72;
+  opacity: 0.76;
+  transform: translateZ(0);
+  will-change: transform, opacity;
 }
 
 .p-left,
@@ -1440,3 +1442,16 @@ svg {
   top: 10px;
   right: 12px;
 }
+
+
+/* 8-сторонние невидимые грани нативного плавного ресайза безрамочного окна Rust */
+.vkm-rz { position: fixed; z-index: 2147483647; -webkit-app-region: no-drag; }
+.vkm-rz.n  { top: 0; left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
+.vkm-rz.s  { bottom: 0; left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
+.vkm-rz.w  { left: 0; top: 8px; bottom: 8px; width: 4px; cursor: ew-resize; }
+.vkm-rz.e  { right: 0; top: 8px; bottom: 8px; width: 4px; cursor: ew-resize; }
+.vkm-rz.nw { top: 0; left: 0; width: 8px; height: 8px; cursor: nwse-resize; }
+.vkm-rz.ne { top: 0; right: 0; width: 8px; height: 8px; cursor: nesw-resize; }
+.vkm-rz.sw { bottom: 0; left: 0; width: 8px; height: 8px; cursor: nesw-resize; }
+.vkm-rz.se { bottom: 0; right: 0; width: 8px; height: 8px; cursor: nwse-resize; }
+.shell.mini .vkm-rz { display: none !important; }

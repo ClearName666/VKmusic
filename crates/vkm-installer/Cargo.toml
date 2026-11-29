@@ -1,0 +1,19 @@
+[package]
+name = "vkm-installer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "VK-Music-Setup"
+path = "src/main.rs"
+
+[dependencies]
+vkm-core = { path = "../vkm-core" }
+zip.workspace = true
+image.workspace = true
+windows-sys.workspace = true
+
+[build-dependencies]
+zip.workspace = true

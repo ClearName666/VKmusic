@@ -22,7 +22,12 @@ canvas[data-testid="lottie"],
 #layout_sidebar,
 [class*="LayoutWrapper__sidebar"],
 [class*="LeftMenu__root"],
-#side_bar {
+#side_bar,
+[class*="SideBar__"],
+[class*="Sidebar__"],
+nav:has(a[href*="/video"]),
+aside:has(a[href*="/video"]),
+a[href*="browser.yandex"] {
   display: none !important;
   visibility: hidden !important;
   width: 0 !important;
@@ -92,6 +97,20 @@ body > div:has(iframe[src*="challenge" i]) {
   z-index: 2147483647 !important;
 }
 
+.box_layout,
+.box_body,
+[class*="ModalCardBase__container" i],
+[class*="ModalPage__in" i],
+iframe[src*="captcha" i],
+iframe[src*="not_robot" i],
+iframe[src*="challenge" i] {
+  background: #0e0e16 !important;
+  color: #f4f4f6 !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  border-radius: 18px !important;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.92) !important;
+}
+
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
@@ -129,6 +148,8 @@ body > div:has(iframe[src*="challenge" i]) {
   height: 54vh !important;
   pointer-events: none !important;
   z-index: 0 !important;
+  transform: translateZ(0) !important;
+  will-change: opacity, transform !important;
   -webkit-mask-image: linear-gradient(to top, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.85) 38%, rgba(0, 0, 0, 0.25) 74%, rgba(0, 0, 0, 0) 100%) !important;
   mask-image: linear-gradient(to top, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.85) 38%, rgba(0, 0, 0, 0.25) 74%, rgba(0, 0, 0, 0) 100%) !important;
 }

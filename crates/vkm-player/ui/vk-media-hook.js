@@ -437,22 +437,62 @@
     installPersistentWindowsSMTC();
   }
 
+  let cachedVkMeta = null;
+
+  function extractMetaObj(meta) {
+    if (!meta || meta.__vkmOwnMeta) return null;
+    let cover = '';
+    if (Array.isArray(meta.artwork) && meta.artwork.length > 0) {
+      cover = meta.artwork[meta.artwork.length - 1]?.src || meta.artwork[0]?.src || '';
+    }
+    if (!meta.title && !cover) return null;
+    return {
+      title: meta.title || '',
+      artist: meta.artist || '',
+      cover
+    };
+  }
+
+  // Перехватываем сеттер MediaSession.prototype.metadata, чтобы мгновенно ловить смену трека и обложки в ВК (0 мс!)
+  // и никогда не терять обложку после перезаписи нашим SMTC-объектом!
+  try {
+    if (typeof MediaSession !== 'undefined' && MediaSession.prototype) {
+      const mdDesc = Object.getOwnPropertyDescriptor(MediaSession.prototype, 'metadata');
+      if (mdDesc && mdDesc.set && mdDesc.get && mdDesc.configurable) {
+        Object.defineProperty(MediaSession.prototype, 'metadata', {
+          configurable: true,
+          enumerable: true,
+          get() {
+            return mdDesc.get.call(this);
+          },
+          set(val) {
+            if (val && !val.__vkmOwnMeta) {
+              const parsed = extractMetaObj(val);
+              if (parsed) {
+                cachedVkMeta = parsed;
+                if (parsed.title && externalTrackHint.title && parsed.title !== externalTrackHint.title) {
+                  externalTrackHint = { title: '', artist: '', cover: '', audioId: '', duration: 0 };
+                }
+                setTimeout(() => broadcastMediaState(true), 0);
+              }
+            }
+            return mdDesc.set.call(this, val);
+          }
+        });
+      }
+    }
+  } catch (_) {}
+
   function readVkMediaSessionMeta() {
     try {
       const meta = navigator.mediaSession && navigator.mediaSession.metadata;
-      if (!meta || meta.__vkmOwnMeta) return null;
-      let cover = '';
-      if (Array.isArray(meta.artwork) && meta.artwork.length > 0) {
-        cover = meta.artwork[meta.artwork.length - 1]?.src || meta.artwork[0]?.src || '';
+      const fresh = extractMetaObj(meta);
+      if (fresh) {
+        cachedVkMeta = fresh;
+        return fresh;
       }
-      return {
-        title: meta.title || '',
-        artist: meta.artist || '',
-        cover
-      };
-    } catch (_) {
-      return null;
-    }
+    } catch (_) {}
+    return cachedVkMeta;
   }
 
   function extractApMeta() {
@@ -571,6 +611,9 @@
     const tag = (el.tagName || '').toUpperCase();
     if (tag !== 'AUDIO' && tag !== 'VIDEO') return;
     trackedMedia.add(el);
+    if (!activeMedia && tag === 'AUDIO') {
+      activeMedia = el;
+    }
 
     applySettingsToElement(el);
 
