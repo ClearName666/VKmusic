@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -30,8 +31,8 @@ use vkm_core::nav_guard::{
 };
 use vkm_core::palette::RgbTriplet;
 use vkm_core::state::{
-    create_windows_shortcut, detect_windows_os_profile, AppPaths, AppState, WindowBounds,
-    APP_VERSION,
+    create_windows_shortcut, detect_windows_os_profile, AppPaths, AppState, LastTrackSnapshot,
+    WindowBounds, APP_VERSION,
 };
 use vkm_core::turbo_cache::TurboCache;
 use vkm_core::updater::{
@@ -136,6 +137,9 @@ const SELFTEST_MOCK_CHALLENGE_HTML: &str = r##"<!DOCTYPE html>
   </div>
 </body></html>"##;
 
+const OFFLINE_SHELL_HTML: &str = r##"<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>VK Музыка</title></head><body style="background:#000;margin:0;"></body></html>"##;
+
 #[derive(Debug)]
 enum UserEvent {
     MainIpc(String),
@@ -150,6 +154,7 @@ enum UserEvent {
     PaletteSynced(RgbTriplet),
     UpdateState(UpdateStatePayload),
     UpdateLatestInfo(Option<UpdateInfo>),
+    NetworkStatusChanged(bool),
     VerifyStartupCookies,
     RunSelfTestStep(u8),
     SelfTestCompleted(Result<(), String>),
@@ -203,13 +208,34 @@ fn parse_resize_dir(dir: &str) -> Option<ResizeDirection> {
     }
 }
 
+fn check_internet_reachable(timeout_ms: u64) -> bool {
+    let timeout = Duration::from_millis(timeout_ms);
+    let fast_ips: [SocketAddr; 2] = [
+        SocketAddr::from(([1, 1, 1, 1], 443)),
+        SocketAddr::from(([8, 8, 8, 8], 53)),
+    ];
+    for addr in fast_ips {
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return true;
+        }
+    }
+    if let Ok(mut addrs) = ("vk.ru", 443).to_socket_addrs() {
+        if let Some(addr) = addrs.next() {
+            if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_music_session_url(raw_url: &str) -> bool {
     let Ok(u) = Url::parse(raw_url) else {
         return false;
     };
     let host = u.host_str().unwrap_or_default().to_ascii_lowercase();
     if host == "vkm.localhost" {
-        return u.path().starts_with("/__selftest__");
+        return u.path().starts_with("/__selftest__") || u.path().starts_with("/offline-shell");
     }
     let path = u.path().to_ascii_lowercase();
     VK_SOCIAL_HOSTS.contains(&host.as_str())
@@ -250,14 +276,25 @@ fn deliver_rpc_reply(wv: &WebView, req_id: u64, result: &Value) {
     }
 }
 
-fn build_full_init_script(is_win10: bool, is_win11: bool) -> String {
+fn build_full_init_script(
+    is_win10: bool,
+    is_win11: bool,
+    section_snapshots: &Value,
+    last_track: &Option<LastTrackSnapshot>,
+    initial_volume: f64,
+    initial_online: bool,
+) -> String {
     let boot_assets = json!({
         "appVersion": APP_VERSION,
         "isWin10": is_win10,
         "isWin11": is_win11,
         "vkCleanCss": VK_CLEAN_CSS,
         "shellCss": SHELL_CSS,
-        "hookJs": "/* built-in */"
+        "hookJs": "/* built-in */",
+        "sectionSnapshots": section_snapshots,
+        "lastTrack": last_track,
+        "initialVolume": initial_volume,
+        "initialOnline": initial_online
     });
     let assets_json = serde_json::to_string(&boot_assets).unwrap_or_else(|_| "{}".to_string());
     format!("window.__VKM_BOOT_ASSETS__ = {assets_json};\n{VK_PRELOAD_JS}")
@@ -286,6 +323,7 @@ fn handle_vkm_protocol(req: Request<Vec<u8>>, responder: RequestAsyncResponder) 
     let (mime, bytes): (&str, &'static [u8]) = match path.as_str() {
         "/tray.html" => ("text/html; charset=utf-8", UI_TRAY_HTML),
         "/__selftest__" => ("text/html; charset=utf-8", SELFTEST_MOCK_VK_HTML.as_bytes()),
+        "/offline-shell" => ("text/html; charset=utf-8", OFFLINE_SHELL_HTML.as_bytes()),
         "/login" => ("text/html; charset=utf-8", SELFTEST_MOCK_LOGIN_HTML.as_bytes()),
         "/challenge.html" => ("text/html; charset=utf-8", SELFTEST_MOCK_CHALLENGE_HTML.as_bytes()),
         _ => ("text/plain; charset=utf-8", b"Not Found"),
@@ -350,6 +388,7 @@ struct PlayerRuntime {
     nav_guard: Arc<Mutex<NavigationGuard>>,
     turbo_cache: TurboCache,
     is_mini_mode: bool,
+    is_online: bool,
     in_music_session: Arc<Mutex<bool>>,
     challenge_open: bool,
     normal_size: LogicalSize<f64>,
@@ -395,7 +434,7 @@ fn main() {
 
     let os_profile = detect_windows_os_profile();
     let paths = AppPaths::resolve(custom_test_dir.clone());
-    let app_state = AppState::load(&paths.state_file);
+    let mut app_state = AppState::load(&paths.state_file);
     let turbo_cache = TurboCache::new(&paths.portable_data_dir, &paths.webview_data_dir);
 
     if is_self_test {
@@ -403,13 +442,29 @@ fn main() {
             "https://example.com/cov.jpg",
             [[100, 50, 200], [10, 180, 250], [255, 40, 120]],
         );
+        turbo_cache.set_section_snapshot(
+            "general",
+            json!({
+                "playlists": [{ "title": "Cached Synthwave", "sub": "2026", "href": "/music/playlist/1_1", "thumb": "" }],
+                "tracks": [{ "audioId": "100_99", "title": "Cached Track One", "artist": "Turbo Artist", "duration": 185, "durText": "3:05", "cover": "", "thumb": "" }]
+            }),
+        );
+        app_state.last_track = Some(LastTrackSnapshot {
+            audio_id: "100_99".to_string(),
+            title: "Cached Last Song".to_string(),
+            artist: "Turbo Artist".to_string(),
+            cover: String::new(),
+            duration: 185.0,
+            is_liked: true,
+            palette: Some([[210, 115, 145], [190, 140, 125], [180, 95, 120]]),
+        });
         let _ = fs::write(
             turbo_cache.turbo_dir().join("selftest_audio.bin"),
             vec![7u8; 600 * 1024],
         );
     }
 
-    // Проверяем реальное наличие файла кук в профиле WebView2, чтобы не открывать гостевую страницу при первом запуске!
+    // Проверяем реальное наличие файла кук в профиле WebView2 (или сохраненного кэша разделов при офлайн-старте!)
     let cookies_db_exists = paths
         .webview_data_dir
         .join("EBWebView")
@@ -417,7 +472,17 @@ fn main() {
         .join("Network")
         .join("Cookies")
         .exists();
-    let likely_authed = app_state.webview_authenticated && cookies_db_exists;
+    let boot_snapshots_val = json!(turbo_cache.get_all_section_snapshots());
+    let has_cached_content = boot_snapshots_val
+        .as_object()
+        .map_or(false, |m| !m.is_empty())
+        || app_state.last_track.is_some();
+    let likely_authed = (app_state.webview_authenticated || app_state.user_id.is_some()) && cookies_db_exists;
+    let initial_online = if is_self_test {
+        true
+    } else {
+        check_internet_reachable(650)
+    };
 
     let nav_guard = Arc::new(Mutex::new(NavigationGuard::new(
         app_state.user_id.as_deref(),
@@ -470,10 +535,19 @@ fn main() {
         size: PhysicalSize::new(1, 1).into(),
     };
 
-    let init_script = build_full_init_script(os_profile.is_win10 || is_self_test, os_profile.is_win11);
+    let init_script = build_full_init_script(
+        os_profile.is_win10 || is_self_test,
+        os_profile.is_win11,
+        &boot_snapshots_val,
+        &app_state.last_track,
+        app_state.volume,
+        initial_online,
+    );
 
     let start_url = if is_self_test {
         "http://vkm.localhost/__selftest__".to_string()
+    } else if !initial_online && (likely_authed || has_cached_content) {
+        "http://vkm.localhost/offline-shell".to_string()
     } else {
         nav_guard
             .lock()
@@ -675,22 +749,23 @@ fn main() {
         nav_guard,
         turbo_cache,
         is_mini_mode: false,
+        is_online: initial_online,
         in_music_session,
         challenge_open: false,
         normal_size: LogicalSize::new(init_w, init_h),
         latest_update: None,
         tray_popup_open_flag: Arc::new(AtomicBool::new(false)),
         tray_state_json: json!({
-            "title": "VK Музыка",
-            "artist": "Готов к воспроизведению",
-            "cover": "",
+            "title": app_state.last_track.as_ref().map(|t| t.title.as_str()).unwrap_or("VK Музыка"),
+            "artist": app_state.last_track.as_ref().map(|t| t.artist.as_str()).unwrap_or("Готов к воспроизведению"),
+            "cover": app_state.last_track.as_ref().map(|t| t.cover.as_str()).unwrap_or(""),
             "isPlaying": false,
-            "isLiked": false,
+            "isLiked": app_state.last_track.as_ref().map(|t| t.is_liked).unwrap_or(false),
             "volume": app_state.volume,
             "isMiniMode": false,
             "windowVisible": !is_self_test,
             "fxEnabled": true,
-            "palette": [[138, 56, 255], [0, 185, 255], [255, 42, 138]],
+            "palette": app_state.last_track.as_ref().and_then(|t| t.palette).unwrap_or([[138, 56, 255], [0, 185, 255], [255, 42, 138]]),
         }),
     }));
 
@@ -700,6 +775,18 @@ fn main() {
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(250));
             let _ = p_cookie.send_event(UserEvent::VerifyStartupCookies);
+        });
+
+        // Непрерывный легкий мониторинг интернета (автоматически включает баннер офлайна и бесшовно восстанавливает сессию при появлении сети)
+        let p_net = proxy.clone();
+        let mut last_online = initial_online;
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_millis(3200));
+            let now_online = check_internet_reachable(900);
+            if now_online != last_online {
+                last_online = now_online;
+                let _ = p_net.send_event(UserEvent::NetworkStatusChanged(now_online));
+            }
         });
 
         // Фоновая проверка обновлений на GitHub
@@ -797,8 +884,33 @@ fn main() {
                     }
                 }
 
+                UserEvent::NetworkStatusChanged(now_online) => {
+                    rt.borrow_mut().is_online = now_online;
+                    emit_to_preload(&main_webview, "vkm:network-status", &json!({ "online": now_online }));
+                    if now_online {
+                        let cur_url = main_webview.url().unwrap_or_default();
+                        if cur_url.contains("vkm.localhost/offline-shell") {
+                            let target = rt
+                                .borrow()
+                                .nav_guard
+                                .lock()
+                                .map(|g| g.get_music_home_url())
+                                .unwrap_or_else(|_| "https://vk.ru/audio".to_string());
+                            let _ = main_webview.load_url(&target);
+                        }
+                    }
+                }
+
                 UserEvent::MainPageLoaded(url) => {
                     if is_self_test {
+                        return;
+                    }
+                    if url.starts_with("chrome-error://") {
+                        let in_music = rt.borrow().in_music_session.lock().map(|b| *b).unwrap_or(false);
+                        if in_music {
+                            rt.borrow_mut().is_online = false;
+                            let _ = main_webview.load_url("http://vkm.localhost/offline-shell");
+                        }
                         return;
                     }
                     let uid_found = rt
@@ -974,6 +1086,28 @@ fn main() {
                                         r.app_state.save(&r.paths.state_file);
                                     }
                                 }
+                            }
+                            "save-section-snapshot" => {
+                                if let (Some(key), Some(snap)) = (
+                                    payload.get("key").and_then(|v| v.as_str()),
+                                    payload.get("snapshot"),
+                                ) {
+                                    rt.borrow().turbo_cache.set_section_snapshot(key, snap.clone());
+                                }
+                            }
+                            "save-last-track" => {
+                                if let Ok(lt) = serde_json::from_value::<LastTrackSnapshot>(payload.clone()) {
+                                    let mut r = rt.borrow_mut();
+                                    r.app_state.last_track = Some(lt);
+                                    r.app_state.save(&r.paths.state_file);
+                                }
+                            }
+                            "vkm:probe-network" => {
+                                let p = proxy.clone();
+                                thread::spawn(move || {
+                                    let now_online = check_internet_reachable(900);
+                                    let _ = p.send_event(UserEvent::NetworkStatusChanged(now_online));
+                                });
                             }
                             "cache-cover-palette" => {
                                 if let (Some(u), Some(arr)) = (
@@ -1196,8 +1330,10 @@ fn main() {
                                     let mut r = rt.borrow_mut();
                                     r.challenge_open = false;
                                     r.app_state.user_id = None;
+                                    r.app_state.last_track = None;
                                     r.app_state.webview_authenticated = false;
                                     r.app_state.save(&r.paths.state_file);
+                                    let _ = r.turbo_cache.clear_all_caches();
                                     if let Ok(mut g) = r.nav_guard.lock() {
                                         g.clear_known_user_id();
                                     }
@@ -1675,10 +1811,11 @@ fn run_e2e_self_test_step(
                             let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Challenge close check failed: {v}"))));
                             return;
                         }
-                        let _ = p.send_event(UserEvent::MainNavigateTo("http://vkm.localhost/login".into()));
+                        // Переходим на офлайн-оболочку для проверки мгновенного показа кэшированных баннеров/треков и анимированного баннера офлайна!
+                        let _ = p.send_event(UserEvent::MainNavigateTo("http://vkm.localhost/offline-shell".into()));
                         let p2 = p.clone();
                         thread::spawn(move || {
-                            thread::sleep(Duration::from_millis(350));
+                            thread::sleep(Duration::from_millis(360));
                             let _ = p2.send_event(UserEvent::RunSelfTestStep(8));
                         });
                     },
@@ -1686,6 +1823,51 @@ fn run_e2e_self_test_step(
                 .unwrap();
         }
         8 => {
+            let p = proxy.clone();
+            main_webview
+                .evaluate_script_with_callback(
+                    r#"
+                    (() => {
+                        const sr = document.getElementById('vkm-neon-shell').shadowRoot;
+                        const obHidden = sr.getElementById('offline-banner').classList.contains('hidden-state');
+                        const obTitle = sr.getElementById('ob-title').textContent;
+                        const stageHtml = sr.getElementById('content-curtain').innerHTML;
+                        const lastSongTitle = sr.getElementById('p-title').textContent;
+                        return JSON.stringify({
+                            obHidden,
+                            obTitle,
+                            hasCachedPlaylist: stageHtml.includes('Cached Synthwave'),
+                            hasCachedTrack: stageHtml.includes('Cached Track One'),
+                            lastSongTitle
+                        });
+                    })()
+                    "#,
+                    move |res| {
+                        let unq: String = serde_json::from_str(&res).unwrap_or(res);
+                        let Ok(v) = serde_json::from_str::<Value>(&unq) else {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 8 JSON: {unq}"))));
+                            return;
+                        };
+                        if v["obHidden"] != json!(false)
+                            || v["obTitle"] != json!("Нет подключения к интернету")
+                            || v["hasCachedPlaylist"] != json!(true)
+                            || v["hasCachedTrack"] != json!(true)
+                            || v["lastSongTitle"] != json!("Cached Last Song")
+                        {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Offline cache stage check failed: {v}"))));
+                            return;
+                        }
+                        let _ = p.send_event(UserEvent::MainNavigateTo("http://vkm.localhost/login".into()));
+                        let p2 = p.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(350));
+                            let _ = p2.send_event(UserEvent::RunSelfTestStep(9));
+                        });
+                    },
+                )
+                .unwrap();
+        }
+        9 => {
             let p = proxy.clone();
             main_webview
                 .evaluate_script_with_callback(
@@ -1700,7 +1882,7 @@ fn run_e2e_self_test_step(
                     move |res| {
                         let unq: String = serde_json::from_str(&res).unwrap_or(res);
                         let Ok(v) = serde_json::from_str::<Value>(&unq) else {
-                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 8 JSON: {unq}"))));
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 9 JSON: {unq}"))));
                             return;
                         };
                         if v["hasPlayerShellOnLogin"] != json!(false) {

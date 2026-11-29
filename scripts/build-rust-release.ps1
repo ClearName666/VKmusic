@@ -48,7 +48,11 @@ if (Test-Path (Join-Path $stageDir "WebView2Loader.dll")) {
 }
 Copy-Item (Join-Path $stageDir "assets\*") -Destination (Join-Path $distApp "assets\") -Force
 
-Write-Host "=== [3/5] Упаковка полезной нагрузки и сборка единого установщика VK-Music-Setup-2.0.0.exe ==="
+$cargoToml = Get-Content (Join-Path $projectRoot "Cargo.toml") -Raw
+$verMatch = [regex]::Match($cargoToml, 'version\s*=\s*"([^"]+)"')
+$appVer = if ($verMatch.Success) { $verMatch.Groups[1].Value } else { "2.0.1" }
+
+Write-Host "=== [3/5] Упаковка полезной нагрузки и сборка единого установщика VK-Music-Setup-$appVer.exe ==="
 $payloadZip = Join-Path $cacheDir "rust-payload.zip"
 Remove-Item -Force -ErrorAction SilentlyContinue $payloadZip
 Compress-Archive -Path "$stageDir\*" -DestinationPath $payloadZip -CompressionLevel Optimal
@@ -59,7 +63,7 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build installer failed!" }
 
 $outReleaseDir = Join-Path $projectRoot "release"
 New-Item -ItemType Directory -Force -Path $outReleaseDir | Out-Null
-$setupOut = Join-Path $outReleaseDir "VK-Music-Setup-2.0.0.exe"
+$setupOut = Join-Path $outReleaseDir "VK-Music-Setup-$appVer.exe"
 Copy-Item (Join-Path $relDir "VK-Music-Setup.exe") -Destination $setupOut -Force
 
 Write-Host "=== [4/5] Прогон модульных и интеграционных E2E-тестов ==="

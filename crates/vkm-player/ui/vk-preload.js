@@ -961,7 +961,13 @@ function isVkSiteLoginPageUrl(rawUrl) {
 function isMusicPageOrLocalTestUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
-    if (u.protocol === 'file:' || (u.hostname === 'vkm.localhost' && u.pathname.startsWith('/__selftest__'))) return true;
+    if (
+      u.protocol === 'file:' ||
+      (u.hostname === 'vkm.localhost' &&
+        (u.pathname.startsWith('/__selftest__') || u.pathname.startsWith('/offline-shell')))
+    ) {
+      return true;
+    }
     const h = u.hostname.toLowerCase();
     const p = (u.pathname || '').toLowerCase();
     const isVkMain =
@@ -1199,6 +1205,18 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     <div class="vkm-rz sw" data-dir="SouthWest"></div>
     <div class="vkm-rz se" data-dir="SouthEast"></div>
 
+    <div class="offline-banner hidden-state" id="offline-banner">
+      <div class="ob-radar" id="ob-icon">
+        <svg id="ob-svg-off" viewBox="0 0 24 24"><path d="M23.64 7c-.45-.34-4.93-4-11.64-4-1.5 0-2.89.19-4.15.48L18.18 13.8 23.64 7zm-6.6 8.22L3.27 1.44 2 2.72l2.05 2.06C1.91 5.76.59 6.82.36 7l11.63 14.49.01.01.01-.01 3.9-4.86 3.32 3.32 1.27-1.27-3.46-3.46z"/></svg>
+        <svg id="ob-svg-on" class="hidden" viewBox="0 0 24 24"><path d="M12 3C5.28 3 .81 6.66.36 7l11.63 14.49.01.01.01-.01L23.64 7C23.19 6.66 18.72 3 12 3zm-1.35 12.65-3.3-3.3 1.41-1.41 1.89 1.89 4.59-4.59 1.41 1.41-6 6z"/></svg>
+      </div>
+      <div class="ob-body">
+        <span class="ob-title" id="ob-title">Нет подключения к интернету</span>
+        <span class="ob-sub" id="ob-sub">Показаны сохранённые баннеры и треки из Турбо-кэша • Автоподключение...</span>
+      </div>
+      <button class="ob-retry" id="ob-retry" type="button">Обновить</button>
+    </div>
+
     <div class="content-curtain" id="content-curtain">
       <div class="sk-hero"></div>
       <div class="sk-list">
@@ -1422,6 +1440,12 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     coverB: $('p-cover-b'),
     ph: $('p-ph'),
     curtain: $('content-curtain'),
+    offBanner: $('offline-banner'),
+    obTitle: $('ob-title'),
+    obSub: $('ob-sub'),
+    obRetry: $('ob-retry'),
+    obSvgOff: $('ob-svg-off'),
+    obSvgOn: $('ob-svg-on'),
     spCacheVal: $('sp-cache-val'),
     spClearCache: $('sp-clear-cache'),
     spVerLabel: $('sp-ver-label'),
@@ -1474,18 +1498,24 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
   }
 
   /**
-   * Плавно меняет обложку трека без единого кадра моргания (работает и в активном окне, и в фоне/трее):
-   *  - Загружает новую картинку сразу в скрытый второй слой (opacity: 0), пока старая обложка спокойно видна
-   *  - Как только картинка полностью загружена (onload), плавно проявляет ее поверх предыдущей (100% непрозрачность в каждый момент!)
+   * Плавно меняет обложку трека без единого кадра моргания И мгновенно снимает палитру прямо с загруженного <img>!
    */
   function smoothSetCover(nextUrl) {
-    if (!nextUrl || typeof nextUrl !== 'string' || nextUrl === targetCoverUrl) return;
+    if (!nextUrl || typeof nextUrl !== 'string') return;
+    if (nextUrl === targetCoverUrl) return;
     targetCoverUrl = nextUrl;
     const seq = ++coverLoadSeq;
 
     const incoming = activeCoverSlot === 0 ? els.coverB : els.coverA;
     const outgoing = activeCoverSlot === 0 ? els.coverA : els.coverB;
 
+    if (!nextUrl.startsWith('data:')) {
+      incoming.crossOrigin = 'anonymous';
+    } else {
+      incoming.removeAttribute('crossorigin');
+    }
+
+    let retriedNoCors = false;
     incoming.onload = () => {
       if (seq !== coverLoadSeq) return;
       clearTimeout(coverCleanupTimer);
@@ -1493,8 +1523,10 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
       outgoing.classList.remove('front');
       els.ph.classList.add('hidden');
 
-      // Если окно скрыто в трее (document.hidden), применяем обложку мгновенно без анимации композитора,
-      // а в видимом окне выполняем плавный кроссфейд поверх предыдущей обложки без единого моргания!
+      if (bridge.onCoverElementLoaded) {
+        bridge.onCoverElementLoaded(nextUrl, incoming, !retriedNoCors);
+      }
+
       if (document.hidden || isBgHidden) {
         incoming.style.transition = 'none';
         outgoing.style.transition = 'none';
@@ -1513,8 +1545,24 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
         }, 260);
       }
     };
-    incoming.onerror = () => {};
+    incoming.onerror = () => {
+      if (seq !== coverLoadSeq) return;
+      if (!retriedNoCors && incoming.hasAttribute('crossorigin')) {
+        retriedNoCors = true;
+        incoming.removeAttribute('crossorigin');
+        incoming.src = nextUrl;
+      }
+    };
     incoming.src = nextUrl;
+  }
+
+  function clearCoverToPlaceholder() {
+    targetCoverUrl = '';
+    ++coverLoadSeq;
+    clearTimeout(coverCleanupTimer);
+    els.coverA.classList.remove('visible', 'front');
+    els.coverB.classList.remove('visible', 'front');
+    els.ph.classList.remove('hidden');
   }
   let pauseDebounceTimer = null;
   let isBgHidden = false;
@@ -1571,54 +1619,51 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
   }
 
   function renderAmbientFrame(c1, c2, c3) {
+    if (shadowRoot && shadowRoot.host) {
+      shadowRoot.host.style.setProperty('--c1', `${c1[0]}, ${c1[1]}, ${c1[2]}`);
+      shadowRoot.host.style.setProperty('--c2', `${c2[0]}, ${c2[1]}, ${c2[2]}`);
+      shadowRoot.host.style.setProperty('--c3', `${c3[0]}, ${c3[1]}, ${c3[2]}`);
+    }
     if (!ambientCtx || !fx.ambientAura) return;
 
     const w = 72;
     const h = 40;
     ambientCtx.clearRect(0, 0, w, h);
 
-    // 4 плавно дрейфующих сочных цветовых облака в нижней половине (захватывают левую панель от x=0 до правого края x=w!)
+    // 3 чистых неперемешивающихся облака ('source-over' вместо 'screen' — 0% искажения оттенка обложки!)
     const blobs = [
       {
-        x: w * (0.14 + Math.sin(auraPhase * 0.7) * 0.11),
-        y: h * (0.76 + Math.cos(auraPhase * 0.55) * 0.14),
-        r: w * 0.50,
+        x: w * (0.18 + Math.sin(auraPhase * 0.7) * 0.09),
+        y: h * (0.80 + Math.cos(auraPhase * 0.55) * 0.11),
+        r: w * 0.52,
         col: c1,
-        a: 0.90
+        a: 0.84
       },
       {
-        x: w * (0.48 + Math.cos(auraPhase * 0.62) * 0.17),
-        y: h * (0.82 + Math.sin(auraPhase * 0.8) * 0.12),
-        r: w * 0.54,
+        x: w * (0.52 + Math.cos(auraPhase * 0.62) * 0.12),
+        y: h * (0.84 + Math.sin(auraPhase * 0.8) * 0.10),
+        r: w * 0.50,
         col: c2,
-        a: 0.86
+        a: 0.76
       },
       {
-        x: w * (0.84 + Math.sin(auraPhase * 0.5 + 1.8) * 0.12),
-        y: h * (0.75 + Math.cos(auraPhase * 0.72 + 1.1) * 0.14),
-        r: w * 0.50,
+        x: w * (0.85 + Math.sin(auraPhase * 0.5 + 1.8) * 0.09),
+        y: h * (0.79 + Math.cos(auraPhase * 0.72 + 1.1) * 0.11),
+        r: w * 0.48,
         col: c3,
-        a: 0.88
-      },
-      {
-        x: w * (0.28 + Math.cos(auraPhase * 0.9 + 2.4) * 0.18),
-        y: h * 0.94,
-        r: w * 0.44,
-        col: c1,
-        a: 0.66
+        a: 0.80
       }
     ];
 
-    ambientCtx.globalCompositeOperation = 'screen';
+    ambientCtx.globalCompositeOperation = 'source-over';
     for (const b of blobs) {
       const g = ambientCtx.createRadialGradient(b.x, b.y, 0, b.x, b.y, b.r);
       g.addColorStop(0, `rgba(${b.col[0]}, ${b.col[1]}, ${b.col[2]}, ${b.a})`);
-      g.addColorStop(0.55, `rgba(${b.col[0]}, ${b.col[1]}, ${b.col[2]}, ${b.a * 0.45})`);
+      g.addColorStop(0.55, `rgba(${b.col[0]}, ${b.col[1]}, ${b.col[2]}, ${b.a * 0.42})`);
       g.addColorStop(1, `rgba(${b.col[0]}, ${b.col[1]}, ${b.col[2]}, 0)`);
       ambientCtx.fillStyle = g;
       ambientCtx.fillRect(0, 0, w, h);
     }
-    ambientCtx.globalCompositeOperation = 'source-over';
   }
 
   function renderWavesFrame(c1, c2, c3) {
@@ -1974,6 +2019,11 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     els.ubProgWrap.classList.remove('hidden');
     bridge.installUpdate();
   });
+  if (els.obRetry) {
+    els.obRetry.addEventListener('click', () => {
+      if (bridge.retryConnection) bridge.retryConnection();
+    });
+  }
   const hideUpdateBanner = () => els.updBanner.classList.add('hidden');
   els.ubLater.addEventListener('click', hideUpdateBanner);
   els.ubClose.addEventListener('click', hideUpdateBanner);
@@ -2117,11 +2167,169 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     },
     setLikedUI,
     setCoverPalette,
+    clearCover: clearCoverToPlaceholder,
     getPaletteSnapshot() {
       return {
         current: palette.map((c) => c.map(Math.round)),
         target: targetPalette.map((c) => c.map(Math.round))
       };
+    },
+    setNetworkOnlineState(isOnline, reconnected) {
+      if (!els.offBanner) return;
+      clearTimeout(els._obHideTimer);
+      if (!isOnline) {
+        els.offBanner.classList.remove('reconnected', 'hidden-state');
+        els.obSvgOff.classList.remove('hidden');
+        els.obSvgOn.classList.add('hidden');
+        els.obTitle.textContent = 'Нет подключения к интернету';
+        els.obSub.textContent = 'Показаны сохранённые баннеры и треки из кэша • Ожидание сети...';
+        els.obRetry.classList.remove('hidden');
+      } else if (reconnected) {
+        els.offBanner.classList.add('reconnected');
+        els.offBanner.classList.remove('hidden-state');
+        els.obSvgOff.classList.add('hidden');
+        els.obSvgOn.classList.remove('hidden');
+        els.obTitle.textContent = 'Соединение восстановлено';
+        els.obSub.textContent = 'Медиатека обновляется в реальном времени...';
+        els.obRetry.classList.add('hidden');
+        els._obHideTimer = setTimeout(() => {
+          els.offBanner.classList.add('hidden-state');
+        }, 2300);
+      } else {
+        els.offBanner.classList.add('hidden-state');
+      }
+    },
+    renderCachedSnapshotStage(secKey, snapshot, isOffline, handlers) {
+      if (!els.curtain) return false;
+      const hasPlaylists = snapshot && Array.isArray(snapshot.playlists) && snapshot.playlists.length > 0;
+      const hasTracks = snapshot && Array.isArray(snapshot.tracks) && snapshot.tracks.length > 0;
+      if (!hasPlaylists && !hasTracks) {
+        return false;
+      }
+
+      const esc = (s) =>
+        String(s || '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+
+      const tabs = [
+        ['general', 'Главная'],
+        ['all', 'Моя музыка'],
+        ['explore', 'Обзор'],
+        ['updates', 'Обновления']
+      ];
+
+      const tabsHtml = tabs
+        .map(
+          ([k, lbl]) =>
+            `<button type="button" class="cc-tab${k === secKey ? ' active' : ''}" data-cc-sec="${k}">${lbl}</button>`
+        )
+        .join('');
+
+      const syncLabel = isOffline ? 'Автономный кэш' : 'Синхронизация в реальном времени...';
+      const mixHtml =
+        secKey === 'general'
+          ? `<div class="cc-mix-banner" id="cc-mix-go">
+               <div class="cc-mix-play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div>
+               <div class="cc-mix-title">Слушать VK Микс</div>
+               <div class="cc-mix-sub">Музыкальные рекомендации для вас</div>
+             </div>`
+          : '';
+
+      const plHtml = hasPlaylists
+        ? `<div class="cc-card">
+             <div class="cc-sec-head"><span>Плейлисты и подборки</span></div>
+             <div class="cc-pl-row">
+               ${snapshot.playlists
+                 .slice(0, 8)
+                 .map(
+                   (pl, idx) => `
+                 <div class="cc-pl-item" data-cc-pl="${idx}">
+                   ${pl.thumb ? `<img class="cc-pl-cov" src="${esc(pl.thumb)}" alt="" />` : `<div class="cc-pl-cov"></div>`}
+                   <div class="cc-pl-name">${esc(pl.title)}</div>
+                   <div class="cc-pl-sub">${esc(pl.sub || '')}</div>
+                 </div>`
+                 )
+                 .join('')}
+             </div>
+           </div>`
+        : '';
+
+      const trHtml = hasTracks
+        ? `<div class="cc-card">
+             <div class="cc-sec-head"><span>${secKey === 'all' ? 'Мои треки' : 'Недавно прослушанные и треки'}</span></div>
+             <div class="cc-tracks-grid">
+               ${snapshot.tracks
+                 .slice(0, 28)
+                 .map(
+                   (tr, idx) => `
+                 <div class="cc-tr" data-cc-tr="${idx}">
+                   ${
+                     tr.thumb
+                       ? `<img class="cc-tr-cov" src="${esc(tr.thumb)}" alt="" />`
+                       : `<div class="cc-tr-ph"><svg viewBox="0 0 24 24"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg></div>`
+                   }
+                   <div class="cc-tr-meta">
+                     <div class="cc-tr-t">${esc(tr.title)}</div>
+                     <div class="cc-tr-a">${esc(tr.artist)}</div>
+                   </div>
+                   <div class="cc-tr-d">${esc(tr.durText || '')}</div>
+                 </div>`
+                 )
+                 .join('')}
+             </div>
+           </div>`
+        : '';
+
+      els.curtain.innerHTML = `
+        <div class="cc-stage" id="cc-stage">
+          <div class="cc-card">
+            <div class="cc-top-tabs">
+              <div class="cc-tabs-left">${tabsHtml}</div>
+              <div class="cc-sync-pill"><span class="cc-sync-dot"></span><span>${syncLabel}</span></div>
+            </div>
+            ${mixHtml}
+          </div>
+          ${plHtml}
+          ${trHtml}
+        </div>
+      `;
+
+      els.curtain.querySelectorAll('[data-cc-sec]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const s = btn.getAttribute('data-cc-sec');
+          if (handlers && handlers.onSelectSection) handlers.onSelectSection(s);
+        });
+      });
+
+      const mixEl = els.curtain.querySelector('#cc-mix-go');
+      if (mixEl) {
+        mixEl.addEventListener('click', () => {
+          if (handlers && handlers.onPlayMix) handlers.onPlayMix();
+        });
+      }
+
+      els.curtain.querySelectorAll('[data-cc-tr]').forEach((row) => {
+        row.addEventListener('click', () => {
+          els.curtain.querySelectorAll('.cc-tr').forEach((r) => r.classList.remove('queued'));
+          row.classList.add('queued');
+          const idx = Number(row.getAttribute('data-cc-tr'));
+          const tr = snapshot.tracks[idx];
+          if (tr && handlers && handlers.onPickTrack) handlers.onPickTrack(tr);
+        });
+      });
+
+      els.curtain.querySelectorAll('[data-cc-pl]').forEach((card) => {
+        card.addEventListener('click', () => {
+          const idx = Number(card.getAttribute('data-cc-pl'));
+          const pl = snapshot.playlists[idx];
+          if (pl && handlers && handlers.onPickPlaylist) handlers.onPickPlaylist(pl);
+        });
+      });
+
+      return true;
     },
     setBackgroundHidden(hidden) {
       isBgHidden = !!hidden;
@@ -2487,83 +2695,198 @@ if (isChallengeUrl(initialHref)) {
   const localPaletteCache = new Map();
   let samplerCanvas = null;
   let samplerCtx = null;
+  let thumbCanvas = null;
+  let thumbCtx = null;
 
-  function computeVibrantPaletteFromRgba(rgba) {
-    const candidates = [];
-    for (let i = 0; i < rgba.length; i += 4) {
-      const a = rgba[i + 3];
-      if (a < 128) continue;
-      const r = rgba[i];
-      const g = rgba[i + 1];
-      const b = rgba[i + 2];
-      const max = Math.max(r, g, b);
-      const min = Math.min(r, g, b);
-      const sat = max === 0 ? 0 : (max - min) / max;
-      const lum = (r + g + b) / 3;
-      if (lum > 20 && lum < 242) {
-        candidates.push({ r, g, b, score: sat * 1.75 + (lum / 255) * 0.38 });
+  function rgbToHsvJs(r, g, b) {
+    const rf = r / 255;
+    const gf = g / 255;
+    const bf = b / 255;
+    const max = Math.max(rf, gf, bf);
+    const min = Math.min(rf, gf, bf);
+    const d = max - min;
+    let h = 0;
+    if (d >= 1e-5) {
+      if (Math.abs(max - rf) < 1e-5) h = 60 * (((gf - bf) / d + 6) % 6);
+      else if (Math.abs(max - gf) < 1e-5) h = 60 * ((bf - rf) / d + 2);
+      else h = 60 * ((rf - gf) / d + 4);
+    }
+    const s = max < 1e-5 ? 0 : d / max;
+    return [h, s, max];
+  }
+
+  function hsvToRgbJs(h, s, v) {
+    const c = v * s;
+    const hh = ((h % 360) + 360) % 360;
+    const x = c * (1 - Math.abs(((hh / 60) % 2) - 1));
+    const m = v - c;
+    let r1 = 0, g1 = 0, b1 = 0;
+    if (hh < 60) { r1 = c; g1 = x; }
+    else if (hh < 120) { r1 = x; g1 = c; }
+    else if (hh < 180) { g1 = c; b1 = x; }
+    else if (hh < 240) { g1 = x; b1 = c; }
+    else if (hh < 300) { r1 = x; b1 = c; }
+    else { r1 = c; b1 = x; }
+    return [
+      Math.max(0, Math.min(255, Math.round((r1 + m) * 255))),
+      Math.max(0, Math.min(255, Math.round((g1 + m) * 255))),
+      Math.max(0, Math.min(255, Math.round((b1 + m) * 255)))
+    ];
+  }
+
+  function liftPreservingHueJs(rgb) {
+    const [h, s, v] = rgbToHsvJs(rgb[0], rgb[1], rgb[2]);
+    const sOut = s < 0.25 ? Math.max(0.15, Math.min(0.45, s * 1.28)) : Math.max(0.38, Math.min(0.95, s * 1.20));
+    const vOut = Math.max(0.76, Math.min(0.96, v * 1.32));
+    return hsvToRgbJs(h, sOut, vOut);
+  }
+
+  function analogousShadeJs(rgb, hueDelta, satMul, valMul) {
+    const [h, s, v] = rgbToHsvJs(rgb[0], rgb[1], rgb[2]);
+    return hsvToRgbJs(
+      (h + hueDelta + 360) % 360,
+      Math.max(0.12, Math.min(0.95, s * satMul)),
+      Math.max(0.50, Math.min(0.96, v * valMul))
+    );
+  }
+
+  // Точный кластерный алгоритм по площади (32x32, 24 корзины по Hue): 0% случайных цветов и 100% совпадение с тоном обложки!
+  function computeVibrantPaletteFromRgba(rgba, side = 32) {
+    const clusters = Array.from({ length: 24 }, () => ({ r: 0, g: 0, b: 0, w: 0, n: 0 }));
+    const gray = { r: 0, g: 0, b: 0, w: 0, n: 0 };
+    let visiblePx = 0;
+    let chromaticPx = 0;
+    const half = (side - 1) * 0.5;
+
+    for (let y = 0; y < side; y++) {
+      for (let x = 0; x < side; x++) {
+        const idx = (y * side + x) * 4;
+        if (rgba[idx + 3] < 128) continue;
+        const r = rgba[idx];
+        const g = rgba[idx + 1];
+        const b = rgba[idx + 2];
+        const [h, s, v] = rgbToHsvJs(r, g, b);
+        if (v < 0.09) continue;
+        visiblePx++;
+        const cx = Math.abs(x - half) / (side * 0.5);
+        const cy = Math.abs(y - half) / (side * 0.5);
+        const centerBias = 1.22 - 0.32 * Math.max(cx, cy);
+
+        if (s >= 0.12 && !(v > 0.94 && s < 0.18)) {
+          chromaticPx++;
+          const bin = Math.min(23, Math.floor(h / 15));
+          const w = centerBias * (0.45 + 0.55 * Math.sqrt(s)) * (0.35 + 0.65 * v);
+          clusters[bin].r += r * w;
+          clusters[bin].g += g * w;
+          clusters[bin].b += b * w;
+          clusters[bin].w += w;
+          clusters[bin].n += 1;
+        } else {
+          const w = centerBias * (0.3 + 0.7 * v);
+          gray.r += r * w;
+          gray.g += g * w;
+          gray.b += b * w;
+          gray.w += w;
+          gray.n += 1;
+        }
       }
     }
-    if (candidates.length < 3) return null;
-    candidates.sort((x, y) => y.score - x.score);
-    const picked = [[candidates[0].r, candidates[0].g, candidates[0].b]];
-    for (const c of candidates) {
-      if (picked.length >= 3) break;
-      const distinct = picked.every((p) => Math.hypot(p[0] - c.r, p[1] - c.g, p[2] - c.b) > 54);
-      if (distinct) picked.push([c.r, c.g, c.b]);
-    }
-    while (picked.length < 3) {
-      const base = picked[0];
-      const step = picked.length;
-      picked.push([
-        Math.min(255, Math.max(24, base[0] + 42 * step)),
-        Math.min(255, Math.max(24, base[1] - 28 * step)),
-        Math.min(255, Math.max(24, base[2] + 52))
-      ]);
-    }
-    return picked.map(([r, g, b]) => {
-      const avg = (r + g + b) / 3;
-      let nr = Math.max(0, avg + (r - avg) * 1.72);
-      let ng = Math.max(0, avg + (g - avg) * 1.72);
-      let nb = Math.max(0, avg + (b - avg) * 1.72);
-      const peak = Math.max(nr, ng, nb, 1);
-      if (peak < 192) {
-        const lift = 192 / peak;
-        nr *= lift;
-        ng *= lift;
-        nb *= lift;
-      }
+
+    if (visiblePx === 0) return null;
+
+    if (chromaticPx < visiblePx * 0.06) {
+      const baseV = gray.w > 0 ? Math.max(0.45, Math.min(0.82, gray.r / gray.w / 255)) : 0.65;
       return [
-        Math.min(255, Math.max(24, Math.round(nr))),
-        Math.min(255, Math.max(24, Math.round(ng))),
-        Math.min(255, Math.max(24, Math.round(nb)))
+        hsvToRgbJs(225, 0.08, Math.min(0.88, baseV * 1.12)),
+        hsvToRgbJs(215, 0.10, Math.max(0.45, baseV * 0.92)),
+        hsvToRgbJs(235, 0.06, Math.min(0.92, baseV * 1.22))
       ];
-    });
+    }
+
+    const binDist = (a, b) => {
+      const d = Math.abs(a - b);
+      return Math.min(d, 24 - d);
+    };
+
+    const ranked = [];
+    for (let i = 0; i < 24; i++) {
+      if (clusters[i].n < 3) continue;
+      const p = (i + 23) % 24;
+      const nx = (i + 1) % 24;
+      const tw = clusters[i].w + clusters[p].w * 0.35 + clusters[nx].w * 0.35;
+      if (tw <= 0.001) continue;
+      const mr = Math.round((clusters[i].r + clusters[p].r * 0.35 + clusters[nx].r * 0.35) / tw);
+      const mg = Math.round((clusters[i].g + clusters[p].g * 0.35 + clusters[nx].g * 0.35) / tw);
+      const mb = Math.round((clusters[i].b + clusters[p].b * 0.35 + clusters[nx].b * 0.35) / tw);
+      ranked.push({ bin: i, score: tw, rgb: liftPreservingHueJs([mr, mg, mb]) });
+    }
+
+    ranked.sort((a, b) => b.score - a.score);
+    if (ranked.length === 0) return null;
+
+    const primary = ranked[0];
+    const c1 = primary.rgb;
+    const sec = ranked.slice(1).find((c) => binDist(primary.bin, c.bin) >= 3 && c.score >= primary.score * 0.14);
+    const c2 = sec ? sec.rgb : analogousShadeJs(c1, -8, 0.92, 0.84);
+    const ter = ranked
+      .slice(1)
+      .find(
+        (c) =>
+          binDist(primary.bin, c.bin) >= 3 &&
+          (!sec || binDist(sec.bin, c.bin) >= 3) &&
+          c.score >= primary.score * 0.12
+      );
+    const c3 = ter ? ter.rgb : sec ? analogousShadeJs(sec.rgb, 7, 1.04, 0.94) : analogousShadeJs(c1, 8, 1.06, 1.08);
+    return [c1, c2, c3];
+  }
+
+  function extractPaletteFromDecodedImg(imgEl) {
+    try {
+      if (!imgEl || !imgEl.naturalWidth) return null;
+      if (!samplerCanvas) {
+        samplerCanvas = document.createElement('canvas');
+        samplerCanvas.width = 32;
+        samplerCanvas.height = 32;
+        samplerCtx = samplerCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      samplerCtx.clearRect(0, 0, 32, 32);
+      samplerCtx.drawImage(imgEl, 0, 0, 32, 32);
+      const data = samplerCtx.getImageData(0, 0, 32, 32).data;
+      return computeVibrantPaletteFromRgba(data, 32);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function encodeImgThumbnailDataUrl(imgEl, size = 48, quality = 0.76) {
+    try {
+      if (!imgEl || !imgEl.complete || !imgEl.naturalWidth) return '';
+      const src = imgEl.currentSrc || imgEl.src || '';
+      if (src.startsWith('data:')) return src;
+      if (!thumbCanvas) {
+        thumbCanvas = document.createElement('canvas');
+        thumbCtx = thumbCanvas.getContext('2d');
+      }
+      thumbCanvas.width = size;
+      thumbCanvas.height = size;
+      thumbCtx.clearRect(0, 0, size, size);
+      thumbCtx.drawImage(imgEl, 0, 0, size, size);
+      return thumbCanvas.toDataURL('image/jpeg', quality);
+    } catch (_) {
+      return '';
+    }
   }
 
   function samplePaletteInBrowser(coverUrl) {
     return new Promise((resolve) => {
       try {
         const img = new Image();
-        img.crossOrigin = 'anonymous';
+        if (!coverUrl.startsWith('data:')) img.crossOrigin = 'anonymous';
         img.decoding = 'async';
         const timer = setTimeout(() => resolve(null), 3500);
         img.onload = () => {
           clearTimeout(timer);
-          try {
-            if (!samplerCanvas) {
-              samplerCanvas = document.createElement('canvas');
-              samplerCanvas.width = 24;
-              samplerCanvas.height = 24;
-              samplerCtx = samplerCanvas.getContext('2d', { willReadFrequently: true });
-            }
-            samplerCtx.clearRect(0, 0, 24, 24);
-            samplerCtx.drawImage(img, 0, 0, 24, 24);
-            const data = samplerCtx.getImageData(0, 0, 24, 24).data;
-            resolve(computeVibrantPaletteFromRgba(data));
-          } catch (_) {
-            resolve(null);
-          }
+          resolve(extractPaletteFromDecodedImg(img));
         };
         img.onerror = () => {
           clearTimeout(timer);
@@ -2577,40 +2900,64 @@ if (isChallengeUrl(initialHref)) {
   }
 
   let paletteReqSeq = 0;
+  function commitResolvedPalette(coverUrl, colors, persistToRust) {
+    if (!Array.isArray(colors) || colors.length < 3) return;
+    if (coverUrl) {
+      if (localPaletteCache.size > 200) localPaletteCache.clear();
+      localPaletteCache.set(coverUrl, colors);
+    }
+    lastPalette = colors;
+    if (shellController) shellController.setCoverPalette(colors);
+    ipcRenderer.send('sync-media-main', { palette: colors });
+    if (persistToRust && coverUrl && !coverUrl.startsWith('data:')) {
+      ipcRenderer.send('cache-cover-palette', { url: coverUrl, palette: colors });
+    }
+    schedulePersistLastTrack();
+  }
+
+  function handleCoverElementLoaded(coverUrl, imgEl, corsEnabled) {
+    lastExtractedCoverUrl = coverUrl;
+    const mySeq = ++paletteReqSeq;
+    if (corsEnabled) {
+      const direct = extractPaletteFromDecodedImg(imgEl);
+      if (Array.isArray(direct) && direct.length >= 3) {
+        commitResolvedPalette(coverUrl, direct, true);
+        const thumb64 = encodeImgThumbnailDataUrl(imgEl, 64, 0.82);
+        if (thumb64) currentTrackInfo.coverThumb = thumb64;
+        schedulePersistLastTrack();
+        return;
+      }
+    }
+    ipcRenderer
+      .invoke('sample-cover-colors', coverUrl)
+      .then((colors) => {
+        if (mySeq === paletteReqSeq && Array.isArray(colors) && colors.length >= 3) {
+          commitResolvedPalette(coverUrl, colors, false);
+        }
+      })
+      .catch(() => {});
+  }
+
   async function extractColorsFromCover(coverUrl) {
     if (!coverUrl || coverUrl === lastExtractedCoverUrl) return;
     lastExtractedCoverUrl = coverUrl;
     const mySeq = ++paletteReqSeq;
 
-    const applyColors = (colors, persistToRust) => {
-      if (mySeq !== paletteReqSeq || !Array.isArray(colors) || colors.length < 3) return;
-      if (localPaletteCache.size > 180) localPaletteCache.clear();
-      localPaletteCache.set(coverUrl, colors);
-      lastPalette = colors;
-      if (shellController) shellController.setCoverPalette(colors);
-      ipcRenderer.send('sync-media-main', { palette: colors });
-      if (persistToRust) {
-        ipcRenderer.send('cache-cover-palette', { url: coverUrl, palette: colors });
-      }
-    };
-
     if (localPaletteCache.has(coverUrl)) {
-      applyColors(localPaletteCache.get(coverUrl), false);
+      commitResolvedPalette(coverUrl, localPaletteCache.get(coverUrl), false);
       return;
     }
 
-    // 1. Сверхбыстрое (<1 мс из кэша WebView2) извлечение палитры прямо на GPU/Canvas без повторного скачивания по сети!
     const fastColors = await samplePaletteInBrowser(coverUrl);
-    if (Array.isArray(fastColors) && fastColors.length >= 3) {
-      applyColors(fastColors, !coverUrl.startsWith('data:'));
+    if (mySeq === paletteReqSeq && Array.isArray(fastColors) && fastColors.length >= 3) {
+      commitResolvedPalette(coverUrl, fastColors, !coverUrl.startsWith('data:'));
       return;
     }
 
-    // 2. Резервное извлечение через нативный Rust HTTPS + TurboCache (если сторонний сервер не отдал CORS)
     try {
       const colors = await ipcRenderer.invoke('sample-cover-colors', coverUrl);
-      if (Array.isArray(colors) && colors.length >= 3) {
-        applyColors(colors, false);
+      if (mySeq === paletteReqSeq && Array.isArray(colors) && colors.length >= 3) {
+        commitResolvedPalette(coverUrl, colors, false);
       }
     } catch (_) {}
   }
@@ -2986,18 +3333,238 @@ if (isChallengeUrl(initialHref)) {
     }
   }
 
+  const bootSnapshots = Object.assign({}, (assets && assets.sectionSnapshots) || {});
+  const isOfflineShellPage =
+    window.location.hostname === 'vkm.localhost' && window.location.pathname.startsWith('/offline-shell');
+  let networkOnline = isOfflineShellPage
+    ? false
+    : assets && typeof assets.initialOnline === 'boolean'
+    ? assets.initialOnline
+    : navigator.onLine !== false;
+  let pendingQueuedAction = null;
+  let persistTrackTimer = null;
+  let snapshotCaptureTimer = null;
+
+  function schedulePersistLastTrack() {
+    clearTimeout(persistTrackTimer);
+    persistTrackTimer = setTimeout(() => {
+      if (!currentTrackInfo.title) return;
+      const isLiked = computeIsTrackLiked(currentTrackInfo.title, currentTrackInfo.artist, currentTrackInfo.audioId);
+      ipcRenderer.send('save-last-track', {
+        audioId: currentTrackInfo.audioId || '',
+        title: currentTrackInfo.title,
+        artist: currentTrackInfo.artist || '',
+        cover: currentTrackInfo.coverThumb || currentTrackInfo.cover || '',
+        duration: Number(currentTrackInfo.duration) || 0,
+        isLiked: !!isLiked,
+        palette: Array.isArray(lastPalette) && lastPalette.length >= 3 ? lastPalette : null
+      });
+    }, 320);
+  }
+
+  function showCachedSectionStage(secKey) {
+    if (!shellController) return false;
+    const snap =
+      bootSnapshots[secKey] ||
+      bootSnapshots.general ||
+      bootSnapshots.all ||
+      Object.values(bootSnapshots)[0] ||
+      null;
+    if (!snap) return false;
+
+    const rendered = shellController.renderCachedSnapshotStage(secKey, snap, !networkOnline, {
+      onSelectSection(nextSec) {
+        shellController.updateRoute(nextSec);
+        showCachedSectionStage(nextSec);
+        if (networkOnline && !isOfflineShellPage) {
+          const uid = detectUserIdFromDom();
+          spaNavigate(`${uid ? '/audios' + uid : '/audio'}?section=${encodeURIComponent(nextSec)}`);
+        }
+      },
+      onPlayMix() {
+        if (!networkOnline || isOfflineShellPage) {
+          shellController.setNetworkOnlineState(false, false);
+          shellController.toast('Нет интернета — ожидаем подключение для запуска потока');
+          pendingQueuedAction = { type: 'mix' };
+          return;
+        }
+        pendingQueuedAction = { type: 'mix' };
+        shellController.toast('Запускаю персональную волну VK Микс...');
+      },
+      onPickTrack(tr) {
+        currentTrackInfo = {
+          audioId: tr.audioId || '',
+          title: tr.title || '',
+          artist: tr.artist || '',
+          cover: tr.thumb || tr.cover || '',
+          coverThumb: tr.thumb || '',
+          duration: Number(tr.duration) || 0
+        };
+        const isLiked = computeIsTrackLiked(currentTrackInfo.title, currentTrackInfo.artist, currentTrackInfo.audioId);
+        shellController.updateMedia({
+          title: currentTrackInfo.title,
+          artist: currentTrackInfo.artist,
+          cover: currentTrackInfo.cover,
+          duration: currentTrackInfo.duration,
+          currentTime: 0,
+          isLiked,
+          isPlaying: networkOnline && !isOfflineShellPage
+        });
+        if (!networkOnline || isOfflineShellPage) {
+          pendingQueuedAction = { type: 'track', track: tr };
+          shellController.setNetworkOnlineState(false, false);
+          shellController.toast('Трек выбран из кэша — включится автоматически при появлении сети');
+        } else {
+          pendingQueuedAction = { type: 'track', track: tr };
+        }
+      },
+      onPickPlaylist(pl) {
+        if (!networkOnline || isOfflineShellPage) {
+          shellController.toast('Плейлист из кэша — для открытия альбома нужно подключение к сети');
+        } else if (pl.href) {
+          pendingQueuedAction = { type: 'href', href: pl.href };
+        }
+      }
+    });
+
+    if (rendered) {
+      contentRevealDone = false;
+      document.documentElement.classList.remove('vkm-content-settled');
+      shellController.setCurtainSettled(false);
+    }
+    return rendered;
+  }
+
+  function executePendingQueuedActionOnLiveDom() {
+    if (!pendingQueuedAction || isOfflineShellPage || !networkOnline) return;
+    const act = pendingQueuedAction;
+    pendingQueuedAction = null;
+    if (act.type === 'mix') {
+      triggerVkMix();
+    } else if (act.type === 'href' && act.href) {
+      spaNavigate(act.href);
+    } else if (act.type === 'track' && act.track) {
+      const wantId = act.track.audioId || '';
+      const wantTitle = (act.track.title || '').toLowerCase().trim();
+      const rows = Array.from(document.querySelectorAll('[data-testentitytag="audio"]'));
+      const found =
+        (wantId && rows.find((r) => r.getAttribute('data-audio-id') === wantId)) ||
+        rows.find((r) => {
+          const inf = parseAudioRowInfo(r);
+          return inf && inf.title.toLowerCase().trim() === wantTitle;
+        });
+      if (found) {
+        (found.querySelector('[role="button"]') || found).click();
+      }
+    }
+  }
+
+  function captureAndSaveSectionSnapshot() {
+    if (
+      isOfflineShellPage ||
+      window.location.protocol === 'file:' ||
+      window.location.hostname === 'vkm.localhost'
+    ) {
+      return;
+    }
+    clearTimeout(snapshotCaptureTimer);
+    snapshotCaptureTimer = setTimeout(() => {
+      try {
+        const spa = document.getElementById('spa_layout_content');
+        if (!spa) return;
+        const sec = getActiveSection();
+        if (sec === 'search') return;
+
+        // 1. Собираем плейлисты / баннеры с живыми обложками (сжатые JPEG dataURL для 0 мс старта без сети!)
+        const plLinks = Array.from(
+          spa.querySelectorAll('a[href*="/music/playlist/"], a[href*="/music/album/"]')
+        );
+        const seenPl = new Set();
+        const playlists = [];
+        for (const a of plLinks) {
+          if (playlists.length >= 8) break;
+          const href = a.getAttribute('href') || '';
+          if (!href || seenPl.has(href)) continue;
+          const card = a.closest('div[class*="Item" i], div[class*="Card" i], li') || a.parentElement;
+          const img = (card && card.querySelector('img')) || a.querySelector('img');
+          const texts = card
+            ? Array.from(card.querySelectorAll('span, div, a'))
+                .filter((el) => el.children.length === 0 && el.textContent.trim().length > 0)
+                .map((el) => decodeEntities(el.textContent.trim()))
+            : [];
+          const title = texts[0] || decodeEntities(a.textContent.trim());
+          if (!title) continue;
+          seenPl.add(href);
+          const sub = texts.find((t) => t !== title) || '';
+          const thumb =
+            encodeImgThumbnailDataUrl(img, 120, 0.75) || (img && (img.currentSrc || img.src)) || '';
+          playlists.push({ title, sub, href, thumb });
+        }
+
+        // 2. Собираем треки раздела с миниатюрами обложек
+        const rowEls = Array.from(spa.querySelectorAll('[data-testentitytag="audio"]'));
+        const tracks = [];
+        for (const r of rowEls) {
+          if (tracks.length >= 28) break;
+          const inf = parseAudioRowInfo(r);
+          if (!inf || !inf.title) continue;
+          const img = r.querySelector('img');
+          const thumb = encodeImgThumbnailDataUrl(img, 46, 0.76) || inf.cover || '';
+          const durSec = Number(inf.duration) || 0;
+          const m = Math.floor(durSec / 60);
+          const s = durSec % 60;
+          const durText = durSec > 0 ? `${m}:${String(s).padStart(2, '0')}` : '';
+          tracks.push({
+            audioId: inf.audioId || '',
+            title: inf.title,
+            artist: inf.artist || '',
+            duration: durSec,
+            durText,
+            cover: inf.cover || '',
+            thumb
+          });
+        }
+
+        if (playlists.length > 0 || tracks.length > 0) {
+          const snap = { playlists, tracks };
+          bootSnapshots[sec] = snap;
+          ipcRenderer.send('save-section-snapshot', { key: sec, snapshot: snap });
+        }
+      } catch (_) {}
+    }, 550);
+  }
+
   function dispatchCommand(cmd) {
     if (!cmd || !cmd.type) return;
     switch (cmd.type) {
       case 'navigate-section': {
+        const sec = cmd.section || 'general';
+        if (!networkOnline || isOfflineShellPage) {
+          if (!showCachedSectionStage(sec) && shellController) {
+            shellController.toast('Этот раздел ещё не сохранён в офлайн-кэше');
+          }
+          return;
+        }
+        if (bootSnapshots[sec]) {
+          showCachedSectionStage(sec);
+          setTimeout(() => scheduleSafeContentReveal(), 90);
+        }
         const uid = detectUserIdFromDom();
-        spaNavigate(`${uid ? '/audios' + uid : '/audio'}?section=${encodeURIComponent(cmd.section || 'general')}`);
+        spaNavigate(`${uid ? '/audios' + uid : '/audio'}?section=${encodeURIComponent(sec)}`);
         break;
       }
       case 'search':
+        if (!networkOnline || isOfflineShellPage) {
+          if (shellController) shellController.toast('Для поиска по каталогу требуется интернет');
+          return;
+        }
         executeMusicSearch(cmd.query);
         break;
       case 'play-vk-mix':
+        if (!networkOnline || isOfflineShellPage) {
+          if (shellController) shellController.setNetworkOnlineState(false, false);
+          return;
+        }
         triggerVkMix();
         break;
       case 'toggle-like':
@@ -3011,6 +3578,12 @@ if (isChallengeUrl(initialHref)) {
         break;
     }
   }
+
+  const NEUTRAL_DEFAULT_PALETTE = [
+    [110, 65, 255],
+    [0, 175, 255],
+    [168, 85, 247]
+  ];
 
   window.addEventListener('message', (event) => {
     const msg = event.data;
@@ -3035,12 +3608,19 @@ if (isChallengeUrl(initialHref)) {
           title,
           artist,
           cover,
+          coverThumb: titleChanged ? '' : currentTrackInfo.coverThumb || '',
           audioId,
           duration: d.duration || currentTrackInfo.duration || 0
         };
       }
 
-      if (cover) {
+      if (titleChanged && !cover) {
+        lastExtractedCoverUrl = '';
+        if (shellController) {
+          shellController.clearCover();
+          shellController.setCoverPalette(NEUTRAL_DEFAULT_PALETTE);
+        }
+      } else if (cover) {
         extractColorsFromCover(cover);
       }
 
@@ -3072,6 +3652,7 @@ if (isChallengeUrl(initialHref)) {
         fxEnabled: fxActiveFlag,
         palette: lastPalette
       });
+      if (titleChanged) schedulePersistLastTrack();
     } else if (msg.type === 'need-dom-fallback') {
       performDomTrackFallback(msg.detail?.action);
     } else if (msg.type === 'sync-vk-inline-shuffle') {
@@ -3079,7 +3660,42 @@ if (isChallengeUrl(initialHref)) {
     } else if (msg.type === 'spa-route') {
       detectUserIdFromDom();
       if (shellController) shellController.updateRoute(getActiveSection());
+      captureAndSaveSectionSnapshot();
     }
+  });
+
+  // Резервный наблюдатель живой обложки в полосе плеера ВК (на случай асинхронной подгрузки картинки в VK Миксе)
+  setInterval(() => {
+    if (isBgHidden || isOfflineShellPage) return;
+    const inlineCov = extractCoverUrlFromNode(findVkInlinePlayerBar());
+    if (inlineCov && inlineCov !== currentTrackInfo.cover) {
+      currentTrackInfo.cover = inlineCov;
+      if (shellController) shellController.updateMedia({ cover: inlineCov });
+      extractColorsFromCover(inlineCov);
+    }
+  }, 950);
+
+  ipcRenderer.on('vkm:network-status', (_e, st) => {
+    if (!st) return;
+    const wasOffline = !networkOnline;
+    networkOnline = !!st.online;
+    if (shellController) {
+      shellController.setNetworkOnlineState(networkOnline, wasOffline && networkOnline);
+    }
+    if (!networkOnline) {
+      showCachedSectionStage(getActiveSection());
+    }
+  });
+
+  window.addEventListener('offline', () => {
+    networkOnline = false;
+    if (shellController) shellController.setNetworkOnlineState(false, false);
+    showCachedSectionStage(getActiveSection());
+    ipcRenderer.send('vkm:probe-network');
+  });
+
+  window.addEventListener('online', () => {
+    ipcRenderer.send('vkm:probe-network');
   });
 
   ipcRenderer.on('vkm:challenge-completed', () => {
@@ -3104,7 +3720,6 @@ if (isChallengeUrl(initialHref)) {
   ipcRenderer.on('vkm:mini-mode', (_e, mini) => {
     if (shellController) shellController.setMiniMode(mini);
   });
-  // В трее НЕ очищаем кэш декодированных обложек/баннеров, чтобы возврат из трея и прокрутка были мгновенными (0 мс)!
   ipcRenderer.on('vkm:visibility', (_e, { hidden }) => {
     if (shellController) shellController.setBackgroundHidden(!!hidden);
     window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'visibility', hidden: !!hidden } }));
@@ -3117,8 +3732,16 @@ if (isChallengeUrl(initialHref)) {
       if (row) {
         const info = parseAudioRowInfo(row);
         if (info && info.title) {
-          currentTrackInfo = info;
-          if (info.cover) extractColorsFromCover(info.cover);
+          const rowImg = row.querySelector('img');
+          const coverThumb = encodeImgThumbnailDataUrl(rowImg, 64, 0.82);
+          currentTrackInfo = { ...info, coverThumb };
+          if (!info.cover && shellController) {
+            lastExtractedCoverUrl = '';
+            shellController.clearCover();
+            shellController.setCoverPalette(NEUTRAL_DEFAULT_PALETTE);
+          } else if (info.cover) {
+            extractColorsFromCover(info.cover);
+          }
           const isLiked = computeIsTrackLiked(info.title, info.artist, info.audioId);
           window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'track-hint', hint: info } }));
           if (shellController) shellController.updateMedia({ ...info, isLiked, currentTime: 0, isPlaying: true });
@@ -3129,8 +3752,7 @@ if (isChallengeUrl(initialHref)) {
             isPlaying: true,
             isLiked
           });
-          // Если у пользователя включен режим «Перемешать» и он вручную переключился на другой трек —
-          // ВК сбрасывает свой внутренний флаг очереди, поэтому мы автоматически восстанавливаем его!
+          schedulePersistLastTrack();
           if (userShuffleDesired) {
             setTimeout(() => syncVkInlineShuffleState(true), 450);
             setTimeout(() => syncVkInlineShuffleState(true), 1200);
@@ -3141,7 +3763,6 @@ if (isChallengeUrl(initialHref)) {
     true
   );
 
-  // Агрессивный прогрев всех картинок, обложек и баннеров плейлистов в локальный SSD-кэш (убирает задержку подгрузки при скролле!)
   let warmupScheduled = false;
   function eagerWarmupVkImages() {
     if (warmupScheduled) return;
@@ -3160,35 +3781,50 @@ if (isChallengeUrl(initialHref)) {
 
   let contentRevealDone = false;
   function revealSettledMusicContent() {
+    if (isOfflineShellPage || !networkOnline) return;
     if (contentRevealDone) return;
     contentRevealDone = true;
     document.documentElement.classList.add('vkm-content-settled');
     if (shellController) shellController.setCurtainSettled(true);
     eagerWarmupVkImages();
+    executePendingQueuedActionOnLiveDom();
+    captureAndSaveSectionSnapshot();
   }
 
   function scheduleSafeContentReveal() {
+    if (isOfflineShellPage) {
+      showCachedSectionStage(getActiveSection());
+      return;
+    }
     if (window.location.protocol === 'file:' || window.location.hostname === 'vkm.localhost') {
       setTimeout(revealSettledMusicContent, 40);
       return;
     }
 
+    const hasCachedStage = !!bootSnapshots[getActiveSection()];
     const startedAt = performance.now();
     const pollSettled = () => {
-      if (contentRevealDone) return;
+      if (contentRevealDone || !networkOnline) return;
       const elapsed = performance.now() - startedAt;
-      const spaReady = !!document.getElementById('spa_layout_content');
-      if ((document.readyState !== 'loading' && arePageStylesheetsLoaded() && spaReady) || elapsed >= 820) {
+      const spa = document.getElementById('spa_layout_content');
+      const liveItemsReady =
+        !!spa &&
+        spa.querySelectorAll('[data-testentitytag="audio"], a[href*="/music/playlist/"], a[href*="/music/album/"]')
+          .length > 0;
+      const maxWait = hasCachedStage ? 3400 : 880;
+      if (
+        (document.readyState !== 'loading' && arePageStylesheetsLoaded() && (liveItemsReady || (!hasCachedStage && !!spa))) ||
+        elapsed >= maxWait
+      ) {
         requestAnimationFrame(revealSettledMusicContent);
       } else {
-        setTimeout(pollSettled, 45);
+        setTimeout(pollSettled, 50);
       }
     };
     pollSettled();
   }
 
-  // Монтируем вшитую оболочку плеера + черную скелетон-шторку МГНОВЕННО при появлении <html> (0 мс!),
-  // а контент ВК плавно открываем ТОЛЬКО после полной готовности стилей — интерфейс ВК физически не может промелькнуть!
+  // Монтируем оболочку плеера И мгновенно (0 мс!) выводим закэшированные баннеры, плейлисты и последний трек с его палитрой!
   function mountMusicShellImmediately() {
     if (!document.documentElement) return;
     document.documentElement.classList.add('vkm-app-mode');
@@ -3207,8 +3843,10 @@ if (isChallengeUrl(initialHref)) {
       document.documentElement.appendChild(host);
 
       shellController = mountCleanShell(sr, ambientCanvas, assets.shellCss || '', {
-        appVersion: assets.appVersion || '1.1.0',
+        appVersion: assets.appVersion || '2.0.1',
         isWin10: !!assets.isWin10,
+        onCoverElementLoaded: handleCoverElementLoaded,
+        retryConnection: () => ipcRenderer.send('vkm:probe-network'),
         cmd: (c) => dispatchCommand(c),
         win: (action) => ipcRenderer.send('window-control', action),
         history: (act) => ipcRenderer.send('nav-history-action', act),
@@ -3225,13 +3863,47 @@ if (isChallengeUrl(initialHref)) {
         }
       });
       window.__vkmDebugPalette = () => (shellController ? shellController.getPaletteSnapshot() : null);
-      shellController.updateRoute(getActiveSection());
+
+      // 1. Мгновенное восстановление последнего трека и его точных цветов в нижнем плеере за 0 мс!
+      if (assets && assets.lastTrack && assets.lastTrack.title) {
+        const lt = assets.lastTrack;
+        currentTrackInfo = {
+          audioId: lt.audioId || '',
+          title: lt.title,
+          artist: lt.artist || '',
+          cover: lt.cover || '',
+          coverThumb: lt.cover && lt.cover.startsWith('data:') ? lt.cover : '',
+          duration: Number(lt.duration) || 0
+        };
+        if (Array.isArray(lt.palette) && lt.palette.length >= 3) {
+          lastPalette = lt.palette;
+          shellController.setCoverPalette(lt.palette);
+        }
+        shellController.updateMedia({
+          title: lt.title,
+          artist: lt.artist || '',
+          cover: lt.cover || '',
+          duration: Number(lt.duration) || 0,
+          isLiked: !!lt.isLiked,
+          volume: typeof assets.initialVolume === 'number' ? assets.initialVolume : 0.8,
+          isPlaying: false
+        });
+      }
+
+      // 2. Мгновенный показ сохраненных баннеров, плейлистов и треков из кэша за 0 мс еще до ответа сайта ВК!
+      const initSec = getActiveSection();
+      shellController.updateRoute(initSec);
+      showCachedSectionStage(initSec);
+
+      // 3. Мгновенный показ анимированного баннера офлайна, если при запуске нет интернета
+      if (!networkOnline) {
+        shellController.setNetworkOnlineState(false, false);
+      }
     }
   }
 
   runWhenRootReady(mountMusicShellImmediately);
 
-  
   function checkGuestOnMusicPage() {
     if (window.location.protocol === 'file:' || window.location.hostname === 'vkm.localhost') return false;
     const explicitZero = window.vk && typeof window.vk.id !== 'undefined' && Number(window.vk.id) === 0;
@@ -3257,27 +3929,37 @@ if (isChallengeUrl(initialHref)) {
     if (shellController) shellController.updateRoute(getActiveSection());
     scheduleSafeContentReveal();
 
-    // Подхватываем новые обложки/баннеры при скролле и переходах между вкладками для мгновенного кэширования
     const spaNode = document.getElementById('spa_root') || document.body;
     if (spaNode) {
-      const imgObs = new MutationObserver(() => eagerWarmupVkImages());
+      const imgObs = new MutationObserver(() => {
+        eagerWarmupVkImages();
+        if (contentRevealDone) captureAndSaveSectionSnapshot();
+      });
       imgObs.observe(spaNode, { childList: true, subtree: true });
     }
   });
 
   window.addEventListener('load', () => {
-    revealSettledMusicContent();
+    if (!bootSnapshots[getActiveSection()]) {
+      revealSettledMusicContent();
+    } else {
+      setTimeout(revealSettledMusicContent, 160);
+    }
   });
 
-  // Мгновенное закрытие шторки перед любым переходом/перезагрузкой страницы (0% вспышек при навигации!)
   window.addEventListener('beforeunload', () => {
     contentRevealDone = false;
     document.documentElement.classList.remove('vkm-content-settled');
-    if (shellController) shellController.setCurtainSettled(false);
+    if (shellController) {
+      if (!showCachedSectionStage(getActiveSection())) {
+        shellController.setCurtainSettled(false);
+      }
+    }
   });
 
   window.addEventListener('popstate', () => {
     if (shellController) shellController.updateRoute(getActiveSection());
+    captureAndSaveSectionSnapshot();
   });
 }
 

@@ -140,7 +140,11 @@ impl TurboCache {
         let webview_data_dir = webview_data_dir.into();
         let turbo_dir = portable_data_dir.join("turbo-cache");
         let media_dir = turbo_dir.join("media");
-        let palette_file = turbo_dir.join("palettes.json");
+        let legacy_palette_file = turbo_dir.join("palettes.json");
+        if legacy_palette_file.exists() {
+            let _ = fs::remove_file(&legacy_palette_file);
+        }
+        let palette_file = turbo_dir.join("palettes-v2.json");
         let section_snap_file = turbo_dir.join("section-snapshots.json");
 
         let _ = fs::create_dir_all(&media_dir);
