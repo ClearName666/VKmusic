@@ -241,7 +241,22 @@ where
     out.flush().map_err(|e| e.to_string())?;
     drop(out);
 
-    verify_pe_executable(&part_file)?;
+    let expected_size = if info.asset_size > 0 {
+        info.asset_size
+    } else {
+        total_bytes
+    };
+    if expected_size > 0 && received != expected_size {
+        let _ = fs::remove_file(&part_file);
+        return Err(format!(
+            "Загрузка обновления прервалась ({received} из {expected_size} байт). Повторите попытку."
+        ));
+    }
+
+    if let Err(e) = verify_pe_executable(&part_file) {
+        let _ = fs::remove_file(&part_file);
+        return Err(e);
+    }
     let _ = fs::remove_file(&target_exe);
     fs::rename(&part_file, &target_exe).map_err(|e| e.to_string())?;
     on_progress(100);
@@ -250,28 +265,50 @@ where
 
 pub fn verify_pe_executable(path: &Path) -> Result<(), String> {
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
-    if meta.len() < 128 * 1024 {
+    if meta.len() < 512 * 1024 {
         return Err("Скачанный файл обновления поврежден (слишком малый размер).".to_string());
     }
     let mut f = File::open(path).map_err(|e| e.to_string())?;
-    let mut magic = [0u8; 2];
-    f.read_exact(&mut magic).map_err(|e| e.to_string())?;
-    if magic != [0x4D, 0x5A] {
+    let mut header = [0u8; 4096];
+    let n = f.read(&mut header).map_err(|e| e.to_string())?;
+    if n < 64 || header[0..2] != [0x4D, 0x5A] {
         return Err("Скачанный файл не является корректным установщиком Windows (.exe).".to_string());
+    }
+    let pe_offset = u32::from_le_bytes([header[60], header[61], header[62], header[63]]) as usize;
+    if pe_offset + 4 <= n && &header[pe_offset..pe_offset + 4] != b"PE\0\0" {
+        return Err("Заголовок PE исполняемого файла обновления поврежден.".to_string());
     }
     Ok(())
 }
 
-pub fn spawn_silent_update(installer_exe: &Path, install_dir: Option<&Path>) -> Result<(), String> {
+pub fn spawn_auto_update(
+    installer_exe: &Path,
+    install_dir: Option<&Path>,
+    is_portable: bool,
+) -> Result<(), String> {
     let mut cmd = Command::new(installer_exe);
-    cmd.arg("--silent-update")
+    cmd.arg("--auto-update")
         .arg("--relaunch")
         .arg(format!("--wait-pid={}", std::process::id()));
-    if let Some(dir) = install_dir {
-        cmd.arg(format!("--install-dir={}", dir.display()));
+    if is_portable {
+        cmd.arg("--portable");
     }
-    cmd.spawn().map_err(|e| format!("Не удалось запустить обновление: {e}"))?;
+    if let Some(dir) = install_dir {
+        cmd.arg("--install-dir").arg(dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn().map_err(|e| format!("Не удалось запустить установщик обновления: {e}"))?;
     Ok(())
+}
+
+pub fn spawn_silent_update(installer_exe: &Path, install_dir: Option<&Path>) -> Result<(), String> {
+    spawn_auto_update(installer_exe, install_dir, false)
 }
 
 #[cfg(test)]

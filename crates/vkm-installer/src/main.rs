@@ -2,13 +2,13 @@
 
 use std::env;
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::Cursor;
+use std::fs;
+use std::io::{Cursor, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -46,6 +46,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 static PAYLOAD_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.zip"));
 const WM_APP_PROGRESS: u32 = WM_USER + 50;
+const WM_APP_AUTO_FINISH: u32 = WM_USER + 51;
 const REPO_URL: &str = "https://github.com/ClearName666/VKmusic";
 
 fn wide(s: &str) -> Vec<u16> {
@@ -126,11 +127,96 @@ fn stop_running_vk_music(wait_pid: u32) {
     thread::sleep(Duration::from_millis(200));
 }
 
+fn write_bytes_with_retry(out_path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(p) = out_path.parent() {
+        fs::create_dir_all(p).map_err(|e| format!("Не удалось создать папку {}: {e}", p.display()))?;
+    }
+
+    let old_backup = out_path
+        .file_name()
+        .map(|f| out_path.with_file_name(format!("{}.old", f.to_string_lossy())));
+    let mut renamed_to_old = false;
+    let mut last_err = String::new();
+
+    for attempt in 0..30 {
+        if attempt >= 4 && !renamed_to_old && out_path.exists() {
+            if let Some(ref old_p) = old_backup {
+                let _ = fs::remove_file(old_p);
+                if fs::rename(out_path, old_p).is_ok() {
+                    renamed_to_old = true;
+                }
+            }
+        }
+
+        match fs::write(out_path, data) {
+            Ok(()) => {
+                if renamed_to_old {
+                    if let Some(ref old_p) = old_backup {
+                        let _ = fs::remove_file(old_p);
+                    }
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = format!("Ошибка записи {}: {e}", out_path.display());
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+
+    if renamed_to_old && !out_path.exists() {
+        if let Some(ref old_p) = old_backup {
+            let _ = fs::rename(old_p, out_path);
+        }
+    }
+    Err(last_err)
+}
+
+fn launch_player_after_install(dir: &Path, after_update: bool) {
+    let exe = dir.join("VK Music.exe");
+    if !exe.exists() {
+        return;
+    }
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir(dir);
+    if after_update {
+        cmd.arg("--after-update");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    let _ = cmd.spawn();
+}
+
 pub fn extract_and_register<F>(
     install_dir: &Path,
     desktop_shortcut: bool,
     start_menu_shortcut: bool,
     skip_system_registration: bool,
+    on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u8, &str),
+{
+    extract_and_register_ext(
+        install_dir,
+        desktop_shortcut,
+        start_menu_shortcut,
+        skip_system_registration,
+        false,
+        on_progress,
+    )
+}
+
+pub fn extract_and_register_ext<F>(
+    install_dir: &Path,
+    desktop_shortcut: bool,
+    start_menu_shortcut: bool,
+    skip_system_registration: bool,
+    is_portable: bool,
     mut on_progress: F,
 ) -> Result<(), String>
 where
@@ -138,7 +224,18 @@ where
 {
     fs::create_dir_all(install_dir).map_err(|e| format!("Не удалось создать папку установки: {e}"))?;
 
-    // Автоматическая очистка старых файлов Electron v1.x при обновлении поверх существующей установки (~240 МБ освобождается сразу!)
+    // Очистка временных .old файлов от предыдущих обновлений и старых файлов Electron v1.x
+    if let Ok(entries) = fs::read_dir(install_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .map_or(false, |s| s.ends_with(".old"))
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
     for old_dir in ["resources", "locales"] {
         let p = install_dir.join(old_dir);
         if p.is_dir() {
@@ -185,25 +282,25 @@ where
         if entry.is_dir() {
             let _ = fs::create_dir_all(&out_path);
         } else {
-            if let Some(p) = out_path.parent() {
-                let _ = fs::create_dir_all(p);
-            }
-            let mut out_f = File::create(&out_path).map_err(|e| format!("Ошибка записи {}: {e}", out_path.display()))?;
-            let copied = std::io::copy(&mut entry, &mut out_f).map_err(|e| e.to_string())?;
-            total_bytes += copied;
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            write_bytes_with_retry(&out_path, &buf)?;
+            total_bytes += buf.len() as u64;
         }
 
         let pct = ((((i + 1) as f64 / total as f64) * 92.0).round() as u8).clamp(4, 94);
         let file_label = rel_path.file_name().and_then(|s| s.to_str()).unwrap_or("файлы");
-        on_progress(pct, &format!("Распаковка: {file_label}"));
+        on_progress(pct, &format!("Обновление файлов: {file_label}"));
     }
 
-    let installed_json = format!(
-        "{{\n  \"version\": \"{APP_VERSION}\",\n  \"engine\": \"rust-native\",\n  \"channel\": \"github-release\"\n}}\n"
-    );
-    fs::write(install_dir.join("installed.json"), installed_json).map_err(|e| e.to_string())?;
+    if !is_portable {
+        let installed_json = format!(
+            "{{\n  \"version\": \"{APP_VERSION}\",\n  \"engine\": \"rust-native\",\n  \"channel\": \"github-release\"\n}}\n"
+        );
+        fs::write(install_dir.join("installed.json"), installed_json).map_err(|e| e.to_string())?;
+    }
 
-    if !skip_system_registration {
+    if !skip_system_registration && !is_portable {
         on_progress(96, "Регистрация программы в Windows...");
         let main_exe = install_dir.join("VK Music.exe");
         let uninst_exe = install_dir.join("Uninstall VK Music.exe");
@@ -307,9 +404,10 @@ struct SetupUiState {
     progress: u8,
     status_text: String,
     hover_btn: i32,
+    auto_update: bool,
 }
 
-static mut SETUP_STATE: *const Mutex<SetupUiState> = null();
+static SETUP_STATE: OnceLock<Arc<Mutex<SetupUiState>>> = OnceLock::new();
 
 unsafe fn draw_round_box(hdc: windows_sys::Win32::Graphics::Gdi::HDC, r: RECT, radius: i32, fill: COLORREF, border: Option<COLORREF>) {
     let rgn = CreateRoundRectRgn(r.left, r.top, r.right, r.bottom, radius, radius);
@@ -506,18 +604,29 @@ unsafe fn draw_setup_ui(hwnd: HWND, st: &SetupUiState) {
 }
 
 unsafe extern "system" fn setup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let state_ptr = SETUP_STATE;
+    let state_arc = SETUP_STATE.get();
     match msg {
         WM_PAINT => {
-            if !state_ptr.is_null() {
-                if let Ok(g) = (*state_ptr).lock() {
+            if let Some(st) = state_arc {
+                if let Ok(g) = st.lock() {
                     draw_setup_ui(hwnd, &g);
                     return 0;
                 }
             }
         }
+        WM_CLOSE => {
+            if let Some(st) = state_arc {
+                if let Ok(g) = st.lock() {
+                    if g.step == SetupStep::Installing {
+                        return 0;
+                    }
+                }
+            }
+            DestroyWindow(hwnd);
+            return 0;
+        }
         WM_MOUSEMOVE => {
-            if !state_ptr.is_null() {
+            if let Some(st) = state_arc {
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 let mut rc: RECT = std::mem::zeroed();
@@ -532,7 +641,7 @@ unsafe extern "system" fn setup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 } else if pt_in_rect(&RECT { left: 28, top: h - 72, right: w - 28, bottom: h - 24 }, x, y) {
                     hov = 2;
                 }
-                if let Ok(mut g) = (*state_ptr).lock() {
+                if let Ok(mut g) = st.lock() {
                     if g.hover_btn != hov {
                         g.hover_btn = hov;
                         InvalidateRect(hwnd, null(), 0);
@@ -541,7 +650,7 @@ unsafe extern "system" fn setup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             }
         }
         WM_LBUTTONDOWN => {
-            if !state_ptr.is_null() {
+            if let Some(st) = state_arc {
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 let mut rc: RECT = std::mem::zeroed();
@@ -550,7 +659,10 @@ unsafe extern "system" fn setup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 let h = rc.bottom;
 
                 if pt_in_rect(&RECT { left: w - 42, top: 14, right: w - 14, bottom: 42 }, x, y) {
-                    PostQuitMessage(0);
+                    let busy = st.lock().map_or(false, |g| g.step == SetupStep::Installing);
+                    if !busy {
+                        DestroyWindow(hwnd);
+                    }
                     return 0;
                 }
                 if y < 70 {
@@ -563,7 +675,7 @@ unsafe extern "system" fn setup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 let mut start_install = None;
                 let mut launch_and_quit = None;
 
-                if let Ok(mut g) = (*state_ptr).lock() {
+                if let Ok(mut g) = st.lock() {
                     match g.step {
                         SetupStep::Configure => {
                             if pt_in_rect(&RECT { left: w - 116, top: 110, right: w - 28, bottom: 148 }, x, y) {
@@ -587,7 +699,7 @@ unsafe extern "system" fn setup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                         }
                         SetupStep::Done => {
                             if pt_in_rect(&RECT { left: 28, top: h - 72, right: w - 28, bottom: h - 24 }, x, y) {
-                                launch_and_quit = Some((g.install_dir.clone(), g.chk_launch));
+                                launch_and_quit = Some((g.install_dir.clone(), g.chk_launch, g.auto_update));
                             }
                         }
                         SetupStep::Installing => {}
@@ -596,7 +708,7 @@ unsafe extern "system" fn setup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
 
                 if browse_now {
                     if let Some(chosen) = browse_for_folder(hwnd) {
-                        if let Ok(mut g) = (*state_ptr).lock() {
+                        if let Ok(mut g) = st.lock() {
                             g.install_dir = chosen;
                             InvalidateRect(hwnd, null(), 0);
                         }
@@ -605,12 +717,11 @@ unsafe extern "system" fn setup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
 
                 if let Some((dir, desk, start)) = start_install {
                     let hwnd_val = hwnd as isize;
-                    let state_addr = state_ptr as usize;
+                    let st_worker = Arc::clone(st);
                     thread::spawn(move || {
                         stop_running_vk_music(0);
                         let res = extract_and_register(&dir, desk, start, false, |pct, txt| {
-                            let st_ref = unsafe { &*(state_addr as *const Mutex<SetupUiState>) };
-                            if let Ok(mut g) = st_ref.lock() {
+                            if let Ok(mut g) = st_worker.lock() {
                                 g.progress = pct;
                                 g.status_text = txt.to_string();
                                 if pct >= 100 {
@@ -620,8 +731,7 @@ unsafe extern "system" fn setup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                             PostMessageW(hwnd_val as HWND, WM_APP_PROGRESS, 0, 0);
                         });
                         if let Err(err) = res {
-                            let st_ref = unsafe { &*(state_addr as *const Mutex<SetupUiState>) };
-                            if let Ok(mut g) = st_ref.lock() {
+                            if let Ok(mut g) = st_worker.lock() {
                                 g.step = SetupStep::Done;
                                 g.status_text = err;
                             }
@@ -630,20 +740,21 @@ unsafe extern "system" fn setup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     });
                 }
 
-                if let Some((dir, should_launch)) = launch_and_quit {
+                if let Some((dir, should_launch, is_auto)) = launch_and_quit {
                     if should_launch {
-                        let exe = dir.join("VK Music.exe");
-                        if exe.exists() {
-                            let _ = Command::new(&exe).current_dir(&dir).spawn();
-                        }
+                        launch_player_after_install(&dir, is_auto);
                     }
-                    PostQuitMessage(0);
+                    DestroyWindow(hwnd);
                 }
                 return 0;
             }
         }
         WM_APP_PROGRESS => {
             InvalidateRect(hwnd, null(), 0);
+            return 0;
+        }
+        WM_APP_AUTO_FINISH => {
+            DestroyWindow(hwnd);
             return 0;
         }
         WM_DESTROY => {
@@ -661,7 +772,9 @@ fn main() {
     }
 
     let args: Vec<String> = env::args().skip(1).collect();
-    let mut silent_update = false;
+    let mut silent_headless = false;
+    let mut auto_update_gui = false;
+    let mut is_portable = false;
     let mut relaunch = false;
     let mut wait_pid = 0u32;
     let mut custom_dir: Option<PathBuf> = None;
@@ -671,13 +784,20 @@ fn main() {
     while i < args.len() {
         let a = &args[i];
         if a.eq_ignore_ascii_case("/S") || a.eq_ignore_ascii_case("--silent-update") {
-            silent_update = true;
+            silent_headless = true;
+        } else if a.eq_ignore_ascii_case("--auto-update") {
+            auto_update_gui = true;
+        } else if a.eq_ignore_ascii_case("--portable") {
+            is_portable = true;
         } else if a.eq_ignore_ascii_case("--relaunch") {
             relaunch = true;
         } else if let Some(pid_s) = a.strip_prefix("--wait-pid=") {
             wait_pid = pid_s.parse().unwrap_or(0);
         } else if let Some(dir_s) = a.strip_prefix("--install-dir=") {
             custom_dir = Some(PathBuf::from(dir_s.trim_matches('"')));
+        } else if a.eq_ignore_ascii_case("--install-dir") && i + 1 < args.len() {
+            custom_dir = Some(PathBuf::from(args[i + 1].trim_matches('"')));
+            i += 1;
         } else if a == "--self-test-install" && i + 1 < args.len() {
             self_test_dir = Some(PathBuf::from(&args[i + 1]));
             i += 1;
@@ -697,33 +817,35 @@ fn main() {
 
     let target_dir = custom_dir.unwrap_or_else(get_existing_or_default_install_dir);
 
-    if silent_update {
+    if silent_headless {
         stop_running_vk_music(wait_pid);
-        if extract_and_register(&target_dir, false, false, false, |_, _| {}).is_err() {
+        if extract_and_register_ext(&target_dir, false, false, false, is_portable, |_, _| {}).is_err() {
             std::process::exit(1);
         }
         if relaunch {
-            let exe = target_dir.join("VK Music.exe");
-            if exe.exists() {
-                let _ = Command::new(&exe).current_dir(&target_dir).spawn();
-            }
+            launch_player_after_install(&target_dir, true);
         }
         return;
     }
 
     let state = Arc::new(Mutex::new(SetupUiState {
-        install_dir: target_dir,
-        step: SetupStep::Configure,
+        install_dir: target_dir.clone(),
+        step: if auto_update_gui { SetupStep::Installing } else { SetupStep::Configure },
         chk_desktop: true,
         chk_start_menu: true,
         chk_launch: true,
-        progress: 0,
-        status_text: String::new(),
+        progress: if auto_update_gui { 5 } else { 0 },
+        status_text: if auto_update_gui {
+            format!("Установка обновления v{APP_VERSION} и перезапуск...")
+        } else {
+            String::new()
+        },
         hover_btn: 0,
+        auto_update: auto_update_gui,
     }));
+    let _ = SETUP_STATE.set(Arc::clone(&state));
 
     unsafe {
-        SETUP_STATE = Arc::as_ptr(&state);
         let hinst = GetModuleHandleW(null());
         let cls_name = wide("VKMusicRustSetupWnd");
         let wc = WNDCLASSEXW {
@@ -743,13 +865,18 @@ fn main() {
         RegisterClassExW(&wc);
 
         let w = 560;
-        let h = 416;
+        let h = if auto_update_gui { 268 } else { 416 };
         let sx = GetSystemMetrics(SM_CXSCREEN);
         let sy = GetSystemMetrics(SM_CYSCREEN);
+        let win_title = if auto_update_gui {
+            "VK Музыка — Обновление"
+        } else {
+            "VK Музыка — Установка"
+        };
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
             cls_name.as_ptr(),
-            wide("VK Музыка — Установка").as_ptr(),
+            wide(win_title).as_ptr(),
             WS_POPUP | WS_VISIBLE | WS_SYSMENU | WS_MINIMIZEBOX,
             (sx - w) / 2,
             (sy - h) / 2,
@@ -770,12 +897,49 @@ fn main() {
         }
 
         ShowWindow(hwnd, SW_SHOW);
+
+        if auto_update_gui {
+            let hwnd_val = hwnd as isize;
+            let st_worker = Arc::clone(&state);
+            thread::spawn(move || {
+                stop_running_vk_music(wait_pid);
+                let res = extract_and_register_ext(&target_dir, false, false, false, is_portable, |pct, _txt| {
+                    if let Ok(mut g) = st_worker.lock() {
+                        g.progress = pct;
+                        g.status_text = format!("Установка обновления v{APP_VERSION} ({pct}%)...");
+                    }
+                    PostMessageW(hwnd_val as HWND, WM_APP_PROGRESS, 0, 0);
+                });
+                match res {
+                    Ok(()) => {
+                        if let Ok(mut g) = st_worker.lock() {
+                            g.progress = 100;
+                            g.status_text = "Перезапуск VK Музыки...".to_string();
+                        }
+                        PostMessageW(hwnd_val as HWND, WM_APP_PROGRESS, 0, 0);
+                        thread::sleep(Duration::from_millis(180));
+                        if relaunch {
+                            launch_player_after_install(&target_dir, true);
+                        }
+                        PostMessageW(hwnd_val as HWND, WM_APP_AUTO_FINISH, 0, 0);
+                    }
+                    Err(err) => {
+                        if let Ok(mut g) = st_worker.lock() {
+                            g.step = SetupStep::Done;
+                            g.chk_launch = false;
+                            g.status_text = err;
+                        }
+                        PostMessageW(hwnd_val as HWND, WM_APP_PROGRESS, 0, 0);
+                    }
+                }
+            });
+        }
+
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        SETUP_STATE = null();
     }
 }
 
@@ -793,6 +957,19 @@ mod tests {
         assert!(tmp.join("installed.json").exists());
         assert!(!tmp.join("resources").exists());
         assert!(!tmp.join("ffmpeg.dll").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_portable_update_skips_installed_marker_and_cleans_old() {
+        let tmp = env::temp_dir().join(format!("vkm-inst-port-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("VK Music.exe.old"), b"stale").unwrap();
+        extract_and_register_ext(&tmp, false, false, true, true, |_, _| {}).unwrap();
+        assert!(!tmp.join("installed.json").exists(), "Portable update must NOT create installed.json!");
+        assert!(!tmp.join("VK Music.exe.old").exists(), "Stale .old files must be cleaned!");
+        assert!(tmp.join("VK Music.exe").exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

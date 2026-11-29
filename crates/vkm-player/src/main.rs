@@ -8,10 +8,10 @@ use std::fs;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ use vkm_core::state::{
 };
 use vkm_core::turbo_cache::TurboCache;
 use vkm_core::updater::{
-    check_github_latest_release, download_and_verify_installer, spawn_silent_update, UpdateInfo,
+    check_github_latest_release, download_and_verify_installer, spawn_auto_update, UpdateInfo,
     UpdateStatePayload,
 };
 use windows_sys::Win32::Foundation::{
@@ -60,6 +60,7 @@ use wry::{
 
 static SHELL_CSS: &str = include_str!("../ui/shell.css");
 static VK_CLEAN_CSS: &str = include_str!("../ui/vk-clean.css");
+static VK_MEDIA_HOOK_JS: &str = include_str!("../ui/vk-media-hook.js");
 static VK_PRELOAD_JS: &str = include_str!("../ui/vk-preload.js");
 static UI_TRAY_HTML: &[u8] = include_bytes!("../ui/tray.html");
 static EMBEDDED_TRAY_PNG: &[u8] = include_bytes!("../../../assets/tray.png");
@@ -73,6 +74,8 @@ const SELFTEST_MOCK_VK_HTML: &str = r#"<!DOCTYPE html>
 <html><head><meta charset="utf-8"></head><body>
   <div id="spa_root"><div id="spa_layout_content"><div>
     <section id="dup-top-player" class="vkuiInternalGroup">
+      <img id="decoy-inline-cov" alt="" />
+      <span>Stale Inline Song</span>
       <button id="vk-shuf-btn" data-testactive="false"><svg class="vkuiIcon--shuffle_20"></svg></button>
       <button id="vk-rep-btn" data-testactive="false"><svg class="vkuiIcon--repeat_20"></svg></button>
       <button id="vk-inline-add-btn"><svg class="vkuiIcon--add_20"></svg></button>
@@ -107,6 +110,13 @@ const SELFTEST_MOCK_VK_HTML: &str = r#"<!DOCTYPE html>
       g.fillStyle = '#00e5a8';
       g.fillRect(12, 0, 12, 24);
       document.getElementById('t2-cov').src = c.toDataURL('image/png');
+
+      const d = document.createElement('canvas');
+      d.width = 16; d.height = 16;
+      const dg = d.getContext('2d');
+      dg.fillStyle = '#ff1122';
+      dg.fillRect(0, 0, 16, 16);
+      document.getElementById('decoy-inline-cov').src = d.toDataURL('image/png');
     })();
     window.__stats = { shufClicks: 0, inlineAddClicks: 0 };
     const sb = document.getElementById('vk-shuf-btn');
@@ -158,6 +168,7 @@ enum UserEvent {
     PaletteSynced(RgbTriplet),
     UpdateState(UpdateStatePayload),
     UpdateLatestInfo(Option<UpdateInfo>),
+    LaunchDownloadedUpdate { exe_path: PathBuf, latest_version: String },
     NetworkStatusChanged(bool),
     VerifyStartupCookies,
     RunSelfTestStep(u8),
@@ -212,25 +223,38 @@ fn parse_resize_dir(dir: &str) -> Option<ResizeDirection> {
     }
 }
 
+/// Проверяет доступность `vk.ru:443` (с приоритетом IPv4 и жестким лимитом времени на DNS + TCP в отдельном потоке,
+/// чтобы недоступный DNS при выключенном Wi-Fi никогда не задерживал открытие окна!).
 fn check_internet_reachable(timeout_ms: u64) -> bool {
-    let timeout = Duration::from_millis(timeout_ms);
-    let fast_ips: [SocketAddr; 2] = [
-        SocketAddr::from(([1, 1, 1, 1], 443)),
-        SocketAddr::from(([8, 8, 8, 8], 53)),
-    ];
-    for addr in fast_ips {
-        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
-            return true;
-        }
-    }
-    if let Ok(mut addrs) = ("vk.ru", 443).to_socket_addrs() {
-        if let Some(addr) = addrs.next() {
-            if TcpStream::connect_timeout(&addr, timeout).is_ok() {
-                return true;
+    let (tx, rx) = mpsc::channel();
+    let per_conn = Duration::from_millis((timeout_ms / 2).clamp(300, 900));
+    thread::spawn(move || {
+        let mut ok = false;
+        if let Ok(iter) = ("vk.ru", 443).to_socket_addrs() {
+            let mut addrs: Vec<SocketAddr> = iter.collect();
+            addrs.sort_by_key(|a| !a.is_ipv4());
+            for addr in addrs.into_iter().take(3) {
+                if TcpStream::connect_timeout(&addr, per_conn).is_ok() {
+                    ok = true;
+                    break;
+                }
             }
         }
-    }
-    false
+        if !ok {
+            let fallback_ips: [SocketAddr; 2] = [
+                SocketAddr::from(([8, 8, 8, 8], 53)),
+                SocketAddr::from(([1, 1, 1, 1], 443)),
+            ];
+            for addr in fallback_ips {
+                if TcpStream::connect_timeout(&addr, Duration::from_millis(450)).is_ok() {
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(ok);
+    });
+    rx.recv_timeout(Duration::from_millis(timeout_ms)).unwrap_or(false)
 }
 
 fn is_music_session_url(raw_url: &str) -> bool {
@@ -284,24 +308,31 @@ fn build_full_init_script(
     is_win10: bool,
     is_win11: bool,
     section_snapshots: &Value,
+    cached_vk_css: &str,
     last_track: &Option<LastTrackSnapshot>,
     initial_volume: f64,
     initial_online: bool,
 ) -> String {
+    debug_assert!(
+        VK_PRELOAD_JS.contains("/* __VKM_MEDIA_HOOK_SPLICE__ */"),
+        "VK_PRELOAD_JS must contain __VKM_MEDIA_HOOK_SPLICE__ placeholder"
+    );
     let boot_assets = json!({
         "appVersion": APP_VERSION,
         "isWin10": is_win10,
         "isWin11": is_win11,
         "vkCleanCss": VK_CLEAN_CSS,
         "shellCss": SHELL_CSS,
-        "hookJs": "/* built-in */",
+        "cachedVkCss": cached_vk_css,
+        "hookJs": "/* spliced */",
         "sectionSnapshots": section_snapshots,
         "lastTrack": last_track,
         "initialVolume": initial_volume,
         "initialOnline": initial_online
     });
     let assets_json = serde_json::to_string(&boot_assets).unwrap_or_else(|_| "{}".to_string());
-    format!("window.__VKM_BOOT_ASSETS__ = {assets_json};\n{VK_PRELOAD_JS}")
+    let full_preload = VK_PRELOAD_JS.replacen("/* __VKM_MEDIA_HOOK_SPLICE__ */", VK_MEDIA_HOOK_JS, 1);
+    format!("window.__VKM_BOOT_ASSETS__ = {assets_json};\n{full_preload}")
 }
 
 fn layout_challenge_bounds(main_window: &Window) -> WryRect {
@@ -392,13 +423,68 @@ struct PlayerRuntime {
     nav_guard: Arc<Mutex<NavigationGuard>>,
     turbo_cache: TurboCache,
     is_mini_mode: bool,
-    is_online: bool,
+    is_online: Arc<AtomicBool>,
     in_music_session: Arc<Mutex<bool>>,
     challenge_open: bool,
     normal_size: LogicalSize<f64>,
     latest_update: Option<UpdateInfo>,
+    update_downloading: Arc<AtomicBool>,
+    after_update_toast_pending: bool,
+    queued_action: Value,
     tray_popup_open_flag: Arc<AtomicBool>,
     tray_state_json: Value,
+}
+
+fn acquire_single_instance_mutex(after_update: bool) -> Option<HWND> {
+    let mutex_name = wide("Local\\VKMusicRustSingleInstance_v2");
+    let max_attempts = if after_update { 25 } else { 1 };
+    for attempt in 0..max_attempts {
+        unsafe {
+            let h = CreateMutexW(null(), 1, mutex_name.as_ptr());
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                // КРИТИЧНО: немедленно закрываем дескриптор ДО сна, чтобы наш собственный процесс
+                // не удерживал ядерный мьютекс предыдущего процесса при перезапуске после обновления!
+                if !h.is_null() {
+                    CloseHandle(h);
+                }
+                if attempt + 1 < max_attempts {
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                let existing = FindWindowW(null(), wide("VK Музыка").as_ptr());
+                if !existing.is_null() {
+                    ShowWindow(existing, SW_RESTORE);
+                    SetForegroundWindow(existing);
+                }
+                return None;
+            }
+            return Some(h);
+        }
+    }
+    None
+}
+
+fn close_mutex_atomically(holder: &AtomicIsize) {
+    let raw = holder.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            CloseHandle(raw as HWND);
+        }
+    }
+}
+
+fn cleanup_stale_old_binaries(app_root_dir: &std::path::Path) {
+    if let Ok(entries) = fs::read_dir(app_root_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .map_or(false, |s| s.ends_with(".old"))
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
 }
 
 fn main() {
@@ -408,24 +494,14 @@ fn main() {
 
     let args: Vec<String> = env::args().skip(1).collect();
     let is_self_test = args.iter().any(|a| a == "--self-test");
+    let is_after_update = args.iter().any(|a| a == "--after-update");
 
-    let mut mutex_handle = null_mut();
+    let mutex_holder = Arc::new(AtomicIsize::new(0));
     if !is_self_test {
-        unsafe {
-            let mutex_name = wide("Local\\VKMusicRustSingleInstance_v2");
-            mutex_handle = CreateMutexW(null(), 1, mutex_name.as_ptr());
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                let existing = FindWindowW(null(), wide("VK Музыка").as_ptr());
-                if !existing.is_null() {
-                    ShowWindow(existing, SW_RESTORE);
-                    SetForegroundWindow(existing);
-                }
-                if !mutex_handle.is_null() {
-                    CloseHandle(mutex_handle);
-                }
-                return;
-            }
-        }
+        let Some(h) = acquire_single_instance_mutex(is_after_update) else {
+            return;
+        };
+        mutex_holder.store(h as isize, Ordering::SeqCst);
     }
 
     let custom_test_dir = if is_self_test {
@@ -438,6 +514,9 @@ fn main() {
 
     let os_profile = detect_windows_os_profile();
     let paths = AppPaths::resolve(custom_test_dir.clone());
+    if !is_self_test {
+        cleanup_stale_old_binaries(&paths.app_root_dir);
+    }
     let mut app_state = AppState::load(&paths.state_file);
     let turbo_cache = TurboCache::new(&paths.portable_data_dir, &paths.webview_data_dir);
 
@@ -446,21 +525,25 @@ fn main() {
             "https://example.com/cov.jpg",
             [[100, 50, 200], [10, 180, 250], [255, 40, 120]],
         );
+        turbo_cache.set_cached_vk_css(
+            "/* vkm-css-hash:selftest */\n#mir-test-box { min-height: 42px; }\n".to_string(),
+        );
         turbo_cache.set_section_snapshot(
             "general",
             json!({
                 "version": 3,
-                "domHtml": "<section class=\"vkuiInternalGroup\"><div>Cached Synthwave</div><div data-testentitytag=\"audio\" data-audio-id=\"100_1\"><div role=\"button\"><span>Cached Track One</span></div></div></section>",
+                "domHtml": "<section class=\"vkuiInternalGroup\"><div id=\"mir-test-box\">Cached Synthwave</div><div data-testentitytag=\"audio\" data-audio-id=\"100_1\"><div role=\"button\"><span>Cached Track One</span></div></div></section>",
                 "inlineCss": "",
                 "trackKeys": ["100_1"],
                 "playlistKeys": []
             }),
         );
+        // Непустая красная 1x1 PNG-обложка у прошлого трека, чтобы проверить отсутствие залипания обложки после рестарта!
         app_state.last_track = Some(LastTrackSnapshot {
             audio_id: "100_99".to_string(),
             title: "Cached Last Song".to_string(),
             artist: "Turbo Artist".to_string(),
-            cover: String::new(),
+            cover: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".to_string(),
             duration: 185.0,
             is_liked: true,
             palette: Some([[210, 115, 145], [190, 140, 125], [180, 95, 120]]),
@@ -480,6 +563,7 @@ fn main() {
         .join("Cookies")
         .exists();
     let boot_snapshots_val = json!(turbo_cache.get_all_section_snapshots());
+    let cached_vk_css_str = turbo_cache.get_cached_vk_css();
     let has_cached_content = boot_snapshots_val
         .as_object()
         .map_or(false, |m| !m.is_empty())
@@ -488,8 +572,9 @@ fn main() {
     let initial_online = if is_self_test {
         true
     } else {
-        check_internet_reachable(650)
+        check_internet_reachable(1200)
     };
+    let shared_online = Arc::new(AtomicBool::new(initial_online));
 
     let nav_guard = Arc::new(Mutex::new(NavigationGuard::new(
         app_state.user_id.as_deref(),
@@ -546,6 +631,7 @@ fn main() {
         os_profile.is_win10 || is_self_test,
         os_profile.is_win11,
         &boot_snapshots_val,
+        &cached_vk_css_str,
         &app_state.last_track,
         app_state.volume,
         initial_online,
@@ -730,7 +816,7 @@ fn main() {
         .build(&tray_popup_window)
         .expect("Failed to create tray popup WebView");
 
-    let tray_icon_handle: Option<TrayIcon> = if !is_self_test {
+    let mut tray_icon_handle: Option<TrayIcon> = if !is_self_test {
         let proxy_tray_ev = proxy.clone();
         TrayIconEvent::set_event_handler(Some(move |ev| {
             let _ = proxy_tray_ev.send_event(UserEvent::TrayClick(ev));
@@ -756,11 +842,14 @@ fn main() {
         nav_guard,
         turbo_cache,
         is_mini_mode: false,
-        is_online: initial_online,
+        is_online: Arc::clone(&shared_online),
         in_music_session,
         challenge_open: false,
         normal_size: LogicalSize::new(init_w, init_h),
         latest_update: None,
+        update_downloading: Arc::new(AtomicBool::new(false)),
+        after_update_toast_pending: is_after_update,
+        queued_action: Value::Null,
         tray_popup_open_flag: Arc::new(AtomicBool::new(false)),
         tray_state_json: json!({
             "title": app_state.last_track.as_ref().map(|t| t.title.as_str()).unwrap_or("VK Музыка"),
@@ -777,31 +866,43 @@ fn main() {
     }));
 
     if !is_self_test {
-        // Проверяем реальные куки сразу после инициализации WebView2
         let p_cookie = proxy.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(250));
             let _ = p_cookie.send_event(UserEvent::VerifyStartupCookies);
         });
 
-        // Непрерывный легкий мониторинг интернета (автоматически включает баннер офлайна и бесшовно восстанавливает сессию при появлении сети)
+        // Непрерывный легкий мониторинг интернета с общим AtomicBool и антидребезгом (2 сбоя подряд для offline, 1 успех для online)
         let p_net = proxy.clone();
-        let mut last_online = initial_online;
-        thread::spawn(move || loop {
-            thread::sleep(Duration::from_millis(3200));
-            let now_online = check_internet_reachable(900);
-            if now_online != last_online {
-                last_online = now_online;
-                let _ = p_net.send_event(UserEvent::NetworkStatusChanged(now_online));
+        let net_flag = Arc::clone(&shared_online);
+        thread::spawn(move || {
+            let mut consecutive_failures = 0u8;
+            loop {
+                thread::sleep(Duration::from_millis(3500));
+                let probe_ok = check_internet_reachable(1100);
+                let prev = net_flag.load(Ordering::SeqCst);
+                if probe_ok {
+                    consecutive_failures = 0;
+                    if !prev {
+                        net_flag.store(true, Ordering::SeqCst);
+                        let _ = p_net.send_event(UserEvent::NetworkStatusChanged(true));
+                    }
+                } else {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if prev && consecutive_failures >= 2 {
+                        net_flag.store(false, Ordering::SeqCst);
+                        let _ = p_net.send_event(UserEvent::NetworkStatusChanged(false));
+                    }
+                }
             }
         });
 
-        // Фоновая проверка обновлений на GitHub
+        // Фоновая проверка обновлений на GitHub (сначала сохраняем UpdateLatestInfo, затем показываем плашку выбора пользователю!)
         let p_upd = proxy.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_secs(3));
             if let Ok(Some(info)) = check_github_latest_release(APP_VERSION) {
-                let _ = p_upd.send_event(UserEvent::UpdateState(UpdateStatePayload {
+                let state_msg = UpdateStatePayload {
                     status: "available".to_string(),
                     current_version: Some(info.current_version.clone()),
                     latest_version: Some(info.latest_version.clone()),
@@ -809,8 +910,9 @@ fn main() {
                     notes: Some(info.notes.clone()),
                     percent: None,
                     message: None,
-                }));
+                };
                 let _ = p_upd.send_event(UserEvent::UpdateLatestInfo(Some(info)));
+                let _ = p_upd.send_event(UserEvent::UpdateState(state_msg));
             }
         });
     } else {
@@ -892,7 +994,7 @@ fn main() {
                 }
 
                 UserEvent::NetworkStatusChanged(now_online) => {
-                    rt.borrow_mut().is_online = now_online;
+                    rt.borrow().is_online.store(now_online, Ordering::SeqCst);
                     emit_to_preload(&main_webview, "vkm:network-status", &json!({ "online": now_online }));
                     if now_online {
                         let cur_url = main_webview.url().unwrap_or_default();
@@ -915,11 +1017,16 @@ fn main() {
                     if url.starts_with("chrome-error://") {
                         let in_music = rt.borrow().in_music_session.lock().map(|b| *b).unwrap_or(false);
                         if in_music {
-                            rt.borrow_mut().is_online = false;
+                            rt.borrow().is_online.store(false, Ordering::SeqCst);
                             let _ = main_webview.load_url("http://vkm.localhost/offline-shell");
                         }
                         return;
                     }
+
+                    // Всегда актуализируем сетевой статус на новой странице (исправляет замороженный initialOnline: false после выхода из офлайна!)
+                    let cur_online = rt.borrow().is_online.load(Ordering::SeqCst);
+                    emit_to_preload(&main_webview, "vkm:network-status", &json!({ "online": cur_online }));
+
                     let uid_found = rt
                         .borrow()
                         .nav_guard
@@ -934,8 +1041,34 @@ fn main() {
                     }
 
                     if is_music_session_url(&url) {
-                        // checkGuestOnMusicPage() в vk-preload.js сам переведет на /login при window.vk.id === 0;
-                        // здесь только подтверждаем активную сессию при window.vk.id > 0!
+                        let (show_updated_toast, queued_act) = {
+                            let mut r = rt.borrow_mut();
+                            let toast = r.after_update_toast_pending;
+                            r.after_update_toast_pending = false;
+                            (toast, r.queued_action.clone())
+                        };
+                        if show_updated_toast {
+                            emit_to_preload(
+                                &main_webview,
+                                "vkm:after-update",
+                                &json!({ "version": APP_VERSION }),
+                            );
+                        }
+                        if !queued_act.is_null() && !url.contains("vkm.localhost/offline-shell") {
+                            rt.borrow_mut().queued_action = Value::Null;
+                            if let Some(act_type) = queued_act.get("type").and_then(|v| v.as_str()) {
+                                if act_type == "mix" {
+                                    emit_to_preload(&main_webview, "vkm:command", &json!({ "type": "play-vk-mix" }));
+                                } else if act_type == "href" {
+                                    if let Some(href) = queued_act.get("href").and_then(|v| v.as_str()) {
+                                        if let Ok(joined) = Url::parse("https://vk.ru").and_then(|b| b.join(href)) {
+                                            let _ = main_webview.load_url(joined.as_str());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         let p_uid = proxy.clone();
                         main_webview
                             .evaluate_script_with_callback(
@@ -1102,6 +1235,19 @@ fn main() {
                                     rt.borrow().turbo_cache.set_section_snapshot(key, snap.clone());
                                 }
                             }
+                            "save-queued-action" => {
+                                rt.borrow_mut().queued_action = payload;
+                            }
+                            "cache-vk-stylesheets" => {
+                                if let Ok(urls) = serde_json::from_value::<Vec<String>>(payload) {
+                                    if !urls.is_empty() {
+                                        let tc = rt.borrow().turbo_cache.clone();
+                                        thread::spawn(move || {
+                                            let _ = tc.fetch_and_cache_vk_stylesheets(&urls);
+                                        });
+                                    }
+                                }
+                            }
                             "save-last-track" => {
                                 if let Ok(lt) = serde_json::from_value::<LastTrackSnapshot>(payload.clone()) {
                                     let mut r = rt.borrow_mut();
@@ -1111,8 +1257,10 @@ fn main() {
                             }
                             "vkm:probe-network" => {
                                 let p = proxy.clone();
+                                let net_flag = rt.borrow().is_online.clone();
                                 thread::spawn(move || {
-                                    let now_online = check_internet_reachable(900);
+                                    let now_online = check_internet_reachable(1100);
+                                    net_flag.store(now_online, Ordering::SeqCst);
                                     let _ = p.send_event(UserEvent::NetworkStatusChanged(now_online));
                                 });
                             }
@@ -1167,7 +1315,7 @@ fn main() {
                                 let p = proxy.clone();
                                 thread::spawn(move || match check_github_latest_release(APP_VERSION) {
                                     Ok(Some(info)) => {
-                                        let _ = p.send_event(UserEvent::UpdateState(UpdateStatePayload {
+                                        let state_msg = UpdateStatePayload {
                                             status: "available".to_string(),
                                             current_version: Some(info.current_version.clone()),
                                             latest_version: Some(info.latest_version.clone()),
@@ -1175,8 +1323,9 @@ fn main() {
                                             notes: Some(info.notes.clone()),
                                             percent: None,
                                             message: None,
-                                        }));
+                                        };
                                         let _ = p.send_event(UserEvent::UpdateLatestInfo(Some(info)));
+                                        let _ = p.send_event(UserEvent::UpdateState(state_msg));
                                     }
                                     Ok(None) => {
                                         let _ = p.send_event(UserEvent::UpdateState(UpdateStatePayload {
@@ -1203,67 +1352,80 @@ fn main() {
                                 });
                             }
                             "vkm:install-update" => {
-                                let (maybe_info, ud_dir, app_root, is_inst) = {
+                                let (maybe_info, ud_dir, dl_flag) = {
                                     let r = rt.borrow();
                                     (
                                         r.latest_update.clone(),
                                         r.paths.portable_data_dir.clone(),
-                                        r.paths.app_root_dir.clone(),
-                                        r.paths.is_installed_build,
+                                        r.update_downloading.clone(),
                                     )
                                 };
-                                if let Some(info) = maybe_info {
-                                    let p = proxy.clone();
-                                    thread::spawn(move || {
-                                        let latest_v = info.latest_version.clone();
-                                        let p_prog = p.clone();
-                                        match download_and_verify_installer(&info, &ud_dir, move |pct| {
-                                            let _ = p_prog.send_event(UserEvent::UpdateState(
+                                let Some(info) = maybe_info else {
+                                    emit_to_preload(
+                                        &main_webview,
+                                        "vkm:update-state",
+                                        &json!({
+                                            "status": "error",
+                                            "currentVersion": APP_VERSION,
+                                            "message": "Сначала выполните проверку обновлений."
+                                        }),
+                                    );
+                                    return;
+                                };
+                                if dl_flag.swap(true, Ordering::SeqCst) {
+                                    return;
+                                }
+                                let p = proxy.clone();
+                                thread::spawn(move || {
+                                    let latest_v = info.latest_version.clone();
+                                    let p_prog = p.clone();
+                                    let res = download_and_verify_installer(&info, &ud_dir, move |pct| {
+                                        let _ = p_prog.send_event(UserEvent::UpdateState(
+                                            UpdateStatePayload {
+                                                status: "downloading".to_string(),
+                                                current_version: None,
+                                                latest_version: Some(latest_v.clone()),
+                                                title: None,
+                                                notes: None,
+                                                percent: Some(pct),
+                                                message: None,
+                                            },
+                                        ));
+                                    });
+                                    dl_flag.store(false, Ordering::SeqCst);
+                                    match res {
+                                        Ok(exe_path) => {
+                                            let _ = p.send_event(UserEvent::UpdateState(
                                                 UpdateStatePayload {
-                                                    status: "downloading".to_string(),
+                                                    status: "installing".to_string(),
                                                     current_version: None,
-                                                    latest_version: Some(latest_v.clone()),
+                                                    latest_version: Some(info.latest_version.clone()),
                                                     title: None,
                                                     notes: None,
-                                                    percent: Some(pct),
+                                                    percent: Some(100),
                                                     message: None,
                                                 },
                                             ));
-                                        }) {
-                                            Ok(exe_path) => {
-                                                let _ = p.send_event(UserEvent::UpdateState(
-                                                    UpdateStatePayload {
-                                                        status: "installing".to_string(),
-                                                        current_version: None,
-                                                        latest_version: Some(info.latest_version.clone()),
-                                                        title: None,
-                                                        notes: None,
-                                                        percent: Some(100),
-                                                        message: None,
-                                                    },
-                                                ));
-                                                let inst_dir =
-                                                    if is_inst { Some(app_root.as_path()) } else { None };
-                                                if spawn_silent_update(&exe_path, inst_dir).is_ok() {
-                                                    std::process::exit(0);
-                                                }
-                                            }
-                                            Err(e) => {
-                                                let _ = p.send_event(UserEvent::UpdateState(
-                                                    UpdateStatePayload {
-                                                        status: "error".to_string(),
-                                                        current_version: Some(APP_VERSION.to_string()),
-                                                        latest_version: Some(info.latest_version),
-                                                        title: None,
-                                                        notes: None,
-                                                        percent: None,
-                                                        message: Some(e),
-                                                    },
-                                                ));
-                                            }
+                                            let _ = p.send_event(UserEvent::LaunchDownloadedUpdate {
+                                                exe_path,
+                                                latest_version: info.latest_version,
+                                            });
                                         }
-                                    });
-                                }
+                                        Err(e) => {
+                                            let _ = p.send_event(UserEvent::UpdateState(
+                                                UpdateStatePayload {
+                                                    status: "error".to_string(),
+                                                    current_version: Some(APP_VERSION.to_string()),
+                                                    latest_version: Some(info.latest_version),
+                                                    title: None,
+                                                    notes: None,
+                                                    percent: None,
+                                                    message: Some(e),
+                                                },
+                                            ));
+                                        }
+                                    }
+                                });
                             }
                             _ => {}
                         }
@@ -1304,6 +1466,17 @@ fn main() {
                             "vkm:get-cache-stats" => {
                                 let stats = rt.borrow().turbo_cache.get_cache_stats();
                                 deliver_rpc_reply(&main_webview, req_id, &json!(stats));
+                            }
+                            "get-latest-mirror-bundle" => {
+                                let tc = rt.borrow().turbo_cache.clone();
+                                deliver_rpc_reply(
+                                    &main_webview,
+                                    req_id,
+                                    &json!({
+                                        "snapshots": tc.get_all_section_snapshots(),
+                                        "cachedVkCss": tc.get_cached_vk_css()
+                                    }),
+                                );
                             }
                             "vkm:clear-cache" => {
                                 let tc = rt.borrow().turbo_cache.clone();
@@ -1500,6 +1673,51 @@ fn main() {
                     rt.borrow_mut().latest_update = info;
                 }
 
+                UserEvent::LaunchDownloadedUpdate { exe_path, latest_version } => {
+                    let (app_root, is_inst) = {
+                        let r = rt.borrow();
+                        r.app_state.save(&r.paths.state_file);
+                        (r.paths.app_root_dir.clone(), r.paths.is_installed_build)
+                    };
+                    let root_str = app_root.to_string_lossy().to_ascii_lowercase();
+                    let in_cargo_target = root_str.contains("\\target\\debug") || root_str.contains("\\target\\release");
+                    let pass_dir = if is_inst || !in_cargo_target {
+                        Some(app_root.as_path())
+                    } else {
+                        None
+                    };
+                    let is_portable = !is_inst && !in_cargo_target;
+
+                    // Освобождаем иконку трея, скрываем окна и закрываем мьютекс ПЕРЕД запуском установщика,
+                    // чтобы перезапущенный VK Music.exe гарантированно стартовал с первой же миллисекунды!
+                    let _ = tray_icon_handle.take();
+                    close_tray_popup(&tray_popup_window, &rt.borrow());
+                    main_window.set_visible(false);
+                    close_mutex_atomically(&mutex_holder);
+
+                    match spawn_auto_update(&exe_path, pass_dir, is_portable) {
+                        Ok(()) => {
+                            std::process::exit(0);
+                        }
+                        Err(e) => {
+                            if let Some(h) = acquire_single_instance_mutex(false) {
+                                mutex_holder.store(h as isize, Ordering::SeqCst);
+                            }
+                            main_window.set_visible(true);
+                            emit_to_preload(
+                                &main_webview,
+                                "vkm:update-state",
+                                &json!({
+                                    "status": "error",
+                                    "currentVersion": APP_VERSION,
+                                    "latestVersion": latest_version,
+                                    "message": e
+                                }),
+                            );
+                        }
+                    }
+                }
+
                 UserEvent::RunSelfTestStep(step) => {
                     run_e2e_self_test_step(
                         step,
@@ -1515,9 +1733,7 @@ fn main() {
                     if let Some(ref d) = custom_test_dir {
                         let _ = fs::remove_dir_all(d);
                     }
-                    if !mutex_handle.is_null() {
-                        unsafe { CloseHandle(mutex_handle); }
-                    }
+                    close_mutex_atomically(&mutex_holder);
                     match result {
                         Ok(()) => {
                             println!("ALL RUST v2.0 E2E SELF-TESTS PASSED!");
@@ -1532,9 +1748,7 @@ fn main() {
             },
 
             Event::LoopDestroyed => {
-                if !mutex_handle.is_null() {
-                    unsafe { CloseHandle(mutex_handle); }
-                }
+                close_mutex_atomically(&mutex_holder);
             }
 
             _ => {}
@@ -1695,7 +1909,11 @@ fn run_e2e_self_test_step(
                 .unwrap();
         }
         4 => {
-            // Тест 4: Умная подгрузка (.vkm-smart-added ТОЛЬКО у нового трека), защита от рассинхрона при кликах по вкладкам и артистам, Shuffle, Лайк, Repeat, громкость и TurboCache
+            // Тест 4:
+            //  - Умная дифф-подгрузка (.vkm-smart-added ТОЛЬКО у нового трека #track-2)
+            //  - Стресс-тест гонки MediaSession -> audio.loadstart -> loadedmetadata (НЕ откатывает обложку к прошлому треку или decoy-inline!)
+            //  - Переключение на трек БЕЗ обложки (#track-1) обязано сбросить старую зеленую обложку и вернуть нейтральную палитру!
+            //  - Плашка выбора обновления (status: "available" -> спрашивает пользователя "Установить и перезапустить")
             toggle_mini_mode(main_window, main_webview, rt);
             let before = rt.turbo_cache.get_cache_stats();
             let after = rt.turbo_cache.clear_all_caches();
@@ -1703,15 +1921,14 @@ fn run_e2e_self_test_step(
                 let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err("TurboCache clear failed".into())));
                 return;
             }
-            // Восстанавливаем снимок раздела для последующего офлайн-теста Шага 8
-            rt.turbo_cache.set_section_snapshot(
-                "general",
-                json!({
-                    "version": 3,
-                    "domHtml": "<section class=\"vkuiInternalGroup\"><div>Cached Synthwave</div><div data-testentitytag=\"audio\" data-audio-id=\"100_1\"><div role=\"button\"><span>Cached Track One</span></div></div></section>",
-                    "inlineCss": "",
-                    "trackKeys": ["100_1"],
-                    "playlistKeys": []
+            emit_to_preload(
+                main_webview,
+                "vkm:update-state",
+                &json!({
+                    "status": "available",
+                    "currentVersion": APP_VERSION,
+                    "latestVersion": "2.1.0",
+                    "notes": "Тестовое обновление"
                 }),
             );
 
@@ -1725,34 +1942,62 @@ fn run_e2e_self_test_step(
                         const track2Animated = document.getElementById('track-2').classList.contains('vkm-smart-added');
                         const mirrorUnmounted = !document.getElementById('vkm-dom-mirror');
 
+                        // 1. Воспроизводим точную реальную гонку ВК: MediaSession ставится при клике, а через мгновение стреляет audio loadstart + loadedmetadata!
+                        const t2Src = document.getElementById('t2-cov').src;
+                        navigator.mediaSession.metadata = new MediaMetadata({
+                            title: 'Track Two',
+                            artist: 'Emerald Synth',
+                            artwork: [{ src: t2Src, sizes: '160x160', type: 'image/png' }]
+                        });
+                        const a = new Audio();
+                        a.dispatchEvent(new Event('loadstart'));
+                        a.dispatchEvent(new Event('loadedmetadata'));
+
                         // Имитируем быстрые переключения Главная <-> Моя музыка и клик по ссылке артиста другого трека
                         document.getElementById('t1-artist-link').click();
                         sr.querySelector('.nav-btn[data-sec="all"]').click();
                         sr.querySelector('.nav-btn[data-sec="general"]').click();
-                        sr.querySelector('.nav-btn[data-sec="all"]').click();
-                        sr.querySelector('.nav-btn[data-sec="general"]').click();
 
                         const stayedSettled = document.documentElement.classList.contains('vkm-content-settled');
-                        const bottomTitle = sr.getElementById('p-title').textContent;
+                        const titleAfterLoadstart = sr.getElementById('p-title').textContent;
+                        const palAfterT2 = window.__vkmDebugPalette ? window.__vkmDebugPalette() : null;
+                        const targetG = palAfterT2 && palAfterT2.target ? palAfterT2.target[0][1] : 0;
+                        const targetR = palAfterT2 && palAfterT2.target ? palAfterT2.target[0][0] : 255;
+
+                        // 2. Теперь кликаем на трек БЕЗ обложки (#track-1) — старая обложка НЕ должна зацикливаться!
+                        document.querySelector('#track-1 [role="button"]').click();
+                        const coverClearedOnCoverless =
+                            !sr.getElementById('p-cover-a').classList.contains('visible') &&
+                            !sr.getElementById('p-cover-b').classList.contains('visible');
+                        const palAfterCoverless = window.__vkmDebugPalette ? window.__vkmDebugPalette() : null;
+                        const resetToNeutralB = palAfterCoverless && palAfterCoverless.target ? palAfterCoverless.target[0][2] : 0;
+
+                        // 3. Проверяем плашку запроса обновления с кнопкой «Установить и перезапустить»
+                        const updPromptVisible = !sr.getElementById('update-banner').classList.contains('hidden');
+                        const updBtnText = sr.getElementById('ub-install').textContent;
+
                         const addClicks = window.__stats.inlineAddClicks;
                         const shufActive = document.getElementById('vk-shuf-btn').getAttribute('data-testactive');
-                        const a = new Audio();
                         window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'set-volume', volume: 0.43 } }));
                         window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'toggle-repeat' } }));
                         a.volume = 1.0;
-                        const palSnap = window.__vkmDebugPalette ? window.__vkmDebugPalette() : null;
+
                         return JSON.stringify({
                             track1Animated,
                             track2Animated,
                             mirrorUnmounted,
                             stayedSettled,
-                            bottomTitle,
+                            titleAfterLoadstart,
+                            coverClearedOnCoverless,
+                            resetToNeutralB,
+                            updPromptVisible,
+                            updBtnText,
                             addClicks,
                             shufActive,
                             loopFlag: a.loop,
                             gain: Number(a.volume.toFixed(4)),
-                            targetG: palSnap && palSnap.target ? palSnap.target[0][1] : 0,
-                            targetR: palSnap && palSnap.target ? palSnap.target[0][0] : 255
+                            targetG,
+                            targetR
                         });
                     })()
                     "#,
@@ -1766,9 +2011,13 @@ fn run_e2e_self_test_step(
                             || v["track2Animated"] != json!(true)
                             || v["mirrorUnmounted"] != json!(true)
                             || v["stayedSettled"] != json!(true)
-                            || v["bottomTitle"] != json!("Track Two")
+                            || v["titleAfterLoadstart"] != json!("Track Two")
+                            || v["coverClearedOnCoverless"] != json!(true)
+                            || v["resetToNeutralB"] != json!(255)
+                            || v["updPromptVisible"] != json!(true)
+                            || v["updBtnText"] != json!("Установить и перезапустить")
                         {
-                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 4 smart diff / track sync failed: {v}"))));
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 4 regression check failed: {v}"))));
                             return;
                         }
                         if v["addClicks"] != json!(1) || v["shufActive"] != json!("true") || v["loopFlag"] != json!(true) {
@@ -1879,12 +2128,15 @@ fn run_e2e_self_test_step(
                         const obTitle = sr.getElementById('ob-title').textContent;
                         const mir = document.getElementById('vkm-dom-mirror');
                         const stageHtml = mir ? mir.innerHTML : '';
+                        const mirBox = document.getElementById('mir-test-box');
+                        const mirMinH = mirBox ? getComputedStyle(mirBox).minHeight : '';
                         const curtainSettled = sr.getElementById('content-curtain').classList.contains('settled');
                         const lastSongTitle = sr.getElementById('p-title').textContent;
                         return JSON.stringify({
                             obHidden,
                             obTitle,
                             curtainSettled,
+                            mirMinH,
                             hasCachedPlaylist: stageHtml.includes('Cached Synthwave'),
                             hasCachedTrack: stageHtml.includes('Cached Track One'),
                             lastSongTitle
@@ -1900,6 +2152,7 @@ fn run_e2e_self_test_step(
                         if v["obHidden"] != json!(false)
                             || v["obTitle"] != json!("Нет подключения к интернету")
                             || v["curtainSettled"] != json!(true)
+                            || v["mirMinH"] != json!("42px")
                             || v["hasCachedPlaylist"] != json!(true)
                             || v["hasCachedTrack"] != json!(true)
                             || v["lastSongTitle"] != json!("Cached Last Song")

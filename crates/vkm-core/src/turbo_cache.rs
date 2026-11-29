@@ -125,6 +125,7 @@ pub struct TurboCache {
     media_dir: PathBuf,
     palette_file: PathBuf,
     section_snap_file: PathBuf,
+    vkui_css_file: PathBuf,
     inner: Arc<Mutex<TurboCacheInner>>,
 }
 
@@ -132,6 +133,7 @@ struct TurboCacheInner {
     palettes: HashMap<String, RgbTriplet>,
     sections: HashMap<String, SectionSnapshotEntry>,
     ram_images: HashMap<String, (String, Vec<u8>)>,
+    cached_vk_css: String,
 }
 
 impl TurboCache {
@@ -140,16 +142,15 @@ impl TurboCache {
         let webview_data_dir = webview_data_dir.into();
         let turbo_dir = portable_data_dir.join("turbo-cache");
         let media_dir = turbo_dir.join("media");
-        let legacy_palette_file = turbo_dir.join("palettes.json");
-        if legacy_palette_file.exists() {
-            let _ = fs::remove_file(&legacy_palette_file);
-        }
-        let legacy_palette_v2 = turbo_dir.join("palettes-v2.json");
-        if legacy_palette_v2.exists() {
-            let _ = fs::remove_file(&legacy_palette_v2);
+        for legacy_name in ["palettes.json", "palettes-v2.json", "section-snapshots.json"] {
+            let p = turbo_dir.join(legacy_name);
+            if p.exists() {
+                let _ = fs::remove_file(&p);
+            }
         }
         let palette_file = turbo_dir.join("palettes-v3.json");
         let section_snap_file = turbo_dir.join("dom-mirror-v3.json");
+        let vkui_css_file = turbo_dir.join("vkui-styles-v3.css");
 
         let _ = fs::create_dir_all(&media_dir);
 
@@ -163,6 +164,8 @@ impl TurboCache {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
+        let cached_vk_css = fs::read_to_string(&vkui_css_file).unwrap_or_default();
+
         Self {
             portable_data_dir,
             webview_data_dir,
@@ -170,16 +173,116 @@ impl TurboCache {
             media_dir,
             palette_file,
             section_snap_file,
+            vkui_css_file,
             inner: Arc::new(Mutex::new(TurboCacheInner {
                 palettes,
                 sections,
                 ram_images: HashMap::new(),
+                cached_vk_css,
             })),
         }
     }
 
     pub fn turbo_dir(&self) -> &Path {
         &self.turbo_dir
+    }
+
+    pub fn get_cached_vk_css(&self) -> String {
+        self.inner
+            .lock()
+            .map(|g| g.cached_vk_css.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_cached_vk_css(&self, css: String) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let _ = fs::create_dir_all(&self.turbo_dir);
+            let _ = fs::write(&self.vkui_css_file, css.as_bytes());
+            guard.cached_vk_css = css;
+        }
+    }
+
+    /// Скачивает и кэширует кросс-доменные таблицы стилей ВК (`st6-*.vk.com`, `*.vk-cdn.net` и др.) на стороне Rust без ограничений CORS,
+    /// переписывая относительные `url(...)` в абсолютные и очищая `@import` для мгновенной CSP-безопасной вставки в `adoptedStyleSheets`.
+    pub fn fetch_and_cache_vk_stylesheets(&self, raw_urls: &[String]) -> Option<String> {
+        let mut valid_urls: Vec<url::Url> = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in raw_urls.iter().take(18) {
+            if let Some(u) = parse_allowed_vk_stylesheet_url(raw) {
+                let s = u.as_str().to_string();
+                if seen.insert(s) {
+                    valid_urls.push(u);
+                }
+            }
+        }
+        if valid_urls.is_empty() {
+            return None;
+        }
+
+        let joined_key: String = valid_urls.iter().map(|u| u.as_str()).collect::<Vec<_>>().join("|");
+        let manifest_header = format!("/* vkm-css-hash:{} */", sha256_hex(&joined_key));
+
+        if let Ok(guard) = self.inner.lock() {
+            if guard.cached_vk_css.starts_with(&manifest_header) && guard.cached_vk_css.len() > manifest_header.len() + 32 {
+                return Some(guard.cached_vk_css.clone());
+            }
+        }
+
+        let agent = crate::https_agent().ok()?;
+        let mut combined = String::with_capacity(256 * 1024);
+        combined.push_str(&manifest_header);
+        combined.push('\n');
+
+        const MAX_SINGLE_SHEET_BYTES: usize = 900 * 1024;
+        const MAX_TOTAL_CSS_BYTES: usize = 2_600_000;
+
+        for sheet_url in &valid_urls {
+            let Ok(resp) = agent
+                .get(sheet_url.as_str())
+                .set(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36",
+                )
+                .set("Accept", "text/css,*/*;q=0.1")
+                .set("Referer", "https://vk.ru/")
+                .timeout(std::time::Duration::from_secs(8))
+                .call()
+            else {
+                continue;
+            };
+
+            let mut bytes = Vec::with_capacity(64 * 1024);
+            if resp
+                .into_reader()
+                .take((MAX_SINGLE_SHEET_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                continue;
+            }
+            if bytes.is_empty() || bytes.len() > MAX_SINGLE_SHEET_BYTES {
+                continue;
+            }
+            let Ok(raw_css) = String::from_utf8(bytes) else {
+                continue;
+            };
+            let cleaned = sanitize_and_absolutize_css_sheet(&raw_css, sheet_url);
+            if cleaned.trim().is_empty() {
+                continue;
+            }
+            if combined.len() + cleaned.len() + 2 > MAX_TOTAL_CSS_BYTES {
+                break;
+            }
+            combined.push_str(&cleaned);
+            combined.push('\n');
+        }
+
+        if combined.len() <= manifest_header.len() + 16 {
+            return None;
+        }
+
+        self.set_cached_vk_css(combined.clone());
+        Some(combined)
     }
 
     pub fn get_palette(&self, cover_url: &str) -> Option<RgbTriplet> {
@@ -377,6 +480,7 @@ impl TurboCache {
             guard.palettes.clear();
             guard.sections.clear();
             guard.ram_images.clear();
+            guard.cached_vk_css.clear();
         }
         for dir in self.removable_cache_dirs() {
             if dir.exists() {
@@ -388,6 +492,102 @@ impl TurboCache {
         stats.ok = true;
         stats
     }
+}
+
+pub fn parse_allowed_vk_stylesheet_url(raw: &str) -> Option<url::Url> {
+    let u = url::Url::parse(raw.trim()).ok()?;
+    if u.scheme() != "https" {
+        return None;
+    }
+    let host = u.host_str()?.to_ascii_lowercase();
+    const ALLOWED_SUFFIXES: &[&str] = &[
+        "vk.ru",
+        "vk.com",
+        "vkuser.net",
+        "userapi.com",
+        "vkuserphoto.ru",
+        "vk-cdn.net",
+        "mycdn.me",
+        "vk-portal.net",
+    ];
+    let ok = ALLOWED_SUFFIXES
+        .iter()
+        .any(|suf| host == *suf || host.ends_with(&format!(".{suf}")));
+    if ok {
+        Some(u)
+    } else {
+        None
+    }
+}
+
+pub fn sanitize_and_absolutize_css_sheet(css: &str, base_url: &url::Url) -> String {
+    // 1. Убираем @charset и @import в начале файла, чтобы CSSStyleSheet.replaceSync не выдавал SyntaxError
+    let mut body = String::with_capacity(css.len());
+    for line in css.lines() {
+        let trimmed = line.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("@charset ") || lower.starts_with("@import ") {
+            continue;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+
+    // 2. Превращаем относительные url(...) в абсолютные HTTPS URL относительно домена таблицы стилей
+    let mut out = String::with_capacity(body.len() + 256);
+    let mut rest = body.as_str();
+    while let Some(pos) = rest.find("url(") {
+        out.push_str(&rest[..pos + 4]);
+        rest = &rest[pos + 4..];
+        let Some(end_pos) = rest.find(')') else {
+            out.push_str(rest);
+            rest = "";
+            break;
+        };
+        let raw_inner = rest[..end_pos].trim();
+        let quote = if (raw_inner.starts_with('"') && raw_inner.ends_with('"'))
+            || (raw_inner.starts_with('\'') && raw_inner.ends_with('\''))
+        {
+            Some(raw_inner.chars().next().unwrap())
+        } else {
+            None
+        };
+        let unquoted = if quote.is_some() && raw_inner.len() >= 2 {
+            &raw_inner[1..raw_inner.len() - 1]
+        } else {
+            raw_inner
+        }
+        .trim();
+
+        let low = unquoted.to_ascii_lowercase();
+        let rewritten = if unquoted.is_empty()
+            || low.starts_with("data:")
+            || low.starts_with("http://")
+            || low.starts_with("https://")
+            || low.starts_with('#')
+            || low.starts_with("blob:")
+        {
+            unquoted.to_string()
+        } else if let Ok(joined) = base_url.join(unquoted) {
+            joined.to_string()
+        } else {
+            unquoted.to_string()
+        };
+
+        if let Some(q) = quote {
+            out.push(q);
+            out.push_str(&rewritten);
+            out.push(q);
+        } else {
+            out.push('"');
+            out.push_str(&rewritten);
+            out.push('"');
+        }
+        out.push(')');
+        rest = &rest[end_pos + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -458,5 +658,21 @@ mod tests {
         assert_eq!(after.formatted, "0.0 МБ");
         assert!(cookies_file.exists(), "Cookies must NEVER be deleted on cache clear!");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_css_url_absolutizing_and_host_allowlist() {
+        assert!(parse_allowed_vk_stylesheet_url("https://st6-22.vk.com/css/al/common.css").is_some());
+        assert!(parse_allowed_vk_stylesheet_url("https://vk-cdn.net/s/v1/vkui.css").is_some());
+        assert!(parse_allowed_vk_stylesheet_url("http://vk.ru/insecure.css").is_none());
+        assert!(parse_allowed_vk_stylesheet_url("https://evil-vk.com/bad.css").is_none());
+
+        let base = url::Url::parse("https://st6-22.vk.com/css/al/audio.css").unwrap();
+        let raw = "@charset \"UTF-8\";\n@import url(\"other.css\");\n.icon{background:url(../images/play.svg)} .data{mask:url('data:image/svg+xml;utf8,<svg/>')}";
+        let out = sanitize_and_absolutize_css_sheet(raw, &base);
+        assert!(!out.contains("@charset"));
+        assert!(!out.contains("@import"));
+        assert!(out.contains("https://st6-22.vk.com/css/images/play.svg"));
+        assert!(out.contains("data:image/svg+xml;utf8,<svg/>"));
     }
 }

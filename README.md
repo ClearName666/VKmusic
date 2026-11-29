@@ -4,7 +4,7 @@
 
 **Сверхлёгкое нативное десктопное приложение для ВКонтакте Музыки и Подкастов на языке Rust (`~4 МБ` вместо `280 МБ` Electron) — со 100% вшитым студийным интерфейсом, SSD Турбо-кэшем и полным отсутствием веб-страниц ВК на экране.**
 
-[![Скачать установщик](https://img.shields.io/badge/⬇_СКАЧАТЬ_УСТАНОВЩИК-VK--Music--Setup--2.0.2.exe-8f2bff?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/ClearName666/VKmusic/releases/latest/download/VK-Music-Setup-2.0.2.exe)
+[![Скачать установщик](https://img.shields.io/badge/⬇_СКАЧАТЬ_УСТАНОВЩИК-VK--Music--Setup--2.0.3.exe-8f2bff?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/ClearName666/VKmusic/releases/latest/download/VK-Music-Setup-2.0.3.exe)
 [![Все релизы](https://img.shields.io/github/v/release/ClearName666/VKmusic?style=for-the-badge&label=Версия&color=0077ff)](https://github.com/ClearName666/VKmusic/releases/latest)
 [![Платформа](https://img.shields.io/badge/Windows-10%20%2F%2011%20(Rust%20x64)-14141d?style=for-the-badge&logo=windows)](https://github.com/ClearName666/VKmusic/releases)
 [![Лицензия](https://img.shields.io/badge/License-MIT-ff2a8a?style=for-the-badge)](./LICENSE)
@@ -18,8 +18,8 @@
 Весь проект — сам плеер (`VK Music.exe`), система SSD-кэширования `TurboCache`, установщик и лаунчер удаления — полностью написан на **нативном Rust** без Node.js, Electron и .NET:
 
 1. **Скачайте единый файл установщика:**  
-   👉 **[Скачать `VK-Music-Setup-2.0.2.exe` (Windows 10/11 x64)](https://github.com/ClearName666/VKmusic/releases/latest/download/VK-Music-Setup-2.0.2.exe)** *(или выберите нужную версию во вкладке **[Releases](https://github.com/ClearName666/VKmusic/releases)** справа)*.
-2. Запустите `VK-Music-Setup-2.0.2.exe` и нажмите **«Установить VK Музыку»**.
+   👉 **[Скачать `VK-Music-Setup-2.0.3.exe` (Windows 10/11 x64)](https://github.com/ClearName666/VKmusic/releases/latest/download/VK-Music-Setup-2.0.3.exe)** *(или выберите нужную версию во вкладке **[Releases](https://github.com/ClearName666/VKmusic/releases)** справа)*.
+2. Запустите `VK-Music-Setup-2.0.3.exe` и нажмите **«Установить VK Музыку»**.
    - Программа установится за 1 секунду в `%LOCALAPPDATA%\Programs\VKMusic` (без запроса прав администратора UAC), создаст ярлыки на **Рабочем столе** и в меню **«Пуск»**, а также зарегистрирует нативный деинсталлятор в Windows.
 3. При первом запуске отсканируйте живой **QR-код** прямо внутри вшитого чёрного экрана плеера — **сессия надёжно сохраняется**, повторно входить при перезапусках и обновлениях не нужно!
 

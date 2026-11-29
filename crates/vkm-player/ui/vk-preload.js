@@ -102,837 +102,7 @@ function __injectCssCspSafe(cssText) {
 }
 
 function __runBuiltInMediaHook() {
-
-/**
- * Сверхлегкий Main-World драйвер аудио, единой громкости и интеграции с Windows 10/11 SMTC.
- *  - Перехватывает дескриптор HTMLMediaElement.prototype.volume: удерживает громкость при смене треков (0 скачков!),
- *    но пропускает ручное вращение верхнего ползунка ВК и синхронизирует оба ползунка по квадратичной кривой ВК (43% == 43%)
- *  - Обезвреживает тяжелую JS Lottie-анимацию ВК (0% нагрузки на ЦП)
- *  - Полная поддержка системного оверлея Windows SMTC и мультимедиа-клавиш
- */
-(function () {
-  if (window.__vkmMediaHookInstalled) return;
-  window.__vkmMediaHookInstalled = true;
-
-  // 1. Обезвреживаем тяжелую JS Lottie-анимацию ВК (мы заменяем ее легким GPU-градиентом)
-  const origGetContext = HTMLCanvasElement.prototype.getContext;
-  HTMLCanvasElement.prototype.getContext = function (type, ...args) {
-    const isLottie =
-      (this.dataset && this.dataset.testid === 'lottie') ||
-      (typeof this.className === 'string' && this.className.includes('Lottie'));
-    if (isLottie) {
-      this.width = 1;
-      this.height = 1;
-      const ctx = origGetContext.call(this, '2d');
-      if (ctx) {
-        const noop = function () {};
-        ctx.drawImage = noop;
-        ctx.fill = noop;
-        ctx.stroke = noop;
-        ctx.clearRect = noop;
-        ctx.putImageData = noop;
-      }
-      return ctx;
-    }
-    return origGetContext.call(this, type, ...args);
-  };
-
-  // 2. Событийный перехват SPA-навигации ВК
-  const wrapHistory = (method) => {
-    const orig = history[method];
-    history[method] = function (...args) {
-      const res = orig.apply(this, args);
-      window.postMessage({ __vkm_hook: true, type: 'spa-route' }, '*');
-      return res;
-    };
-  };
-  wrapHistory('pushState');
-  wrapHistory('replaceState');
-
-  // 3. Доступ к нативным сеттерам громкости HTMLMediaElement
-  const volDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume');
-  const mutedDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
-  const nativeGetVol = volDesc && volDesc.get ? volDesc.get : function () { return 1; };
-  const nativeSetVol = volDesc && volDesc.set ? volDesc.set : null;
-  const nativeGetMuted = mutedDesc && mutedDesc.get ? mutedDesc.get : function () { return false; };
-  const nativeSetMuted = mutedDesc && mutedDesc.set ? mutedDesc.set : null;
-
-  function clamp(v, min, max) {
-    return v < min ? min : v > max ? max : v;
-  }
-
-  // ВКонтакте использует квадратичную психоакустическую кривую: gain = uiSlider^2 (при 43% ползунка gain = 0.1849)
-  function uiToGain(uiVol) {
-    const u = clamp(Number(uiVol) || 0, 0, 1);
-    return u * u;
-  }
-
-  function gainToUi(gain) {
-    const g = clamp(Number(gain) || 0, 0, 1);
-    return Math.sqrt(g);
-  }
-
-  const vkHandlers = new Map();
-  const trackedMedia = new WeakSet();
-  let activeMedia = null;
-  let userUiVolume = 0.8; // Положение ползунка 0..1 (совпадает с процентами ползунка ВК!)
-  let desiredMuted = false;
-  let desiredRate = 1.0;
-  let shuffleEnabled = false;
-  let repeatEnabled = false;
-  let windowHidden = false;
-  let lastTimeEmitMs = 0;
-  let lastAutoShuffleMs = 0;
-
-  // Флаг ручного взаимодействия пользователя с верхним ползунком громкости ВК
-  let vkPagePointerDown = false;
-  let lastVkPointerMs = 0;
-
-  function isVolumeSliderTarget(target) {
-    if (!target || !target.closest || target.id === 'vkm-neon-shell') return false;
-    return !!target.closest('[role="slider"], [class*="Slider" i], [class*="Volume" i], input[type="range"]');
-  }
-
-  window.addEventListener(
-    'pointerdown',
-    (e) => {
-      if (!isVolumeSliderTarget(e.target)) return;
-      vkPagePointerDown = true;
-      lastVkPointerMs = performance.now();
-    },
-    true
-  );
-
-  window.addEventListener(
-    'pointerup',
-    () => {
-      if (vkPagePointerDown) {
-        vkPagePointerDown = false;
-        lastVkPointerMs = performance.now();
-      }
-    },
-    true
-  );
-
-  window.addEventListener(
-    'wheel',
-    (e) => {
-      if (isVolumeSliderTarget(e.target)) {
-        lastVkPointerMs = performance.now();
-      }
-    },
-    { capture: true, passive: true }
-  );
-
-  function isUserAdjustingVkSlider() {
-    return vkPagePointerDown || performance.now() - lastVkPointerMs < 220;
-  }
-
-  try {
-    const savedUiVol = localStorage.getItem('__vkm_ui_volume');
-    if (savedUiVol !== null && !Number.isNaN(parseFloat(savedUiVol))) {
-      userUiVolume = clamp(parseFloat(savedUiVol), 0, 1);
-    }
-  } catch (_) {}
-
-  function persistUserUiVolume(uiVal) {
-    userUiVolume = clamp(uiVal, 0, 1);
-    try {
-      localStorage.setItem('__vkm_ui_volume', String(userUiVolume));
-    } catch (_) {}
-  }
-
-  // Единственный эталон громкости — нижний ползунок нашего плеера (верхний дубль ВК скрыт).
-  // Полностью блокируем любые попытки скриптов ВК изменить громкость при переключении треков!
-  if (nativeSetVol && volDesc && volDesc.configurable) {
-    Object.defineProperty(HTMLMediaElement.prototype, 'volume', {
-      configurable: true,
-      enumerable: true,
-      get() {
-        return nativeGetVol.call(this);
-      },
-      set(_ignoredGain) {
-        nativeSetVol.call(this, uiToGain(userUiVolume));
-      }
-    });
-  }
-
-  if (nativeSetMuted && mutedDesc && mutedDesc.configurable) {
-    Object.defineProperty(HTMLMediaElement.prototype, 'muted', {
-      configurable: true,
-      enumerable: true,
-      get() {
-        return nativeGetMuted.call(this);
-      },
-      set(val) {
-        if (this === activeMedia) {
-          nativeSetMuted.call(this, desiredMuted);
-        } else {
-          nativeSetMuted.call(this, !!val);
-        }
-      }
-    });
-  }
-
-  let externalTrackHint = {
-    title: '',
-    artist: '',
-    cover: '',
-    audioId: '',
-    duration: 0,
-    setAt: 0
-  };
-
-  let lastSmtcSignature = '';
-
-  function emit(type, detail) {
-    window.postMessage({ __vkm_hook: true, type, detail }, '*');
-  }
-
-  function decodeEntities(str) {
-    if (!str || typeof str !== 'string') return '';
-    let out = str;
-    for (let pass = 0; pass < 2; pass++) {
-      if (!out.includes('&')) break;
-      const next = out
-        .replace(/&amp;/gi, '&')
-        .replace(/&#x([0-9a-fA-F]+);?/g, (m, hex) => {
-          const cp = parseInt(hex, 16);
-          return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
-        })
-        .replace(/&#(\d+);?/g, (m, dec) => {
-          const cp = parseInt(dec, 10);
-          return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
-        })
-        .replace(/&quot;/gi, '"')
-        .replace(/&#0*39;|&apos;/gi, "'")
-        .replace(/&lt;/gi, '<')
-        .replace(/&gt;/gi, '>')
-        .replace(/&ndash;/gi, '–')
-        .replace(/&mdash;/gi, '—')
-        .replace(/&nbsp;/gi, ' ');
-      if (next === out) break;
-      out = next;
-    }
-    return out;
-  }
-
-  function getVkAp() {
-    try {
-      if (typeof window.getAudioPlayer === 'function') return window.getAudioPlayer();
-      if (window.ap && typeof window.ap.play === 'function') return window.ap;
-    } catch (_) {}
-    return null;
-  }
-
-  function applySettingsToElement(el) {
-    if (!el) return;
-    try {
-      const targetGain = uiToGain(userUiVolume);
-      if (nativeSetVol) nativeSetVol.call(el, targetGain);
-      if (nativeSetMuted) nativeSetMuted.call(el, desiredMuted);
-      if (el.loop !== repeatEnabled) el.loop = repeatEnabled;
-      if (Math.abs(el.playbackRate - desiredRate) > 0.01) el.playbackRate = desiredRate;
-    } catch (_) {}
-  }
-
-  // Пытаемся также синхронизировать визуальный бегунок громкости в верхней плашке ВК, если она открыта на странице
-  function syncVkInlineVolumeDom(uiVol) {
-    try {
-      const ap = getVkAp();
-      if (ap && typeof ap.setVolume === 'function') {
-        ap.setVolume(uiVol);
-      }
-      // Ищем input[type="range"] или [role="slider"] громкости внутри #spa_layout_content
-      const sliders = document.querySelectorAll('#spa_layout_content input[type="range"]');
-      for (const inp of sliders) {
-        const max = parseFloat(inp.max) || 1;
-        const min = parseFloat(inp.min) || 0;
-        // Ползунок громкости обычно имеет max=1 или max=100 (в отличие от длительности трека в секундах)
-        if (max === 1 || max === 100) {
-          const newVal = min + uiVol * (max - min);
-          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-          if (setter) setter.call(inp, String(newVal));
-          inp.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-      }
-    } catch (_) {}
-  }
-
-  const hasMediaSession = !!(navigator.mediaSession && typeof navigator.mediaSession.setActionHandler === 'function');
-  const nativeSetActionHandler = hasMediaSession
-    ? navigator.mediaSession.setActionHandler.bind(navigator.mediaSession)
-    : null;
-
-  function execCommand(cmd) {
-    const ap = getVkAp();
-
-    switch (cmd.type) {
-      case 'toggle-play': {
-        if (activeMedia) {
-          if (activeMedia.paused) {
-            const h = vkHandlers.get('play');
-            if (h) h();
-            else activeMedia.play().catch(() => {});
-          } else {
-            const h = vkHandlers.get('pause');
-            if (h) h();
-            else activeMedia.pause();
-          }
-        } else if (ap) {
-          ap.isPlaying && ap.isPlaying() ? ap.pause() : ap.play();
-        } else {
-          emit('need-dom-fallback', { action: 'cold-play' });
-        }
-        break;
-      }
-
-      case 'play': {
-        if (activeMedia && activeMedia.paused) {
-          const h = vkHandlers.get('play');
-          if (h) h();
-          else activeMedia.play().catch(() => {});
-        } else if (!activeMedia) {
-          emit('need-dom-fallback', { action: 'cold-play' });
-        }
-        break;
-      }
-
-      case 'pause': {
-        if (activeMedia && !activeMedia.paused) {
-          const h = vkHandlers.get('pause');
-          if (h) h();
-          else activeMedia.pause();
-        } else if (ap && ap.pause) {
-          ap.pause();
-        }
-        break;
-      }
-
-      case 'next': {
-        if (shuffleEnabled) {
-          emit('need-dom-fallback', { action: 'next-with-shuffle' });
-        } else {
-          const h = vkHandlers.get('nexttrack');
-          if (h) h();
-          else if (ap && typeof ap.playNext === 'function') ap.playNext();
-          else emit('need-dom-fallback', { action: 'next' });
-        }
-        break;
-      }
-
-      case 'vk-native-next': {
-        const h = vkHandlers.get('nexttrack');
-        if (h) h();
-        else if (ap && typeof ap.playNext === 'function') ap.playNext();
-        else emit('need-dom-fallback', { action: 'next' });
-        break;
-      }
-
-      case 'prev': {
-        if (activeMedia && activeMedia.currentTime > 4) {
-          activeMedia.currentTime = 0;
-          broadcastMediaState(true);
-          return;
-        }
-        const h = vkHandlers.get('previoustrack');
-        if (h) h();
-        else if (ap && typeof ap.playPrev === 'function') ap.playPrev();
-        else emit('need-dom-fallback', { action: 'prev' });
-        break;
-      }
-
-      case 'seek': {
-        const targetTime = Math.max(0, Number(cmd.time) || 0);
-        const h = vkHandlers.get('seekto');
-        if (h) {
-          try { h({ seekTime: targetTime, fastSeek: false }); } catch (_) {}
-        }
-        if (activeMedia && Number.isFinite(activeMedia.duration)) {
-          activeMedia.currentTime = Math.min(activeMedia.duration, targetTime);
-        }
-        broadcastMediaState(true);
-        break;
-      }
-
-      case 'seek-relative': {
-        const delta = Number(cmd.delta) || 0;
-        if (activeMedia) {
-          const dur = Number.isFinite(activeMedia.duration) ? activeMedia.duration : 999999;
-          const nextT = Math.max(0, Math.min(dur, activeMedia.currentTime + delta));
-          activeMedia.currentTime = nextT;
-          const h = vkHandlers.get('seekto');
-          if (h) {
-            try { h({ seekTime: nextT, fastSeek: false }); } catch (_) {}
-          }
-          broadcastMediaState(true);
-        }
-        break;
-      }
-
-      case 'set-volume': {
-        persistUserUiVolume(Number(cmd.volume));
-        if (userUiVolume > 0 && desiredMuted) desiredMuted = false;
-        if (activeMedia) applySettingsToElement(activeMedia);
-        syncVkInlineVolumeDom(userUiVolume);
-        broadcastMediaState(true);
-        break;
-      }
-
-      case 'toggle-mute': {
-        desiredMuted = !desiredMuted;
-        if (activeMedia) applySettingsToElement(activeMedia);
-        broadcastMediaState(true);
-        break;
-      }
-
-      case 'set-rate': {
-        desiredRate = clamp(Number(cmd.rate) || 1.0, 0.5, 2.5);
-        if (activeMedia) applySettingsToElement(activeMedia);
-        broadcastMediaState(true);
-        break;
-      }
-
-      case 'toggle-shuffle': {
-        shuffleEnabled = !shuffleEnabled;
-        emit('sync-vk-inline-shuffle', { enabled: shuffleEnabled });
-        broadcastMediaState(true);
-        break;
-      }
-
-      case 'toggle-repeat': {
-        repeatEnabled = !repeatEnabled;
-        if (activeMedia) {
-          try { activeMedia.loop = repeatEnabled; } catch (_) {}
-        }
-        if (ap && typeof ap.toggleRepeat === 'function') {
-          try { ap.toggleRepeat(); } catch (_) {}
-        }
-        broadcastMediaState(true);
-        break;
-      }
-    }
-  }
-
-  function installPersistentWindowsSMTC() {
-    if (!nativeSetActionHandler) return;
-    const smtcBindings = {
-      play: () => execCommand({ type: 'play' }),
-      pause: () => execCommand({ type: 'pause' }),
-      previoustrack: () => execCommand({ type: 'prev' }),
-      nexttrack: () => execCommand({ type: 'next' }),
-      stop: () => execCommand({ type: 'pause' }),
-      seekbackward: (d) => execCommand({ type: 'seek-relative', delta: -((d && d.seekOffset) || 10) }),
-      seekforward: (d) => execCommand({ type: 'seek-relative', delta: (d && d.seekOffset) || 10 }),
-      seekto: (d) => {
-        if (d && typeof d.seekTime === 'number') execCommand({ type: 'seek', time: d.seekTime });
-      }
-    };
-
-    for (const [action, fn] of Object.entries(smtcBindings)) {
-      try { nativeSetActionHandler(action, fn); } catch (_) {}
-    }
-  }
-
-  if (hasMediaSession) {
-    navigator.mediaSession.setActionHandler = function (action, handler) {
-      if (typeof handler === 'function') vkHandlers.set(action, handler);
-      else vkHandlers.delete(action);
-      installPersistentWindowsSMTC();
-    };
-    installPersistentWindowsSMTC();
-  }
-
-  let cachedVkMeta = null;
-
-  function extractMetaObj(meta) {
-    if (!meta || meta.__vkmOwnMeta) return null;
-    let cover = '';
-    if (Array.isArray(meta.artwork) && meta.artwork.length > 0) {
-      cover = meta.artwork[meta.artwork.length - 1]?.src || meta.artwork[0]?.src || '';
-    }
-    if (!meta.title && !cover) return null;
-    return {
-      title: meta.title || '',
-      artist: meta.artist || '',
-      cover
-    };
-  }
-
-  // Перехватываем сеттер MediaSession.prototype.metadata, чтобы мгновенно ловить смену трека и обложки в ВК (0 мс!)
-  try {
-    if (typeof MediaSession !== 'undefined' && MediaSession.prototype) {
-      const mdDesc = Object.getOwnPropertyDescriptor(MediaSession.prototype, 'metadata');
-      if (mdDesc && mdDesc.set && mdDesc.get && mdDesc.configurable) {
-        Object.defineProperty(MediaSession.prototype, 'metadata', {
-          configurable: true,
-          enumerable: true,
-          get() {
-            return mdDesc.get.call(this);
-          },
-          set(val) {
-            if (val && !val.__vkmOwnMeta) {
-              const parsed = extractMetaObj(val);
-              if (parsed) {
-                cachedVkMeta = parsed;
-                if (parsed.title) {
-                  const sameSong =
-                    externalTrackHint.title &&
-                    parsed.title.toLowerCase().trim() === externalTrackHint.title.toLowerCase().trim();
-                  externalTrackHint = {
-                    title: parsed.title,
-                    artist: parsed.artist || (sameSong ? externalTrackHint.artist : ''),
-                    cover: parsed.cover || (sameSong ? externalTrackHint.cover : ''),
-                    audioId: sameSong ? externalTrackHint.audioId : '',
-                    duration: sameSong ? externalTrackHint.duration : 0,
-                    setAt: 0
-                  };
-                }
-                setTimeout(() => broadcastMediaState(true), 0);
-              }
-            }
-            return mdDesc.set.call(this, val);
-          }
-        });
-      }
-    }
-  } catch (_) {}
-
-  function readVkMediaSessionMeta() {
-    try {
-      const meta = navigator.mediaSession && navigator.mediaSession.metadata;
-      const fresh = extractMetaObj(meta);
-      if (fresh) {
-        cachedVkMeta = fresh;
-        return fresh;
-      }
-    } catch (_) {}
-    return cachedVkMeta;
-  }
-
-  function extractApMeta() {
-    const ap = getVkAp();
-    if (!ap || typeof ap.getCurrentAudio !== 'function') return null;
-    try {
-      const cur = ap.getCurrentAudio();
-      if (Array.isArray(cur)) {
-        const covers = String(cur[14] || '').split(',').filter(Boolean);
-        return {
-          audioId: `${cur[1]}_${cur[0]}`,
-          title: cur[3] || '',
-          artist: cur[4] || '',
-          duration: Number(cur[5]) || 0,
-          cover: covers[covers.length - 1] || ''
-        };
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  function syncWindowsSmtcMetadata(title, artist, cover, isPlaying, duration, currentTime) {
-    if (!hasMediaSession || typeof MediaMetadata === 'undefined') return;
-    try {
-      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-
-      const finalTitle = title || 'VK Музыка';
-      const finalArtist = artist || 'Аудиопоток ВКонтакте';
-      const sig = `${finalTitle}|${finalArtist}|${cover}`;
-
-      if (sig !== lastSmtcSignature) {
-        lastSmtcSignature = sig;
-        const artwork = cover
-          ? [
-              { src: cover, sizes: '96x96', type: 'image/jpeg' },
-              { src: cover, sizes: '256x256', type: 'image/jpeg' },
-              { src: cover, sizes: '512x512', type: 'image/jpeg' }
-            ]
-          : [];
-        const md = new MediaMetadata({
-          title: finalTitle,
-          artist: finalArtist,
-          album: 'VK Музыка',
-          artwork
-        });
-        md.__vkmOwnMeta = true;
-        navigator.mediaSession.metadata = md;
-        installPersistentWindowsSMTC();
-      }
-
-      if (duration > 0 && Number.isFinite(duration) && typeof navigator.mediaSession.setPositionState === 'function') {
-        navigator.mediaSession.setPositionState({
-          duration: Math.max(duration, currentTime),
-          playbackRate: desiredRate,
-          position: Math.max(0, Math.min(duration, currentTime))
-        });
-      }
-    } catch (_) {}
-  }
-
-  // Читает 100% реальный играющий трек напрямую из встроенной полосы плеера ВК (СТРОГО исключая списки треков и вкладки!)
-  function readTrueVkInlinePlayerMeta() {
-    try {
-      const sections = document.querySelectorAll('#spa_layout_content section');
-      for (const sec of sections) {
-        if (sec.querySelector('[role="tablist"], [data-testentitytag="audio"]')) continue;
-        if (!sec.querySelector('svg[class*="repeat_"]')) continue;
-        if (!sec.querySelector('svg[class*="volume_"], svg[class*="mute_"], svg[class*="shuffle_"]')) continue;
-
-        const img = sec.querySelector('img');
-        const cover = img ? img.currentSrc || img.src || '' : '';
-        const titleLink = sec.querySelector('a[href^="/audio"]');
-        const artistLinks = sec.querySelectorAll('a[href*="/artist/"], a[href*="performer=1"]');
-        let title = titleLink ? decodeEntities(titleLink.textContent.trim()) : '';
-        let artist =
-          artistLinks.length > 0
-            ? decodeEntities(
-                Array.from(artistLinks)
-                  .map((a) => a.textContent.trim())
-                  .filter(Boolean)
-                  .join(', ')
-              )
-            : '';
-
-        if (!title || !artist) {
-          const texts = Array.from(sec.querySelectorAll('span, div, a'))
-            .filter(
-              (el) =>
-                el.children.length === 0 &&
-                !el.closest('button') &&
-                el.textContent.trim().length > 0 &&
-                !/^\d{1,2}:\d{2}(:\d{2})?$/.test(el.textContent.trim()) &&
-                !/^\d+%$/.test(el.textContent.trim())
-            )
-            .map((el) => decodeEntities(el.textContent.trim()));
-          if (!title && texts[0]) title = texts[0];
-          if (!artist && texts[1] && texts[1] !== title) artist = texts[1];
-        }
-
-        if (title || cover) {
-          return { title, artist, cover };
-        }
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  function broadcastMediaState(forceImmediate) {
-    const now = performance.now();
-    if (!forceImmediate && now - lastTimeEmitMs < 950) {
-      return;
-    }
-    lastTimeEmitMs = now;
-
-    const msMeta = readVkMediaSessionMeta();
-    const inlineMeta = readTrueVkInlinePlayerMeta();
-    const apMeta = extractApMeta();
-
-    let isPlaying = false;
-    let currentTime = 0;
-    let duration = 0;
-
-    if (activeMedia) {
-      isPlaying = !activeMedia.paused && !activeMedia.ended;
-      currentTime = Number.isFinite(activeMedia.currentTime) ? activeMedia.currentTime : 0;
-      duration = Number.isFinite(activeMedia.duration) ? activeMedia.duration : 0;
-    }
-
-    const hintFresh = externalTrackHint.setAt > 0 && now - externalTrackHint.setAt < 1400;
-    const authMeta = msMeta || inlineMeta || apMeta;
-
-    const title = decodeEntities(
-      (hintFresh && externalTrackHint.title) ||
-        (authMeta && authMeta.title) ||
-        (inlineMeta && inlineMeta.title) ||
-        externalTrackHint.title ||
-        ''
-    );
-    const artist = decodeEntities(
-      (hintFresh && externalTrackHint.artist) ||
-        (authMeta && authMeta.artist) ||
-        (inlineMeta && inlineMeta.artist) ||
-        externalTrackHint.artist ||
-        ''
-    );
-    const cover =
-      (hintFresh && externalTrackHint.cover) ||
-      (msMeta && msMeta.cover) ||
-      (inlineMeta && inlineMeta.cover) ||
-      (apMeta && apMeta.cover) ||
-      externalTrackHint.cover ||
-      '';
-    const audioId = (apMeta && apMeta.audioId) || externalTrackHint.audioId || '';
-    if (!duration) {
-      duration = (apMeta && apMeta.duration) || externalTrackHint.duration || 0;
-    }
-
-    if (activeMedia || title) {
-      syncWindowsSmtcMetadata(title, artist, cover, isPlaying, duration, currentTime);
-    }
-
-    if (windowHidden && !forceImmediate) {
-      return;
-    }
-
-    emit('media-update', {
-      title,
-      artist,
-      cover,
-      audioId,
-      isPlaying,
-      currentTime,
-      duration,
-      volume: userUiVolume,
-      muted: desiredMuted,
-      playbackRate: desiredRate,
-      shuffle: shuffleEnabled,
-      repeat: repeatEnabled,
-      vkUserId: (window.vk && window.vk.id) ? String(window.vk.id) : ''
-    });
-  }
-
-  function attachMediaElement(el) {
-    if (!el || trackedMedia.has(el)) return;
-    const tag = (el.tagName || '').toUpperCase();
-    if (tag !== 'AUDIO' && tag !== 'VIDEO') return;
-    trackedMedia.add(el);
-    if (!activeMedia && tag === 'AUDIO') {
-      activeMedia = el;
-    }
-
-    applySettingsToElement(el);
-
-    const onPlay = () => {
-      if (tag === 'VIDEO' && nativeGetMuted.call(el) && el.loop) return;
-      activeMedia = el;
-      applySettingsToElement(el);
-      installPersistentWindowsSMTC();
-      broadcastMediaState(true);
-    };
-
-    el.addEventListener('loadstart', () => {
-      if (!activeMedia || activeMedia === el) {
-        applySettingsToElement(el);
-        cachedVkMeta = null;
-        if (performance.now() - (externalTrackHint.setAt || 0) > 1500) {
-          externalTrackHint = { title: '', artist: '', cover: '', audioId: '', duration: 0, setAt: 0 };
-        }
-      }
-    });
-    el.addEventListener('play', onPlay);
-    el.addEventListener('playing', onPlay);
-    el.addEventListener('pause', () => {
-      if (activeMedia === el) broadcastMediaState(true);
-    });
-    el.addEventListener('ended', () => {
-      if (activeMedia === el) {
-        if (repeatEnabled) {
-          el.currentTime = 0;
-          const hSeek = vkHandlers.get('seekto');
-          if (hSeek) { try { hSeek({ seekTime: 0, fastSeek: false }); } catch (_) {} }
-          el.play().catch(() => {});
-        }
-        broadcastMediaState(true);
-      }
-    });
-    el.addEventListener('loadedmetadata', () => {
-      if (!activeMedia || activeMedia === el) {
-        activeMedia = el;
-        applySettingsToElement(el);
-        broadcastMediaState(true);
-      }
-    });
-    el.addEventListener('durationchange', () => {
-      if (activeMedia === el) broadcastMediaState(true);
-    });
-    el.addEventListener('volumechange', () => {
-      if (activeMedia === el) {
-        const expected = uiToGain(userUiVolume);
-        if (Math.abs(nativeGetVol.call(el) - expected) > 0.005) {
-          applySettingsToElement(el);
-        }
-        broadcastMediaState(true);
-      }
-    });
-    el.addEventListener('timeupdate', () => {
-      if (activeMedia === el) {
-        const endMargin = Math.max(0.55, 0.42 * (el.playbackRate || 1));
-
-        // 1. Безупречный повтор трека: перематываем в 0:00 РАНЬШЕ, чем HLS-плеер ВК переключит на следующий трек!
-        if (
-          repeatEnabled &&
-          Number.isFinite(el.duration) &&
-          el.duration > 3 &&
-          el.currentTime >= el.duration - endMargin
-        ) {
-          el.currentTime = 0;
-          const hSeek = vkHandlers.get('seekto');
-          if (hSeek) {
-            try { hSeek({ seekTime: 0, fastSeek: false }); } catch (_) {}
-          }
-          if (el.paused) el.play().catch(() => {});
-          broadcastMediaState(true);
-          return;
-        }
-
-        // 2. Безупречный Shuffle: даже если пользователь вручную кликнул на другой трек (сбросив очередь ВК),
-        // в конце трека наш плеер сам включает случайный трек из списка вместо следующего по порядку!
-        if (
-          !repeatEnabled &&
-          shuffleEnabled &&
-          Number.isFinite(el.duration) &&
-          el.duration > 5 &&
-          el.currentTime >= el.duration - endMargin &&
-          performance.now() - lastAutoShuffleMs > 3000
-        ) {
-          lastAutoShuffleMs = performance.now();
-          emit('need-dom-fallback', { action: 'auto-shuffle-next' });
-          return;
-        }
-
-        broadcastMediaState(false);
-      }
-    });
-  }
-
-  const origPlay = HTMLMediaElement.prototype.play;
-  HTMLMediaElement.prototype.play = function (...args) {
-    attachMediaElement(this);
-    const tag = (this.tagName || '').toUpperCase();
-    if (tag === 'AUDIO' || !(nativeGetMuted.call(this) && this.loop)) {
-      activeMedia = this;
-      applySettingsToElement(this);
-    }
-    const res = origPlay.apply(this, args);
-    broadcastMediaState(true);
-    return res;
-  };
-
-  const OrigAudio = window.Audio;
-  if (OrigAudio) {
-    window.Audio = function (...args) {
-      const a = new OrigAudio(...args);
-      attachMediaElement(a);
-      return a;
-    };
-    window.Audio.prototype = OrigAudio.prototype;
-  }
-
-  window.addEventListener('__vkm_exec_cmd', (event) => {
-    const cmd = event.detail || {};
-    if (cmd.type === 'track-hint') {
-      externalTrackHint = { ...externalTrackHint, ...cmd.hint, setAt: performance.now() };
-      broadcastMediaState(true);
-      return;
-    }
-    if (cmd.type === 'visibility') {
-      windowHidden = !!cmd.hidden;
-      if (!windowHidden) broadcastMediaState(true);
-      return;
-    }
-    execCommand(cmd);
-  });
-})();
-
+/* __VKM_MEDIA_HOOK_SPLICE__ */
 }
 
 const webFrame = {
@@ -1394,15 +564,15 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
         <span class="ub-badge" id="ub-badge">ДОСТУПНО ОБНОВЛЕНИЕ</span>
         <button class="ub-close" id="ub-close" title="Скрыть">✕</button>
       </div>
-      <div class="ub-title" id="ub-title">Вышла новая версия VK Музыки</div>
-      <div class="ub-notes" id="ub-notes">Нажмите кнопку ниже — программа сама скачает обновление, установит его и перезапустится.</div>
+      <div class="ub-title" id="ub-title">Установить обновление VK Музыки?</div>
+      <div class="ub-notes" id="ub-notes">Приложение скачает новую версию, установит её и автоматически перезапустится с сохранением входа.</div>
       <div class="ub-prog-wrap hidden" id="ub-prog-wrap">
         <div class="ub-prog-rail"><div class="ub-prog-fill" id="ub-prog-fill"></div></div>
         <span class="ub-prog-txt" id="ub-prog-txt">Подготовка к загрузке...</span>
       </div>
       <div class="ub-actions" id="ub-actions">
-        <button class="ub-btn-main" id="ub-install" type="button">Обновить и перезапустить</button>
-        <button class="ub-btn-later" id="ub-later" type="button">Позже</button>
+        <button class="ub-btn-main" id="ub-install" type="button">Установить и перезапустить</button>
+        <button class="ub-btn-later" id="ub-later" type="button">Отложить</button>
       </div>
     </div>
 
@@ -1635,6 +805,8 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
         retriedNoCors = true;
         incoming.removeAttribute('crossorigin');
         incoming.src = nextUrl;
+      } else {
+        clearCoverToPlaceholder();
       }
     };
     incoming.src = nextUrl;
@@ -2454,11 +1626,12 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
         toast(`У вас установлена актуальная версия (v${u.currentVersion || bridge.appVersion})`);
       } else if (u.status === 'available') {
         els.ubBadge.textContent = `НОВАЯ ВЕРСИЯ v${u.latestVersion}`;
-        els.ubTitle.textContent = u.title || `Доступно обновление VK Музыка v${u.latestVersion}`;
-        els.ubNotes.textContent = u.notes || 'Доступна свежая версия с улучшениями стабильности и интерфейса.';
+        els.ubTitle.textContent = `Установить обновление VK Музыка v${u.latestVersion}?`;
+        els.ubNotes.textContent =
+          u.notes || 'Доступна свежая версия. После установки приложение автоматически перезапустится.';
         els.ubProgWrap.classList.add('hidden');
         els.ubInstall.disabled = false;
-        els.ubInstall.textContent = 'Обновить и перезапустить';
+        els.ubInstall.textContent = 'Установить и перезапустить';
         els.ubLater.classList.remove('hidden');
         els.updBanner.classList.remove('hidden');
       } else if (u.status === 'downloading') {
@@ -2745,11 +1918,23 @@ if (isChallengeUrl(initialHref)) {
   let lastPalette = null;
   let fxActiveFlag = true;
   let userShuffleDesired = false;
+  let playbackOriginSection = '';
+  let sessionPlaybackStarted = false;
+  let coldStartSeed = null;
+  let lastAppliedTrackKey = '';
+  let lastPersistedTrackKey = '';
   let currentTrackInfo = { audioId: '', title: '', artist: '', cover: '', duration: 0 };
   const sessionLikedOverrides = new Map();
   const shufflePlayedIndices = new Set();
 
-  // Находит встроенную верхнюю панель плеера ВК (СТРОГО исключая списки треков, вкладки и общие контейнеры раздела!)
+  function retireColdStartSeed() {
+    if (!sessionPlaybackStarted) {
+      sessionPlaybackStarted = true;
+      coldStartSeed = null;
+    }
+  }
+
+  // Находит встроенную верхнюю панель плеера ВК ТОЛЬКО для нажатия штатных кнопок Shuffle и Лайк (НИКОГДА не используется для угадывания обложек!)
   function findVkInlinePlayerBar() {
     const sections = document.querySelectorAll('#spa_layout_content section');
     for (const sec of sections) {
@@ -2762,20 +1947,49 @@ if (isChallengeUrl(initialHref)) {
     return null;
   }
 
-  // Безопасно синхронизирует нативную кнопку «Перемешать» ВК только при явном атрибуте data-testactive (без риска двойного клика)
+  // Безопасно синхронизирует нативную кнопку «Перемешать» ВК и уведомляет медиа-хук, активна ли нативная очередь Shuffle ВК
   function syncVkInlineShuffleState(desired) {
     userShuffleDesired = !!desired;
-    if (!userShuffleDesired) shufflePlayedIndices.clear();
+    if (!userShuffleDesired) {
+      shufflePlayedIndices.clear();
+      window.dispatchEvent(
+        new CustomEvent('__vkm_exec_cmd', { detail: { type: 'shuffle-sync-state', synced: false } })
+      );
+    }
     const bar = findVkInlinePlayerBar();
-    if (!bar) return false;
+    if (!bar) {
+      window.dispatchEvent(
+        new CustomEvent('__vkm_exec_cmd', { detail: { type: 'shuffle-sync-state', synced: false } })
+      );
+      return false;
+    }
     const shufSvg = bar.querySelector('svg[class*="shuffle_"]');
     const shufBtn = shufSvg && (shufSvg.closest('button') || shufSvg.closest('[role="button"]'));
-    if (!shufBtn || !shufBtn.hasAttribute('data-testactive')) return false;
+    if (!shufBtn) {
+      window.dispatchEvent(
+        new CustomEvent('__vkm_exec_cmd', { detail: { type: 'shuffle-sync-state', synced: false } })
+      );
+      return false;
+    }
 
-    const isVkActive = shufBtn.getAttribute('data-testactive') === 'true';
+    const hasTestAttr = shufBtn.hasAttribute('data-testactive');
+    const hasAriaAttr = shufBtn.hasAttribute('aria-pressed');
+    if (!hasTestAttr && !hasAriaAttr) {
+      window.dispatchEvent(
+        new CustomEvent('__vkm_exec_cmd', { detail: { type: 'shuffle-sync-state', synced: false } })
+      );
+      return false;
+    }
+
+    const isVkActive = hasTestAttr
+      ? shufBtn.getAttribute('data-testactive') === 'true'
+      : shufBtn.getAttribute('aria-pressed') === 'true';
     if (isVkActive !== userShuffleDesired) {
       shufBtn.click();
     }
+    window.dispatchEvent(
+      new CustomEvent('__vkm_exec_cmd', { detail: { type: 'shuffle-sync-state', synced: userShuffleDesired } })
+    );
     return true;
   }
 
@@ -3418,14 +2632,29 @@ if (isChallengeUrl(initialHref)) {
     setTimeout(tryClickMixPlay, 650);
   }
 
-  function performDomTrackFallback(action) {
+  function performDomTrackFallback(action, hasNativeNext = false) {
+    retireColdStartSeed();
+    const curSec = getActiveSection();
+
+    // Если пользователь запустил музыку в одном разделе (например «Моя музыка»), а сейчас просто листает другой раздел («Главная» / «Обзор»),
+    // НИКОГДА не кликаем случайные строки чужого раздела при наличии активной очереди ВК!
+    if (
+      playbackOriginSection &&
+      curSec !== playbackOriginSection &&
+      hasNativeNext &&
+      (action === 'next-with-shuffle' || action === 'auto-shuffle-next' || action === 'next')
+    ) {
+      if (action !== 'auto-shuffle-next') {
+        window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'vk-native-next' } }));
+      }
+      return;
+    }
+
     const liveSpa = document.getElementById('spa_layout_content') || document;
     const rows = Array.from(liveSpa.querySelectorAll('[data-testentitytag="audio"]')).filter(
       (r) => !r.closest('#vkm-dom-mirror')
     );
 
-    // Для Shuffle (и по кнопке Next, и в конце трека, даже после ручного клика на любой другой трек!)
-    // выбираем случайный еще не сыгранный трек напрямую из текущего списка!
     if (action === 'next-with-shuffle' || action === 'auto-shuffle-next') {
       if (rows.length < 2) {
         if (action === 'next-with-shuffle') {
@@ -3466,6 +2695,7 @@ if (isChallengeUrl(initialHref)) {
     }
 
     if (target) {
+      playbackOriginSection = curSec;
       const info = parseAudioRowInfo(target);
       if (info && info.title) {
         currentTrackInfo = info;
@@ -3479,6 +2709,8 @@ if (isChallengeUrl(initialHref)) {
   }
 
   const bootSnapshots = Object.assign({}, (assets && assets.sectionSnapshots) || {});
+  let cachedVkCssText = (assets && typeof assets.cachedVkCss === 'string' && assets.cachedVkCss) || '';
+  let mirrorAdoptedSheet = null;
   const isOfflineShellPage =
     window.location.hostname === 'vkm.localhost' && window.location.pathname.startsWith('/offline-shell');
   let networkOnline = isOfflineShellPage
@@ -3486,13 +2718,19 @@ if (isChallengeUrl(initialHref)) {
     : assets && typeof assets.initialOnline === 'boolean'
     ? assets.initialOnline
     : navigator.onLine !== false;
-  let pendingQueuedAction = null;
+  let pendingQueuedAction = (assets && assets.queuedAction) || null;
   let persistTrackTimer = null;
   let snapshotCaptureTimer = null;
   let pendingMirrorSec = null;
   let activeMirrorSection = '';
   let activeMirrorSnapshot = null;
   let hasCompletedInitialLiveReveal = false;
+  let cssCacheSentInSession = false;
+
+  function setQueuedActionAndPersist(act) {
+    pendingQueuedAction = act || null;
+    ipcRenderer.send('save-queued-action', pendingQueuedAction);
+  }
 
   // Критерий вторичных кнопок/ссылок внутри строки трека, клик по которым НЕ запускает сам трек!
   const NON_PLAY_ROW_TARGET_SELECTOR =
@@ -3539,7 +2777,7 @@ if (isChallengeUrl(initialHref)) {
   function schedulePersistLastTrack() {
     clearTimeout(persistTrackTimer);
     persistTrackTimer = setTimeout(() => {
-      if (!currentTrackInfo.title) return;
+      if (!sessionPlaybackStarted || !currentTrackInfo.title) return;
       const isLiked = computeIsTrackLiked(currentTrackInfo.title, currentTrackInfo.artist, currentTrackInfo.audioId);
       ipcRenderer.send('save-last-track', {
         audioId: currentTrackInfo.audioId || '',
@@ -3553,16 +2791,46 @@ if (isChallengeUrl(initialHref)) {
     }, 320);
   }
 
+  function injectMirrorStylesCspSafe(cssText) {
+    if (!cssText) return;
+    try {
+      if (typeof CSSStyleSheet !== 'undefined' && document.adoptedStyleSheets) {
+        if (!mirrorAdoptedSheet) {
+          mirrorAdoptedSheet = new CSSStyleSheet();
+        }
+        mirrorAdoptedSheet.replaceSync(cssText);
+        if (!document.adoptedStyleSheets.includes(mirrorAdoptedSheet)) {
+          document.adoptedStyleSheets = [...document.adoptedStyleSheets, mirrorAdoptedSheet];
+        }
+        return;
+      }
+    } catch (_) {}
+    let styleEl = document.getElementById('vkm-mirror-css');
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = 'vkm-mirror-css';
+      (document.head || document.documentElement).appendChild(styleEl);
+    }
+    if (styleEl.textContent !== cssText) {
+      styleEl.textContent = cssText;
+    }
+  }
+
   function unmountDomMirrorStage() {
     const mir = document.getElementById('vkm-dom-mirror');
     if (mir) mir.remove();
     const mirCss = document.getElementById('vkm-mirror-css');
     if (mirCss) mirCss.remove();
+    if (mirrorAdoptedSheet && document.adoptedStyleSheets) {
+      try {
+        document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== mirrorAdoptedSheet);
+      } catch (_) {}
+    }
   }
 
   /**
    * 100% пиксельно-идентичное DOM-зеркало раздела (#vkm-dom-mirror внутри <body>):
-   * - Использует ТОТ ЖЕ САМЫЙ HTML и VKUI-классы реальной страницы ВК (0 отличий дизайна!)
+   * - Использует ТОТ ЖЕ САМЫЙ HTML + закэшированный Rust-движком полный VKUI CSS (0 отличий дизайна даже до ответа сети!)
    * - Используется ТОЛЬКО на холодном старте приложения (до гидрации ВК) или в офлайне (НИКОГДА не перекрывает живые вкладки!)
    */
   function mountDomMirrorStage(secKey) {
@@ -3573,6 +2841,20 @@ if (isChallengeUrl(initialHref)) {
       Object.values(bootSnapshots)[0] ||
       null;
     if (!snap || typeof snap.domHtml !== 'string' || snap.domHtml.trim().length === 0) {
+      if (isOfflineShellPage) {
+        ipcRenderer
+          .invoke('get-latest-mirror-bundle')
+          .then((bundle) => {
+            if (bundle && bundle.snapshots) {
+              Object.assign(bootSnapshots, bundle.snapshots);
+              if (bundle.cachedVkCss) cachedVkCssText = bundle.cachedVkCss;
+              if (!contentRevealDone && Object.keys(bootSnapshots).length > 0) {
+                mountDomMirrorStage(secKey);
+              }
+            }
+          })
+          .catch(() => {});
+      }
       return false;
     }
 
@@ -3582,16 +2864,9 @@ if (isChallengeUrl(initialHref)) {
     }
     pendingMirrorSec = null;
 
-    if (snap.inlineCss && (!arePageStylesheetsLoaded() || isOfflineShellPage)) {
-      let styleEl = document.getElementById('vkm-mirror-css');
-      if (!styleEl) {
-        styleEl = document.createElement('style');
-        styleEl.id = 'vkm-mirror-css';
-        (document.head || document.documentElement).appendChild(styleEl);
-      }
-      if (styleEl.textContent !== snap.inlineCss) {
-        styleEl.textContent = snap.inlineCss;
-      }
+    const effectiveCss = cachedVkCssText || snap.inlineCss || '';
+    if (effectiveCss) {
+      injectMirrorStylesCspSafe(effectiveCss);
     }
 
     let mirror = document.getElementById('vkm-dom-mirror');
@@ -3631,7 +2906,7 @@ if (isChallengeUrl(initialHref)) {
               shellController.toast('Плейлист из кэша — для открытия альбома нужно подключение к сети');
             }
           } else if (href) {
-            pendingQueuedAction = { type: 'href', href };
+            setQueuedActionAndPersist({ type: 'href', href });
           }
           return;
         }
@@ -3643,6 +2918,7 @@ if (isChallengeUrl(initialHref)) {
           if (isNonPlayRowInteraction(e.target, row)) return;
           const inf = parseAudioRowInfo(row);
           if (inf && inf.title) {
+            retireColdStartSeed();
             const rImg = row.querySelector('img');
             const thumb = (rImg && (rImg.currentSrc || rImg.src)) || inf.cover || '';
             currentTrackInfo = {
@@ -3653,7 +2929,14 @@ if (isChallengeUrl(initialHref)) {
               coverThumb: thumb.startsWith('data:') ? thumb : '',
               duration: Number(inf.duration) || 0
             };
-            if (thumb) extractColorsFromCover(thumb);
+            if (thumb) {
+              extractColorsFromCover(thumb);
+            } else if (shellController) {
+              lastExtractedCoverUrl = '';
+              lastPalette = NEUTRAL_DEFAULT_PALETTE;
+              shellController.clearCover();
+              shellController.setCoverPalette(NEUTRAL_DEFAULT_PALETTE);
+            }
             const isLiked = computeIsTrackLiked(inf.title, inf.artist, inf.audioId);
             if (shellController) {
               shellController.updateMedia({
@@ -3666,7 +2949,7 @@ if (isChallengeUrl(initialHref)) {
                 isPlaying: false
               });
             }
-            pendingQueuedAction = { type: 'track', track: inf };
+            setQueuedActionAndPersist({ type: 'track', track: inf });
             if (!networkOnline || isOfflineShellPage) {
               if (shellController) {
                 shellController.setNetworkOnlineState(false, false);
@@ -3684,7 +2967,8 @@ if (isChallengeUrl(initialHref)) {
           if (secBox && /Слушать VK Микс/i.test(secBox.textContent || '')) {
             e.preventDefault();
             e.stopPropagation();
-            pendingQueuedAction = { type: 'mix' };
+            retireColdStartSeed();
+            setQueuedActionAndPersist({ type: 'mix' });
             if (!networkOnline || isOfflineShellPage) {
               if (shellController) {
                 shellController.setNetworkOnlineState(false, false);
@@ -3714,12 +2998,16 @@ if (isChallengeUrl(initialHref)) {
   function executePendingQueuedActionOnLiveDom() {
     if (!pendingQueuedAction || isOfflineShellPage || !networkOnline) return;
     const act = pendingQueuedAction;
-    pendingQueuedAction = null;
+    setQueuedActionAndPersist(null);
     if (act.type === 'mix') {
+      retireColdStartSeed();
+      playbackOriginSection = getActiveSection();
       triggerVkMix();
     } else if (act.type === 'href' && act.href) {
       spaNavigate(act.href);
     } else if (act.type === 'track' && act.track) {
+      retireColdStartSeed();
+      playbackOriginSection = getActiveSection();
       const liveSpa = document.getElementById('spa_layout_content') || document;
       const wantId = act.track.audioId || '';
       const wantTitle = (act.track.title || '').toLowerCase().trim();
@@ -3741,6 +3029,19 @@ if (isChallengeUrl(initialHref)) {
         (found.querySelector('[role="button"]') || found).click();
       }
     }
+  }
+
+  function cacheVkStylesheetsViaRust() {
+    if (cssCacheSentInSession || isOfflineShellPage || window.location.hostname === 'vkm.localhost') return;
+    try {
+      const urls = Array.from(document.querySelectorAll('link[rel="stylesheet"][href]'))
+        .map((lnk) => lnk.href)
+        .filter((u) => typeof u === 'string' && u.startsWith('https://'));
+      if (urls.length > 0) {
+        cssCacheSentInSession = true;
+        ipcRenderer.send('cache-vk-stylesheets', urls);
+      }
+    } catch (_) {}
   }
 
   function collectAccessibleVkStyles() {
@@ -3775,6 +3076,7 @@ if (isChallengeUrl(initialHref)) {
     clearTimeout(snapshotCaptureTimer);
     snapshotCaptureTimer = setTimeout(() => {
       try {
+        cacheVkStylesheetsViaRust();
         const spa = document.getElementById('spa_layout_content');
         if (!spa) return;
         const sec = getActiveSection();
@@ -3800,8 +3102,15 @@ if (isChallengeUrl(initialHref)) {
         }
 
         // Убираем временные классы анимаций, чтобы при следующем запуске зеркало стояло монолитно с 0-й мс
-        for (const animEl of Array.from(clone.querySelectorAll('.vkm-smart-added, .vkm-smart-row-enter'))) {
-          animEl.classList.remove('vkm-smart-added', 'vkm-smart-row-enter');
+        for (const animEl of Array.from(
+          clone.querySelectorAll('.vkm-smart-added, .vkm-smart-row-enter, .vkm-smart-section-enter, .vkm-img-loading')
+        )) {
+          animEl.classList.remove(
+            'vkm-smart-added',
+            'vkm-smart-row-enter',
+            'vkm-smart-section-enter',
+            'vkm-img-loading'
+          );
           animEl.style.animationDelay = '';
         }
 
@@ -3864,8 +3173,6 @@ if (isChallengeUrl(initialHref)) {
           }
           return;
         }
-        // Если приложение еще на первой секунде холодного старта до гидрации ВК — показываем зеркало выбранной вкладки.
-        // Если живой интерфейс ВК УЖЕ загружен (hasCompletedInitialLiveReveal === true) — НИКОГДА не перекрываем его кэшем!
         if (!hasCompletedInitialLiveReveal && bootSnapshots[sec]) {
           mountDomMirrorStage(sec);
         }
@@ -3882,9 +3189,12 @@ if (isChallengeUrl(initialHref)) {
         break;
       case 'play-vk-mix':
         if (!networkOnline || isOfflineShellPage) {
+          setQueuedActionAndPersist({ type: 'mix' });
           if (shellController) shellController.setNetworkOnlineState(false, false);
           return;
         }
+        retireColdStartSeed();
+        playbackOriginSection = getActiveSection();
         triggerVkMix();
         break;
       case 'toggle-like':
@@ -3894,6 +3204,9 @@ if (isChallengeUrl(initialHref)) {
         if (shellController) shellController.toggleAllFxFromTray();
         break;
       default:
+        if (cmd.type === 'next' || cmd.type === 'prev' || cmd.type === 'play' || cmd.type === 'toggle-play') {
+          retireColdStartSeed();
+        }
         window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: cmd }));
         break;
     }
@@ -3916,26 +3229,51 @@ if (isChallengeUrl(initialHref)) {
         ipcRenderer.send('set-known-uid', detectedUserId);
       }
 
-      const title = decodeEntities(d.title || currentTrackInfo.title || '');
-      const artist = decodeEntities(d.artist || currentTrackInfo.artist || '');
-      const titleChanged = !!(d.title && currentTrackInfo.title && decodeEntities(d.title) !== currentTrackInfo.title);
-      const audioId = d.audioId || (titleChanged ? '' : currentTrackInfo.audioId) || '';
-      const inlineBarCover = !d.cover ? extractCoverUrlFromNode(findVkInlinePlayerBar()) : '';
-      const cover = d.cover || inlineBarCover || (titleChanged ? '' : currentTrackInfo.cover) || '';
+      if (d.sessionActive || d.isPlaying || d.title) {
+        retireColdStartSeed();
+      }
+
+      // Пока пользователь ничего не включил в текущей сессии — бережно храним витринный coldStartSeed без вмешательства!
+      if (!sessionPlaybackStarted && coldStartSeed) {
+        if (shellController) {
+          shellController.updateMedia({
+            volume: d.volume ?? 0.8,
+            muted: !!d.muted,
+            playbackRate: d.playbackRate ?? 1.0,
+            shuffle: !!d.shuffle,
+            repeat: !!d.repeat
+          });
+        }
+        return;
+      }
+
+      // Строго атомарные данные активного трека (БЕЗ парсинга DOM-секций и БЕЗ возврата обложки прошлого трека из кэша!)
+      const hasIncomingTrack = !!d.title;
+      const title = hasIncomingTrack ? decodeEntities(d.title) : currentTrackInfo.title || '';
+      const artist = hasIncomingTrack ? decodeEntities(d.artist || '') : currentTrackInfo.artist || '';
+      const audioId = hasIncomingTrack ? d.audioId || '' : currentTrackInfo.audioId || '';
+      const cover = hasIncomingTrack ? d.cover || '' : currentTrackInfo.cover || '';
+
+      const trackIdentityKey = title ? `${audioId}|${title.toLowerCase().trim()}|${artist.toLowerCase().trim()}` : '';
+      const trackSwitched = !!(trackIdentityKey && trackIdentityKey !== lastAppliedTrackKey);
+      if (trackIdentityKey) {
+        lastAppliedTrackKey = trackIdentityKey;
+      }
 
       if (title) {
         currentTrackInfo = {
           title,
           artist,
           cover,
-          coverThumb: titleChanged ? '' : currentTrackInfo.coverThumb || '',
+          coverThumb: trackSwitched ? '' : currentTrackInfo.coverThumb || '',
           audioId,
-          duration: d.duration || currentTrackInfo.duration || 0
+          duration: d.duration || (trackSwitched ? 0 : currentTrackInfo.duration) || 0
         };
       }
 
-      if (titleChanged && !cover) {
+      if (title && !cover) {
         lastExtractedCoverUrl = '';
+        lastPalette = NEUTRAL_DEFAULT_PALETTE;
         if (shellController) {
           shellController.clearCover();
           shellController.setCoverPalette(NEUTRAL_DEFAULT_PALETTE);
@@ -3972,9 +3310,12 @@ if (isChallengeUrl(initialHref)) {
         fxEnabled: fxActiveFlag,
         palette: lastPalette
       });
-      if (titleChanged) schedulePersistLastTrack();
+      if (trackIdentityKey && trackIdentityKey !== lastPersistedTrackKey) {
+        lastPersistedTrackKey = trackIdentityKey;
+        schedulePersistLastTrack();
+      }
     } else if (msg.type === 'need-dom-fallback') {
-      performDomTrackFallback(msg.detail?.action);
+      performDomTrackFallback(msg.detail?.action, !!msg.detail?.hasNativeNext);
     } else if (msg.type === 'sync-vk-inline-shuffle') {
       syncVkInlineShuffleState(!!msg.detail?.enabled);
     } else if (msg.type === 'spa-route') {
@@ -3993,17 +3334,19 @@ if (isChallengeUrl(initialHref)) {
     }
     if (!networkOnline && !hasCompletedInitialLiveReveal) {
       mountDomMirrorStage(getActiveSection());
-    } else if (networkOnline && wasOffline && !isOfflineShellPage && !contentRevealDone) {
+    } else if (networkOnline && !isOfflineShellPage && !contentRevealDone) {
       scheduleSafeContentReveal();
     }
   });
 
-  window.addEventListener('offline', () => {
-    networkOnline = false;
-    if (shellController) shellController.setNetworkOnlineState(false, false);
-    if (!hasCompletedInitialLiveReveal) {
-      mountDomMirrorStage(getActiveSection());
+  ipcRenderer.on('vkm:after-update', (_e, payload) => {
+    if (shellController) {
+      const ver = (payload && payload.version) || assets.appVersion || '';
+      shellController.toast(`✓ Приложение успешно обновлено до v${ver}!`);
     }
+  });
+
+  window.addEventListener('offline', () => {
     ipcRenderer.send('vkm:probe-network');
   });
 
@@ -4043,16 +3386,22 @@ if (isChallengeUrl(initialHref)) {
     (e) => {
       const row = e.target && e.target.closest ? e.target.closest('[data-testentitytag="audio"]') : null;
       if (!row || row.closest('#vkm-dom-mirror')) return;
-      // Игнорируем клики по ссылкам на артистов/альбомы и кнопкам (+, ✓, ..., Поделиться), которые НЕ меняют играющий трек!
       if (isNonPlayRowInteraction(e.target, row)) return;
 
       const info = parseAudioRowInfo(row);
       if (info && info.title) {
+        retireColdStartSeed();
+        playbackOriginSection = getActiveSection();
         const rowImg = row.querySelector('img');
         const coverThumb = encodeImgThumbnailDataUrl(rowImg, 64, 0.82);
         currentTrackInfo = { ...info, coverThumb };
+        const trackIdentityKey = `${info.audioId || ''}|${info.title.toLowerCase().trim()}|${(info.artist || '').toLowerCase().trim()}`;
+        lastAppliedTrackKey = trackIdentityKey;
+        lastPersistedTrackKey = trackIdentityKey;
+
         if (!info.cover && shellController) {
           lastExtractedCoverUrl = '';
+          lastPalette = NEUTRAL_DEFAULT_PALETTE;
           shellController.clearCover();
           shellController.setCoverPalette(NEUTRAL_DEFAULT_PALETTE);
         } else if (info.cover) {
@@ -4066,7 +3415,8 @@ if (isChallengeUrl(initialHref)) {
           artist: info.artist,
           cover: info.cover,
           isPlaying: true,
-          isLiked
+          isLiked,
+          palette: lastPalette
         });
         schedulePersistLastTrack();
         if (userShuffleDesired) {
@@ -4077,6 +3427,16 @@ if (isChallengeUrl(initialHref)) {
     },
     true
   );
+
+  // Плавное проявление обложек контента, которого еще нет в кэше (capture-фаза, без скрытия bridged-миниатюр!)
+  const clearImgLoadingClass = (e) => {
+    const t = e && e.target;
+    if (t && t.tagName === 'IMG' && t.classList && t.classList.contains('vkm-img-loading')) {
+      t.classList.remove('vkm-img-loading');
+    }
+  };
+  window.addEventListener('load', clearImgLoadingClass, true);
+  window.addEventListener('error', clearImgLoadingClass, true);
 
   let warmupScheduled = false;
   function eagerWarmupVkImages() {
@@ -4089,16 +3449,25 @@ if (isChallengeUrl(initialHref)) {
         for (const img of imgs) {
           if (img.loading === 'lazy') img.loading = 'eager';
           if (img.decoding !== 'async') img.decoding = 'async';
+          if (
+            hasCompletedInitialLiveReveal &&
+            !img.__vkmFadeTracked &&
+            !img.complete &&
+            !(img.style && img.style.backgroundImage)
+          ) {
+            img.__vkmFadeTracked = true;
+            img.classList.add('vkm-img-loading');
+            if (img.complete) {
+              img.classList.remove('vkm-img-loading');
+            } else {
+              setTimeout(() => img.classList.remove('vkm-img-loading'), 1500);
+            }
+          }
         }
       } catch (_) {}
-    }, 120);
+    }, 90);
   }
 
-  /**
-   * Умная синхронизация кэша и живого DOM:
-   *  1) Подставляет закэшированные миниатюры обложек под любые живые <img>, которые еще докачиваются с CDN (0 белых квадратов!)
-   *  2) Неподвижно оставляет уже знакомые треки и плейлисты, анимируя (.vkm-smart-added) ТОЛЬКО новые треки и изменившиеся плейлисты!
-   */
   function bridgeAndDiffLiveDomAgainstMirror(spa) {
     if (!spa) return;
     const mirror = document.getElementById('vkm-dom-mirror');
@@ -4121,6 +3490,10 @@ if (isChallengeUrl(initialHref)) {
       snap && Array.isArray(snap.trackKeys) && snap.trackKeys.length > 0 ? new Set(snap.trackKeys) : null;
     const prevPlaylists =
       snap && Array.isArray(snap.playlistKeys) && snap.playlistKeys.length > 0 ? new Set(snap.playlistKeys) : null;
+
+    for (const secEl of Array.from(spa.querySelectorAll('section.vkuiInternalGroup'))) {
+      secEl.__vkmSeen = true;
+    }
 
     let addedIdx = 0;
     const liveRows = Array.from(spa.querySelectorAll('[data-testentitytag="audio"]'));
@@ -4183,6 +3556,7 @@ if (isChallengeUrl(initialHref)) {
 
     eagerWarmupVkImages();
     executePendingQueuedActionOnLiveDom();
+    cacheVkStylesheetsViaRust();
     captureAndSaveDomMirror(650);
     setTimeout(() => captureAndSaveDomMirror(300), 2400);
   }
@@ -4193,6 +3567,16 @@ if (isChallengeUrl(initialHref)) {
     for (const img of imgs) {
       if (img.loading === 'lazy') img.loading = 'eager';
       if (!img.complete) return false;
+      if (!img.__vkmDecodePromise && typeof img.decode === 'function') {
+        img.__vkmDecodeReady = false;
+        img.__vkmDecodePromise = img
+          .decode()
+          .catch(() => {})
+          .finally(() => {
+            img.__vkmDecodeReady = true;
+          });
+      }
+      if (img.__vkmDecodePromise && !img.__vkmDecodeReady) return false;
     }
     return true;
   }
@@ -4251,7 +3635,6 @@ if (isChallengeUrl(initialHref)) {
     obs.observe(document.documentElement, { childList: true });
   }
 
-  // Монтируем оболочку плеера И мгновенно (0 мс!) выводим 1:1 закэшированный интерфейс раздела и последний трек с его палитрой!
   function mountMusicShellImmediately() {
     if (!document.documentElement) return;
     document.documentElement.classList.add('vkm-app-mode');
@@ -4270,7 +3653,7 @@ if (isChallengeUrl(initialHref)) {
       document.documentElement.appendChild(host);
 
       shellController = mountCleanShell(sr, ambientCanvas, assets.shellCss || '', {
-        appVersion: assets.appVersion || '2.0.2',
+        appVersion: assets.appVersion || '2.0.3',
         isWin10: !!assets.isWin10,
         onCoverElementLoaded: handleCoverElementLoaded,
         retryConnection: () => ipcRenderer.send('vkm:probe-network'),
@@ -4286,6 +3669,7 @@ if (isChallengeUrl(initialHref)) {
         clearCache: () => {
           Object.keys(bootSnapshots).forEach((k) => delete bootSnapshots[k]);
           localPaletteCache.clear();
+          cachedVkCssText = '';
           activeMirrorSnapshot = null;
           return ipcRenderer.invoke('vkm:clear-cache');
         },
@@ -4296,17 +3680,10 @@ if (isChallengeUrl(initialHref)) {
       });
       window.__vkmDebugPalette = () => (shellController ? shellController.getPaletteSnapshot() : null);
 
-      // 1. Мгновенное восстановление последнего трека и его точных цветов в нижнем плеере за 0 мс!
+      // 1. Изолированная витрина последнего трека (coldStartSeed): НЕ попадает в currentTrackInfo и мгновенно уходит при первом воспроизведении!
       if (assets && assets.lastTrack && assets.lastTrack.title) {
         const lt = assets.lastTrack;
-        currentTrackInfo = {
-          audioId: lt.audioId || '',
-          title: lt.title,
-          artist: lt.artist || '',
-          cover: lt.cover || '',
-          coverThumb: lt.cover && lt.cover.startsWith('data:') ? lt.cover : '',
-          duration: Number(lt.duration) || 0
-        };
+        coldStartSeed = lt;
         if (Array.isArray(lt.palette) && lt.palette.length >= 3) {
           lastPalette = lt.palette;
           shellController.setCoverPalette(lt.palette);
@@ -4322,7 +3699,7 @@ if (isChallengeUrl(initialHref)) {
         });
       }
 
-      // 2. Мгновенный показ 1:1 DOM-зеркала сохраненного раздела еще до ответа сайта ВК (0 смены дизайна!)
+      // 2. Мгновенный показ 1:1 DOM-зеркала сохраненного раздела с закэшированным VKUI CSS (0 смены дизайна!)
       const initSec = getActiveSection();
       shellController.updateRoute(initSec);
       mountDomMirrorStage(initSec);
@@ -4378,13 +3755,24 @@ if (isChallengeUrl(initialHref)) {
 
         const spa = document.getElementById('spa_layout_content');
         if (spa) {
+          let secAnimIdx = 0;
+          for (const secEl of Array.from(spa.querySelectorAll('section.vkuiInternalGroup'))) {
+            if (!secEl.__vkmSeen) {
+              secEl.__vkmSeen = true;
+              if (secAnimIdx < 6) {
+                secEl.classList.add('vkm-smart-section-enter');
+                secEl.style.animationDelay = `${secAnimIdx * 24}ms`;
+                secAnimIdx++;
+              }
+            }
+          }
           let batchAnimIdx = 0;
           for (const row of Array.from(spa.querySelectorAll('[data-testentitytag="audio"]'))) {
             if (!row.__vkmSeen) {
               row.__vkmSeen = true;
-              if (!sectionSwitched && batchAnimIdx < 14) {
+              if (!sectionSwitched && batchAnimIdx < 16) {
                 row.classList.add('vkm-smart-row-enter');
-                row.style.animationDelay = `${batchAnimIdx * 18}ms`;
+                row.style.animationDelay = `${batchAnimIdx * 16}ms`;
                 batchAnimIdx++;
               }
             }
@@ -4397,6 +3785,7 @@ if (isChallengeUrl(initialHref)) {
   });
 
   window.addEventListener('load', () => {
+    cacheVkStylesheetsViaRust();
     const hasMirror = !!(bootSnapshots[getActiveSection()] && bootSnapshots[getActiveSection()].domHtml);
     if (!hasMirror) {
       revealSettledMusicContent();

@@ -318,12 +318,35 @@ html.vkm-mini-active #vkm-ambient-bg {
   }
 }
 
+@keyframes vkmSmartSectionEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .vkm-smart-added {
   animation: vkmSmartAdded 0.38s cubic-bezier(0.22, 1, 0.36, 1) both !important;
 }
 
 .vkm-smart-row-enter {
   animation: vkmSmartRowEnter 0.22s cubic-bezier(0.22, 1, 0.36, 1) both !important;
+}
+
+.vkm-smart-section-enter {
+  animation: vkmSmartSectionEnter 0.24s cubic-bezier(0.22, 1, 0.36, 1) both !important;
+}
+
+#spa_layout_content img {
+  transition: opacity 0.22s ease-out;
+}
+
+img.vkm-img-loading:not([style*="background-image"]) {
+  opacity: 0 !important;
 }
 
 [role="tablist"] a[role="tab"] {

@@ -33,6 +33,7 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 
-# Локальный граф знаний Graphify и правила ИИ-агента
+# Локальный граф знаний Graphify, черновики EGM и правила ИИ-агента
 graphify-out/
 .agents/
+.dev/
