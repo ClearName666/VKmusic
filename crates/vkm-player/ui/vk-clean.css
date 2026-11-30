@@ -159,6 +159,10 @@ iframe[src*="challenge" i] {
   mask-image: linear-gradient(to top, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.85) 38%, rgba(0, 0, 0, 0.25) 74%, rgba(0, 0, 0, 0) 100%) !important;
 }
 
+#vkm-ambient-bg.hidden {
+  display: none !important;
+}
+
 body {
   margin: 0 !important;
   padding-top: var(--vkm-top-offset, 46px) !important;
@@ -217,7 +221,7 @@ html.vkm-mini-active #page_wrap {
   display: none !important;
 }
 
-html.vkm-mini-active #vkm-ambient-bg {
+html.vkm-mini-active #vkm-ambient-bg:not(.hidden) {
   display: block !important;
   top: 0 !important;
   bottom: 0 !important;

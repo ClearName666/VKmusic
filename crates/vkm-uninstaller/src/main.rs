@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use vkm_core::state::{detect_windows_os_profile, UNINSTALL_REG_SUBKEY};
+use vkm_core::state::{detect_windows_os_profile, AUMID_REG_SUBKEY, UNINSTALL_REG_SUBKEY};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -111,6 +111,8 @@ pub fn run_uninstall_engine<F>(
         unsafe {
             let subkey = wide(UNINSTALL_REG_SUBKEY);
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, subkey.as_ptr());
+            let aumid_key = wide(AUMID_REG_SUBKEY);
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, aumid_key.as_ptr());
         }
 
         if let Some(appdata) = env::var_os("APPDATA").map(PathBuf::from) {

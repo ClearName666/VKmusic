@@ -19,7 +19,8 @@
     background: #0a0a0f;
   }
   .glow {
-    position: absolute; inset: 0; pointer-events: none; opacity: 0.24;
+    position: absolute; inset: 0; pointer-events: none; opacity: 0.28;
+    transition: opacity 0.2s ease;
     background: radial-gradient(circle at 20% 15%, var(--g1, #6e41ff) 0%, transparent 65%),
                 radial-gradient(circle at 85% 30%, var(--g2, #ff3291) 0%, transparent 65%);
   }
@@ -31,6 +32,7 @@
     border-radius: 10px; padding: 8px 10px;
   }
   .cov {
+    position: relative;
     width: 42px; height: 42px; border-radius: 8px;
     background: #16161f; overflow: hidden; flex-shrink: 0;
     display: flex; align-items: center; justify-content: center;
@@ -50,11 +52,26 @@
   .cbtn:hover { background: rgba(255, 255, 255, 0.12); color: #fff; }
   .cbtn svg { width: 17px; height: 17px; fill: currentColor; }
   .play {
+    position: relative;
     width: 40px; height: 40px; border-radius: 50%;
     background: #ffffff; color: #000000; border: none;
     display: flex; align-items: center; justify-content: center; cursor: pointer;
   }
   .play svg { width: 19px; height: 19px; fill: currentColor; }
+  .play.loading::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+    border-radius: 50%;
+    border: 2px solid rgba(255, 255, 255, 0.15);
+    border-top-color: #a855f7;
+    border-right-color: #00b9ff;
+    animation: traySpin 0.72s linear infinite;
+    pointer-events: none;
+  }
+  @keyframes traySpin {
+    to { transform: rotate(360deg); }
+  }
 
   .vol-row {
     display: flex; align-items: center; gap: 8px;
@@ -64,6 +81,7 @@
   .vol-row input {
     flex: 1; -webkit-appearance: none; appearance: none; height: 4px;
     background: rgba(255, 255, 255, 0.18); border-radius: 99px; outline: none; cursor: pointer;
+    touch-action: none;
   }
   .vol-row input::-webkit-slider-thumb {
     -webkit-appearance: none; width: 12px; height: 12px; border-radius: 50%; background: #fff;
@@ -90,7 +108,7 @@
 </head>
 <body>
 <div class="card">
-  <div class="glow"></div>
+  <div class="glow" id="glow"></div>
   <div class="track">
     <div class="cov">
       <img id="cov" class="hidden" alt="">
@@ -145,11 +163,37 @@
   const act = (action, value) => {
     if (window.ipc) window.ipc.postMessage(JSON.stringify({ type: 'tray-action', action, value }));
   };
+  let isDraggingTrayVol = false;
+  const volEl = $('vol');
+  const endVolDrag = () => { isDraggingTrayVol = false; };
+  volEl.addEventListener('pointerdown', (e) => {
+    isDraggingTrayVol = true;
+    try { volEl.setPointerCapture(e.pointerId); } catch (_) {}
+  });
+  volEl.addEventListener('pointerup', endVolDrag);
+  volEl.addEventListener('pointercancel', endVolDrag);
+  volEl.addEventListener('lostpointercapture', endVolDrag);
+  volEl.addEventListener('change', endVolDrag);
+  window.addEventListener('blur', endVolDrag);
+  document.addEventListener('visibilitychange', endVolDrag);
+
+  function resetTrayCover() {
+    $('cov').dataset.url = '';
+    $('cov').removeAttribute('src');
+    $('cov').classList.add('hidden');
+    $('ph').classList.remove('hidden');
+  }
+
   window.__vkmTraySync = function (s) {
     if (!s) return;
     $('tit').textContent = s.title || 'VK Музыка';
-    $('art').textContent = s.artist || 'Готов к воспроизведению';
-    if (s.cover && $('cov').dataset.url !== s.cover) {
+    $('art').textContent = s.isBuffering && (!s.artist || s.artist === 'Готов к воспроизведению')
+      ? 'Загрузка аудиопотока...'
+      : (s.artist || 'Готов к воспроизведению');
+
+    if (!s.cover) {
+      resetTrayCover();
+    } else if ($('cov').dataset.url !== s.cover) {
       $('cov').dataset.url = s.cover;
       const pre = new Image();
       const targetUrl = s.cover;
@@ -160,19 +204,26 @@
           $('ph').classList.add('hidden');
         }
       };
+      pre.onerror = () => {
+        if ($('cov').dataset.url === targetUrl) resetTrayCover();
+      };
       pre.src = targetUrl;
     }
+
+    $('b-play').classList.toggle('loading', !!s.isBuffering);
     $('i-pl').classList.toggle('hidden', !!s.isPlaying);
     $('i-pa').classList.toggle('hidden', !s.isPlaying);
     $('b-like').style.color = s.isLiked ? '#f43f5e' : '#d4d4de';
-    if (typeof s.volume === 'number') {
+    if (!isDraggingTrayVol && typeof s.volume === 'number') {
       const pct = Math.round(s.volume * 100);
-      $('vol').value = pct;
+      volEl.value = pct;
       $('vpct').textContent = pct + '%';
     }
     $('m-win-t').textContent = s.windowVisible ? 'Свернуть окно в трей' : 'Открыть окно плеера';
     $('p-mini').textContent = s.isMiniMode ? 'Вкл' : 'Выкл';
     $('p-fx').textContent = s.fxEnabled ? 'Вкл' : 'Выкл';
+    const intensity = Math.max(10, Math.min(100, Number(s.auraIntensity) || 68)) / 100;
+    $('glow').style.opacity = s.fxEnabled === false ? '0' : (intensity * 0.42).toFixed(3);
     if (Array.isArray(s.palette) && s.palette.length >= 2) {
       document.documentElement.style.setProperty('--g1', 'rgb(' + s.palette[0].join(',') + ')');
       document.documentElement.style.setProperty('--g2', 'rgb(' + s.palette[1].join(',') + ')');
@@ -182,7 +233,7 @@
   $('b-play').onclick = () => act('toggle-play');
   $('b-next').onclick = () => act('next');
   $('b-like').onclick = () => act('toggle-like');
-  $('vol').oninput = (e) => {
+  volEl.oninput = (e) => {
     const v = Number(e.target.value);
     $('vpct').textContent = v + '%';
     act('set-volume', v / 100);

@@ -1353,6 +1353,24 @@ svg {
   color: #6b6b78;
 }
 
+.cover-box.loading::after {
+  content: "";
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.16);
+  border-top-color: #a855f7;
+  border-right-color: #00b9ff;
+  animation: vkmSpinRing 0.75s linear infinite;
+  z-index: 4;
+  pointer-events: none;
+}
+
+@keyframes vkmSpinRing {
+  to { transform: rotate(360deg); }
+}
+
 /* Компактный блок названия и лаконичное сердечко строго рядом (не улетает вправо!) */
 .track-info-row {
   display: flex;
@@ -1464,6 +1482,7 @@ svg {
 }
 
 .play-main {
+  position: relative;
   width: 40px;
   height: 40px;
   border-radius: 50%;
@@ -1487,6 +1506,18 @@ svg {
   height: 20px;
 }
 
+.play-main.loading::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  border: 2.2px solid rgba(255, 255, 255, 0.14);
+  border-top-color: #a855f7;
+  border-right-color: #00b9ff;
+  animation: vkmSpinRing 0.72s linear infinite;
+  pointer-events: none;
+}
+
 .seek-row {
   width: 100%;
   max-width: 550px;
@@ -1504,23 +1535,44 @@ svg {
 .t-time.cur { text-align: right; }
 
 .seek-bar {
+  position: relative;
   flex: 1;
-  height: 16px;
+  height: 18px;
   display: flex;
   align-items: center;
   cursor: pointer;
+  touch-action: none;
+  user-select: none;
 }
 
 .seek-rail {
+  position: relative;
   width: 100%;
   height: 4px;
   background: rgba(255, 255, 255, 0.14);
   border-radius: 99px;
   overflow: hidden;
+  transition: height 0.12s ease;
 }
 
-.seek-bar:hover .seek-rail {
+.seek-bar:hover .seek-rail,
+.seek-bar.dragging .seek-rail {
   height: 6px;
+}
+
+.seek-bar.loading .seek-rail::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, rgba(168, 85, 247, 0.75) 45%, rgba(0, 185, 255, 0.85) 55%, transparent 100%);
+  background-size: 200% 100%;
+  animation: vkmSeekShimmer 1.05s linear infinite;
+  pointer-events: none;
+}
+
+@keyframes vkmSeekShimmer {
+  0% { background-position: 150% 0; }
+  100% { background-position: -150% 0; }
 }
 
 .seek-fill {
@@ -1528,6 +1580,50 @@ svg {
   width: 0%;
   background: #ffffff;
   border-radius: 99px;
+}
+
+.seek-thumb {
+  position: absolute;
+  left: var(--seek-pct, 0%);
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 0 10px rgba(168, 85, 247, 0.6), 0 1px 4px rgba(0, 0, 0, 0.75);
+  transform: translate(-50%, -50%) scale(0);
+  opacity: 0;
+  transition: transform 0.12s ease, opacity 0.12s ease;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.seek-bar:hover .seek-thumb,
+.seek-bar.dragging .seek-thumb {
+  transform: translate(-50%, -50%) scale(1);
+  opacity: 1;
+}
+
+.seek-bar.dragging .seek-thumb {
+  transform: translate(-50%, -50%) scale(1.16);
+}
+
+.seek-tooltip {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(14, 14, 22, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 30;
 }
 
 .p-right {
@@ -1777,10 +1873,16 @@ svg {
   gap: 6px;
 }
 
-.shell.mini .wave-canvas {
+.shell.mini .wave-canvas:not(.hidden) {
   display: block !important;
   height: 76px;
-  opacity: 0.85;
+}
+
+.shell.tray-hidden *,
+.shell.tray-hidden *::before,
+.shell.tray-hidden *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
 }
 
 .shell.mini .p-left {

@@ -607,7 +607,7 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
       <canvas class="wave-canvas" id="wave-canvas"></canvas>
 
       <div class="p-left">
-        <div class="cover-box">
+        <div class="cover-box" id="p-cover-box">
           <img id="p-cover-a" alt="" />
           <img id="p-cover-b" alt="" />
           <svg id="p-ph" viewBox="0 0 24 24"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg>
@@ -646,7 +646,11 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
 
         <div class="seek-row">
           <span class="t-time cur" id="t-cur">0:00</span>
-          <div class="seek-bar" id="seek-bar"><div class="seek-rail"><div class="seek-fill" id="seek-fill"></div></div></div>
+          <div class="seek-bar" id="seek-bar">
+            <div class="seek-rail"><div class="seek-fill" id="seek-fill"></div></div>
+            <div class="seek-thumb" id="seek-thumb"></div>
+            <div class="seek-tooltip hidden" id="seek-tip">0:00</div>
+          </div>
           <span class="t-time" id="t-dur">0:00</span>
         </div>
       </div>
@@ -690,6 +694,7 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     auraWrap: $('aura-slider-wrap'),
     waveCanvas: $('wave-canvas'),
     player: $('player'),
+    coverBox: $('p-cover-box'),
     coverA: $('p-cover-a'),
     coverB: $('p-cover-b'),
     ph: $('p-ph'),
@@ -721,12 +726,15 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     likeBtn: $('c-like'),
     heartOut: $('i-heart-out'),
     heartFill: $('i-heart-fill'),
+    cPlay: $('c-play'),
     iPlay: $('i-play'),
     iPause: $('i-pause'),
     tCur: $('t-cur'),
     tDur: $('t-dur'),
     seekBar: $('seek-bar'),
     seekFill: $('seek-fill'),
+    seekThumb: $('seek-thumb'),
+    seekTip: $('seek-tip'),
     speed: $('c-speed'),
     shuf: $('c-shuf'),
     rep: $('c-rep'),
@@ -746,6 +754,13 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
   let targetCoverUrl = '';
   let coverLoadSeq = 0;
   let coverCleanupTimer = null;
+  let lastUiTrackSig = '';
+  let isDraggingSeek = false;
+  let dragSeekRatio = 0;
+  let seekCommitGuardUntil = 0;
+  let seekCommittedTime = 0;
+  let isDraggingVolume = false;
+  let auraSyncTimer = null;
 
   if (els.spVerLabel && bridge.appVersion) {
     els.spVerLabel.textContent = `Версия v${bridge.appVersion}`;
@@ -1013,13 +1028,22 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     }
   }
 
+  function applyVibrancyOpacity() {
+    const norm = Math.max(10, Math.min(100, Number(fx.auraIntensity) || 68)) / 100;
+    if (ambientCanvas) {
+      ambientCanvas.style.opacity = (norm * 0.76).toFixed(3);
+    }
+    if (els.waveCanvas) {
+      els.waveCanvas.style.opacity = (0.10 + norm * 0.90).toFixed(3);
+    }
+  }
+
   function refreshVisualState() {
     els.waveCanvas.classList.toggle('hidden', !fx.audioWaves);
     if (ambientCanvas) {
       ambientCanvas.classList.toggle('hidden', !fx.ambientAura);
-      const alpha = ((Number(fx.auraIntensity) || 68) / 100) * 0.72;
-      ambientCanvas.style.opacity = alpha.toFixed(3);
     }
+    applyVibrancyOpacity();
 
     if (!isBgHidden && (fx.audioWaves || fx.ambientAura)) {
       const c1 = palette[0].map(Math.round);
@@ -1043,9 +1067,9 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     els.swAura.classList.toggle('on', !!fx.ambientAura);
     els.auraRange.value = fx.auraIntensity;
     els.auraVal.textContent = `${fx.auraIntensity}%`;
-    els.auraWrap.style.opacity = fx.ambientAura ? '1' : '0.4';
+    els.auraWrap.style.opacity = fx.ambientAura || fx.audioWaves ? '1' : '0.4';
     refreshVisualState();
-    bridge.syncFxState(!!(fx.audioWaves || fx.ambientAura));
+    bridge.syncFxState(!!(fx.audioWaves || fx.ambientAura), fx.auraIntensity);
   }
 
   function setCoverPalette(colors) {
@@ -1165,18 +1189,38 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     syncSettingsControls();
   });
 
-  // 144 FPS без малейших лагов: во время перетаскивания меняем ТОЛЬКО GPU opacity холста!
+  // 144 FPS без малейших лагов: во время перетаскивания меняем GPU opacity И градиента приложения, И нижних аудио-волн!
   els.auraRange.addEventListener('input', () => {
     const v = Number(els.auraRange.value);
     fx.auraIntensity = v;
     els.auraVal.textContent = `${v}%`;
-    if (ambientCanvas) {
-      ambientCanvas.style.opacity = ((v / 100) * 0.68).toFixed(3);
+    applyVibrancyOpacity();
+    if (!auraSyncTimer) {
+      auraSyncTimer = setTimeout(() => {
+        auraSyncTimer = null;
+        bridge.syncFxState(!!(fx.audioWaves || fx.ambientAura), fx.auraIntensity);
+      }, 80);
     }
   });
   // Запись на диск в localStorage — только один раз при отпускании бегунка
   els.auraRange.addEventListener('change', () => {
     saveVisualSettings(fx);
+    bridge.syncFxState(!!(fx.audioWaves || fx.ambientAura), fx.auraIntensity);
+  });
+
+  // Закрытие поповера настроек по клику вне него (с учетом Shadow DOM composedPath!)
+  window.addEventListener('pointerdown', (e) => {
+    if (els.settingsPop.classList.contains('hidden')) return;
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    const sideSettingsBtn = $('b-settings-side');
+    if (
+      !path.includes(els.settingsPop) &&
+      !path.includes(els.wSettings) &&
+      (!sideSettingsBtn || !path.includes(sideSettingsBtn))
+    ) {
+      els.settingsPop.classList.add('hidden');
+      els.wSettings.classList.remove('active');
+    }
   });
 
   
@@ -1325,12 +1369,102 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     }, 60000);
   });
 
-  els.seekBar.addEventListener('click', (e) => {
+  function setSeekVisualRatio(ratio, previewTime) {
+    const r = Math.max(0, Math.min(1, Number(ratio) || 0));
+    const pct = `${(r * 100).toFixed(3)}%`;
+    els.seekFill.style.width = pct;
+    els.seekBar.style.setProperty('--seek-pct', pct);
+    if (typeof previewTime === 'number' && Number.isFinite(previewTime)) {
+      els.tCur.textContent = fmt(previewTime);
+    }
+  }
+
+  function updateSeekHoverTooltip(clientX) {
+    if (!els.seekTip || curDuration <= 0) return 0;
+    const rect = els.seekBar.getBoundingClientRect();
+    if (!rect.width || rect.width <= 0) return 0;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const px = Math.max(20, Math.min(rect.width - 20, ratio * rect.width));
+    els.seekTip.style.left = `${px}px`;
+    els.seekTip.textContent = fmt(ratio * curDuration);
+    els.seekTip.classList.remove('hidden');
+    return ratio;
+  }
+
+  function abortSeekDrag() {
+    if (!isDraggingSeek) return;
+    isDraggingSeek = false;
+    els.seekBar.classList.remove('dragging');
+    if (els.seekTip) els.seekTip.classList.add('hidden');
+  }
+
+  els.seekBar.addEventListener('pointermove', (e) => {
     if (curDuration <= 0) return;
-    const r = els.seekBar.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-    bridge.cmd({ type: 'seek', time: ratio * curDuration });
+    updateSeekHoverTooltip(e.clientX);
   });
+
+  els.seekBar.addEventListener('pointerleave', () => {
+    if (!isDraggingSeek && els.seekTip) {
+      els.seekTip.classList.add('hidden');
+    }
+  });
+
+  els.seekBar.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || curDuration <= 0) return;
+    e.preventDefault();
+    isDraggingSeek = true;
+    els.seekBar.classList.add('dragging');
+    try {
+      els.seekBar.setPointerCapture(e.pointerId);
+    } catch (_) {}
+    dragSeekRatio = updateSeekHoverTooltip(e.clientX);
+    setSeekVisualRatio(dragSeekRatio, dragSeekRatio * curDuration);
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (!isDraggingSeek || curDuration <= 0) return;
+    dragSeekRatio = updateSeekHoverTooltip(e.clientX);
+    setSeekVisualRatio(dragSeekRatio, dragSeekRatio * curDuration);
+  });
+
+  window.addEventListener('pointerup', (e) => {
+    if (!isDraggingSeek) return;
+    isDraggingSeek = false;
+    els.seekBar.classList.remove('dragging');
+    try {
+      els.seekBar.releasePointerCapture(e.pointerId);
+    } catch (_) {}
+    const rect = els.seekBar.getBoundingClientRect();
+    if (rect.width > 0 && Number.isFinite(e.clientX)) {
+      dragSeekRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    }
+    if (els.seekTip) els.seekTip.classList.add('hidden');
+    if (curDuration > 0) {
+      seekCommittedTime = dragSeekRatio * curDuration;
+      seekCommitGuardUntil = performance.now() + 800;
+      setSeekVisualRatio(dragSeekRatio, seekCommittedTime);
+      bridge.cmd({ type: 'seek', time: seekCommittedTime });
+    }
+  });
+
+  window.addEventListener('pointercancel', abortSeekDrag);
+  els.seekBar.addEventListener('lostpointercapture', abortSeekDrag);
+  window.addEventListener('blur', abortSeekDrag);
+
+  const endVolDrag = () => {
+    isDraggingVolume = false;
+  };
+  els.vSlider.addEventListener('pointerdown', (e) => {
+    isDraggingVolume = true;
+    try {
+      els.vSlider.setPointerCapture(e.pointerId);
+    } catch (_) {}
+  });
+  els.vSlider.addEventListener('pointerup', endVolDrag);
+  els.vSlider.addEventListener('pointercancel', endVolDrag);
+  els.vSlider.addEventListener('lostpointercapture', endVolDrag);
+  els.vSlider.addEventListener('change', endVolDrag);
+  window.addEventListener('blur', endVolDrag);
 
   els.vSlider.addEventListener('input', () => {
     const pct = Number(els.vSlider.value);
@@ -1338,26 +1472,82 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     bridge.cmd({ type: 'set-volume', volume: pct / 100 });
   });
 
+  const applyWheelVolumeStep = (e, showMiniToast) => {
+    e.preventDefault();
+    const curPct = Number(els.vSlider.value) || 0;
+    const step = e.deltaY < 0 ? 4 : -4;
+    const nextPct = Math.max(0, Math.min(100, curPct + step));
+    els.vSlider.value = nextPct;
+    els.vPct.textContent = `${nextPct}%`;
+    bridge.cmd({ type: 'set-volume', volume: nextPct / 100 });
+    if (showMiniToast) {
+      toast(`Громкость: ${nextPct}%`);
+    }
+  };
+
+  const volWrapEl = shadowRoot.querySelector('.vol-wrap');
+  if (volWrapEl) {
+    volWrapEl.addEventListener('wheel', (e) => applyWheelVolumeStep(e, false), { passive: false });
+  }
+  els.player.addEventListener(
+    'wheel',
+    (e) => {
+      if (root.classList.contains('mini')) {
+        applyWheelVolumeStep(e, true);
+      }
+    },
+    { passive: false }
+  );
+
   $('c-mute').addEventListener('click', () => bridge.cmd({ type: 'toggle-mute' }));
+
+  const isTypingTarget = (el) => {
+    if (!el) return false;
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) return true;
+    const role = el.getAttribute && el.getAttribute('role');
+    return role === 'textbox' || role === 'searchbox' || role === 'slider';
+  };
 
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       els.sInput.focus();
       els.sInput.select();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') {
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') {
       e.preventDefault();
       bridge.win('toggle-mini');
-    } else if (e.code === 'Space') {
-      const a1 = document.activeElement;
-      const a2 = shadowRoot.activeElement;
-      const typing =
-        (a1 && (a1.tagName === 'INPUT' || a1.tagName === 'TEXTAREA' || a1.isContentEditable)) ||
-        (a2 && (a2.tagName === 'INPUT' || a2.tagName === 'TEXTAREA'));
-      if (!typing) {
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (isDraggingSeek) {
         e.preventDefault();
-        bridge.cmd({ type: 'toggle-play' });
+        abortSeekDrag();
+        return;
       }
+      if (!els.settingsPop.classList.contains('hidden')) {
+        e.preventDefault();
+        els.settingsPop.classList.add('hidden');
+        els.wSettings.classList.remove('active');
+        return;
+      }
+      return;
+    }
+
+    const typing = isTypingTarget(document.activeElement) || isTypingTarget(shadowRoot.activeElement);
+    if (typing) return;
+
+    if (e.code === 'Space' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      bridge.cmd({ type: 'toggle-play' });
+    } else if (e.key === 'ArrowLeft' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      e.preventDefault();
+      bridge.cmd({ type: 'seek-relative', delta: -5 });
+    } else if (e.key === 'ArrowRight' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      e.preventDefault();
+      bridge.cmd({ type: 'seek-relative', delta: 5 });
     }
   });
 
@@ -1367,6 +1557,12 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     updateMedia(d) {
       if (d.title) {
         const cleanTitle = decodeEntities(d.title);
+        const nextSig = `${cleanTitle.toLowerCase()}|${decodeEntities(d.artist || '').toLowerCase()}`;
+        if (lastUiTrackSig && nextSig !== lastUiTrackSig) {
+          abortSeekDrag();
+          seekCommitGuardUntil = 0;
+        }
+        lastUiTrackSig = nextSig;
         els.title.textContent = cleanTitle;
         els.title.title = cleanTitle;
       }
@@ -1374,9 +1570,16 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
         const cleanArtist = decodeEntities(d.artist);
         els.artist.textContent = cleanArtist;
         els.artist.title = cleanArtist;
+      } else if (d.isBuffering && d.title) {
+        els.artist.textContent = 'Загрузка потока...';
       }
       if (d.cover) {
         smoothSetCover(d.cover);
+      }
+      if (typeof d.isBuffering === 'boolean') {
+        if (els.cPlay) els.cPlay.classList.toggle('loading', d.isBuffering);
+        if (els.coverBox) els.coverBox.classList.toggle('loading', d.isBuffering);
+        els.seekBar.classList.toggle('loading', d.isBuffering);
       }
       if (typeof d.isLiked === 'boolean') {
         setLikedUI(d.isLiked);
@@ -1406,11 +1609,15 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
         els.tDur.textContent = fmt(curDuration);
       }
       if (typeof d.currentTime === 'number') {
-        els.tCur.textContent = fmt(d.currentTime);
-        const pct = curDuration > 0 ? Math.min(100, Math.max(0, (d.currentTime / curDuration) * 100)) : 0;
-        els.seekFill.style.width = `${pct}%`;
+        if (seekCommitGuardUntil > 0 && Math.abs(d.currentTime - seekCommittedTime) < 1.5) {
+          seekCommitGuardUntil = 0;
+        }
+        if (!isDraggingSeek && performance.now() >= seekCommitGuardUntil) {
+          const ratio = curDuration > 0 ? Math.min(1, Math.max(0, d.currentTime / curDuration)) : 0;
+          setSeekVisualRatio(ratio, d.currentTime);
+        }
       }
-      if (typeof d.volume === 'number') {
+      if (!isDraggingVolume && typeof d.volume === 'number') {
         const pct = Math.round(d.volume * 100);
         els.vSlider.value = pct;
         els.vPct.textContent = `${pct}%`;
@@ -1591,6 +1798,7 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     },
     setBackgroundHidden(hidden) {
       isBgHidden = !!hidden;
+      root.classList.toggle('tray-hidden', !!hidden);
       refreshVisualState();
     },
     toggleAllFxFromTray() {
@@ -2605,6 +2813,16 @@ if (isChallengeUrl(initialHref)) {
             return hasPlayOrPauseIcon || (!aria && !txt);
           });
           if (playBtn) {
+            // Если VK Микс УЖЕ играет (кнопка показывает паузу) — НЕ ставим его на паузу повторным кликом!
+            if (playBtn.querySelector('svg[class*="pause_"]')) {
+              window.dispatchEvent(
+                new CustomEvent('__vkm_exec_cmd', { detail: { type: 'enter-vk-mix', pausing: false } })
+              );
+              return true;
+            }
+            window.dispatchEvent(
+              new CustomEvent('__vkm_exec_cmd', { detail: { type: 'enter-vk-mix', pausing: false } })
+            );
             playBtn.click();
             return true;
           }
@@ -2612,12 +2830,13 @@ if (isChallengeUrl(initialHref)) {
         }
       }
 
-      const heroPlaySvg = document.querySelector(
-        '#spa_layout_content svg[class*="vkuiIcon--play_28"], #spa_layout_content svg[class*="vkuiIcon--pause_28"]'
-      );
+      const heroPlaySvg = document.querySelector('#spa_layout_content svg[class*="vkuiIcon--play_28"]');
       if (heroPlaySvg) {
         const b = heroPlaySvg.closest('button');
         if (b && !(b.getAttribute('aria-label') || '').toLowerCase().includes('загрузить')) {
+          window.dispatchEvent(
+            new CustomEvent('__vkm_exec_cmd', { detail: { type: 'enter-vk-mix', pausing: false } })
+          );
           b.click();
           return true;
         }
@@ -2632,12 +2851,44 @@ if (isChallengeUrl(initialHref)) {
     setTimeout(tryClickMixPlay, 650);
   }
 
-  function performDomTrackFallback(action, hasNativeNext = false) {
+  function clickNativeInlineSkipButton(direction) {
+    const bar = findVkInlinePlayerBar();
+    if (!bar) return false;
+    const selector =
+      direction === 'next'
+        ? 'svg[class*="skip_next"], svg[class*="next_"], [aria-label*="Следующ" i], [data-testid*="next" i]'
+        : 'svg[class*="skip_prev"], svg[class*="prev_"], [aria-label*="Предыдущ" i], [data-testid*="prev" i]';
+    const hit = bar.querySelector(selector);
+    const btn = hit && (hit.tagName === 'BUTTON' ? hit : hit.closest('button, [role="button"]'));
+    if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+      btn.click();
+      return true;
+    }
+    return false;
+  }
+
+  function performDomTrackFallback(action, hasNativeNext = false, isVkMix = false) {
     retireColdStartSeed();
     const curSec = getActiveSection();
+    const inMixMode = isVkMix || playbackOriginSection === 'vk-mix';
 
-    // Если пользователь запустил музыку в одном разделе (например «Моя музыка»), а сейчас просто листает другой раздел («Главная» / «Обзор»),
-    // НИКОГДА не кликаем случайные строки чужого раздела при наличии активной очереди ВК!
+    // 1. В первую очередь пробуем нажать штатную кнопку Следующий/Предыдущий в живой полосе плеера ВК (работает для VK Микс и плейлистов!)
+    if (action === 'next' && clickNativeInlineSkipButton('next')) {
+      return;
+    }
+    if (action === 'prev' && clickNativeInlineSkipButton('prev')) {
+      return;
+    }
+
+    // 2. Если играет «Слушать VK Микс» — НИКОГДА не выпрыгиваем из волны в случайные треки на странице!
+    if (inMixMode) {
+      if (action === 'prev') {
+        window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'seek', time: 0 } }));
+      }
+      return;
+    }
+
+    // 3. Если пользователь запустил музыку в одном разделе, а сейчас просто листает другой раздел — не сбиваем активную очередь ВК!
     if (
       playbackOriginSection &&
       curSec !== playbackOriginSection &&
@@ -3194,7 +3445,7 @@ if (isChallengeUrl(initialHref)) {
           return;
         }
         retireColdStartSeed();
-        playbackOriginSection = getActiveSection();
+        playbackOriginSection = 'vk-mix';
         triggerVkMix();
         break;
       case 'toggle-like':
@@ -3212,6 +3463,8 @@ if (isChallengeUrl(initialHref)) {
     }
   }
 
+  let currentAuraIntensity = loadVisualSettings().auraIntensity || 68;
+
   const NEUTRAL_DEFAULT_PALETTE = [
     [110, 65, 255],
     [0, 175, 255],
@@ -3228,8 +3481,11 @@ if (isChallengeUrl(initialHref)) {
         detectedUserId = d.vkUserId;
         ipcRenderer.send('set-known-uid', detectedUserId);
       }
+      if (d.isVkMix) {
+        playbackOriginSection = 'vk-mix';
+      }
 
-      if (d.sessionActive || d.isPlaying || d.title) {
+      if (d.sessionActive || d.isPlaying || d.isBuffering || d.title) {
         retireColdStartSeed();
       }
 
@@ -3247,7 +3503,7 @@ if (isChallengeUrl(initialHref)) {
         return;
       }
 
-      // Строго атомарные данные активного трека (БЕЗ парсинга DOM-секций и БЕЗ возврата обложки прошлого трека из кэша!)
+      // Строго атомарные данные активного трека (обновляются при ЛЮБОМ переключении: кнопки, трей, SMTC, VK Микс, автопереход!)
       const hasIncomingTrack = !!d.title;
       const title = hasIncomingTrack ? decodeEntities(d.title) : currentTrackInfo.title || '';
       const artist = hasIncomingTrack ? decodeEntities(d.artist || '') : currentTrackInfo.artist || '';
@@ -3289,6 +3545,7 @@ if (isChallengeUrl(initialHref)) {
         artist,
         cover,
         isLiked,
+        isBuffering: !!d.isBuffering,
         duration: d.duration || currentTrackInfo.duration || 0,
         currentTime: d.currentTime || 0,
         isPlaying: !!d.isPlaying,
@@ -3305,17 +3562,23 @@ if (isChallengeUrl(initialHref)) {
         artist: merged.artist,
         cover: merged.cover,
         isPlaying: merged.isPlaying,
+        isBuffering: merged.isBuffering,
         isLiked: merged.isLiked,
         volume: merged.volume,
         fxEnabled: fxActiveFlag,
+        auraIntensity: currentAuraIntensity,
         palette: lastPalette
       });
       if (trackIdentityKey && trackIdentityKey !== lastPersistedTrackKey) {
         lastPersistedTrackKey = trackIdentityKey;
         schedulePersistLastTrack();
       }
+    } else if (msg.type === 'media-error') {
+      if (shellController) {
+        shellController.toast('Не удалось загрузить аудиопоток — проверьте сеть или переключите трек');
+      }
     } else if (msg.type === 'need-dom-fallback') {
-      performDomTrackFallback(msg.detail?.action, !!msg.detail?.hasNativeNext);
+      performDomTrackFallback(msg.detail?.action, !!msg.detail?.hasNativeNext, !!msg.detail?.isVkMix);
     } else if (msg.type === 'sync-vk-inline-shuffle') {
       syncVkInlineShuffleState(!!msg.detail?.enabled);
     } else if (msg.type === 'spa-route') {
@@ -3380,13 +3643,78 @@ if (isChallengeUrl(initialHref)) {
     if (shellController) shellController.setBackgroundHidden(!!hidden);
     window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'visibility', hidden: !!hidden } }));
   });
+  ipcRenderer.on('vkm:request-sync', () => {
+    if (!sessionPlaybackStarted && coldStartSeed) {
+      ipcRenderer.send('sync-media-main', {
+        title: coldStartSeed.title || 'VK Музыка',
+        artist: coldStartSeed.artist || 'Готов к воспроизведению',
+        cover: coldStartSeed.cover || '',
+        isPlaying: false,
+        isBuffering: false,
+        isLiked: !!coldStartSeed.isLiked,
+        fxEnabled: fxActiveFlag,
+        auraIntensity: currentAuraIntensity,
+        palette: lastPalette
+      });
+      return;
+    }
+    if (sessionPlaybackStarted) {
+      window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'request-sync' } }));
+    }
+  });
 
   window.addEventListener(
     'click',
     (e) => {
-      const row = e.target && e.target.closest ? e.target.closest('[data-testentitytag="audio"]') : null;
-      if (!row || row.closest('#vkm-dom-mirror')) return;
-      if (isNonPlayRowInteraction(e.target, row)) return;
+      const t = e.target;
+      if (!t || !t.closest || t.closest('#vkm-dom-mirror') || t.closest('#vkm-neon-shell')) return;
+
+      const row = t.closest('[data-testentitytag="audio"]');
+      if (!row) {
+        // Проверяем клик по центральной кнопке «Слушать VK Микс» или кнопке плейлиста/альбома на странице ВК
+        const btn = t.closest('button, [role="button"]');
+        if (btn && btn.closest('#spa_layout_content') && !btn.closest('[role="tablist"]')) {
+          const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+          const txt = (btn.textContent || '').trim().toLowerCase();
+          if (
+            !txt.includes('настроить') &&
+            !aria.includes('загрузить') &&
+            !aria.includes('перенос') &&
+            !aria.includes('создать')
+          ) {
+            let box = btn.parentElement;
+            let isMixHeroClick = false;
+            for (let depth = 0; depth < 4 && box; depth++) {
+              if (box.querySelector && box.querySelector('[data-testentitytag="audio"], [role="tablist"]')) break;
+              if (/Слушать VK Микс/i.test(box.textContent || '')) {
+                isMixHeroClick = true;
+                break;
+              }
+              box = box.parentElement;
+            }
+            if (isMixHeroClick) {
+              const wasAlreadyPlayingMix = !!btn.querySelector('svg[class*="pause_"]');
+              retireColdStartSeed();
+              playbackOriginSection = 'vk-mix';
+              window.dispatchEvent(
+                new CustomEvent('__vkm_exec_cmd', {
+                  detail: { type: 'enter-vk-mix', pausing: wasAlreadyPlayingMix }
+                })
+              );
+            } else if (
+              btn.querySelector('svg[class*="play_"]') ||
+              aria.includes('слушать') ||
+              aria.includes('воспроизв')
+            ) {
+              playbackOriginSection = getActiveSection();
+              window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'exit-vk-mix' } }));
+            }
+          }
+        }
+        return;
+      }
+
+      if (isNonPlayRowInteraction(t, row)) return;
 
       const info = parseAudioRowInfo(row);
       if (info && info.title) {
@@ -3409,13 +3737,17 @@ if (isChallengeUrl(initialHref)) {
         }
         const isLiked = computeIsTrackLiked(info.title, info.artist, info.audioId);
         window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'track-hint', hint: info } }));
-        if (shellController) shellController.updateMedia({ ...info, isLiked, currentTime: 0, isPlaying: true });
+        if (shellController) {
+          shellController.updateMedia({ ...info, isLiked, isBuffering: true, currentTime: 0, isPlaying: true });
+        }
         ipcRenderer.send('sync-media-main', {
           title: info.title,
           artist: info.artist,
           cover: info.cover,
           isPlaying: true,
+          isBuffering: true,
           isLiked,
+          auraIntensity: currentAuraIntensity,
           palette: lastPalette
         });
         schedulePersistLastTrack();
@@ -3653,7 +3985,7 @@ if (isChallengeUrl(initialHref)) {
       document.documentElement.appendChild(host);
 
       shellController = mountCleanShell(sr, ambientCanvas, assets.shellCss || '', {
-        appVersion: assets.appVersion || '2.0.3',
+        appVersion: assets.appVersion || '2.0.4',
         isWin10: !!assets.isWin10,
         onCoverElementLoaded: handleCoverElementLoaded,
         retryConnection: () => ipcRenderer.send('vkm:probe-network'),
@@ -3673,9 +4005,15 @@ if (isChallengeUrl(initialHref)) {
           activeMirrorSnapshot = null;
           return ipcRenderer.invoke('vkm:clear-cache');
         },
-        syncFxState: (enabled) => {
+        syncFxState: (enabled, auraIntensity) => {
           fxActiveFlag = enabled;
-          ipcRenderer.send('sync-media-main', { fxEnabled: enabled });
+          if (typeof auraIntensity === 'number') {
+            currentAuraIntensity = auraIntensity;
+          }
+          ipcRenderer.send('sync-media-main', {
+            fxEnabled: enabled,
+            auraIntensity: currentAuraIntensity
+          });
         }
       });
       window.__vkmDebugPalette = () => (shellController ? shellController.getPaletteSnapshot() : null);

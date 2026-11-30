@@ -32,7 +32,7 @@ use vkm_core::nav_guard::{
 use vkm_core::palette::RgbTriplet;
 use vkm_core::state::{
     create_windows_shortcut, detect_windows_os_profile, AppPaths, AppState, LastTrackSnapshot,
-    WindowBounds, APP_VERSION,
+    WindowBounds, APP_USER_MODEL_ID, APP_VERSION, AUMID_REG_SUBKEY,
 };
 use vkm_core::turbo_cache::TurboCache;
 use vkm_core::updater::{
@@ -43,11 +43,15 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, POINT, RECT,
 };
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
+};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowRect, SetForegroundWindow, ShowWindow,
     SystemParametersInfoW, SPI_GETWORKAREA, SW_RESTORE,
@@ -85,6 +89,10 @@ const SELFTEST_MOCK_VK_HTML: &str = r#"<!DOCTYPE html>
       <div role="tablist">
         <a role="tab" href="?section=general" onclick="event.preventDefault()">Главная</a>
         <a role="tab" href="?section=all" onclick="event.preventDefault()">Моя музыка</a>
+      </div>
+      <div id="mock-vkmix-hero">
+        <span>Слушать VK Микс</span>
+        <button id="mock-vkmix-btn" type="button"><svg class="vkuiIcon--play_28"></svg></button>
       </div>
       <div role="group">
         <button id="btn-upload" aria-label="Загрузить аудиозапись">Upload</button>
@@ -487,9 +495,56 @@ fn cleanup_stale_old_binaries(app_root_dir: &std::path::Path) {
     }
 }
 
+fn register_aumid_for_windows_smtc(paths: &AppPaths) {
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let subkey_w = wide(AUMID_REG_SUBKEY);
+        if RegCreateKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr(), &mut hkey) == 0 && !hkey.is_null() {
+            let set_sz = |name: &str, val: &str| {
+                let n_w = wide(name);
+                let v_w = wide(val);
+                let _ = RegSetValueExW(
+                    hkey,
+                    n_w.as_ptr(),
+                    0,
+                    REG_SZ,
+                    v_w.as_ptr() as *const u8,
+                    (v_w.len() * 2) as u32,
+                );
+            };
+            set_sz("DisplayName", "VK Музыка");
+            let icon_target = if paths.icon_ico_path.exists() {
+                paths.icon_ico_path.clone()
+            } else {
+                env::current_exe().unwrap_or_default()
+            };
+            let icon_str = icon_target.to_string_lossy();
+            if !icon_str.is_empty() {
+                set_sz("IconUri", &icon_str);
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+
+    // Если приложение установлено (или уже есть ярлык в меню «Пуск»), обновляем на нем PKEY_AppUserModel_ID
+    if let (Ok(exe), Some(appdata)) = (env::current_exe(), env::var_os("APPDATA").map(PathBuf::from)) {
+        let start_lnk = appdata
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("VK Музыка.lnk");
+        if paths.is_installed_build || start_lnk.exists() {
+            let work = exe.parent().unwrap_or(exe.as_path());
+            let _ = create_windows_shortcut(&start_lnk, &exe, work, "VK Музыка — Десктопный плеер");
+        }
+    }
+}
+
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = SetCurrentProcessExplicitAppUserModelID(wide(APP_USER_MODEL_ID).as_ptr());
     }
 
     let args: Vec<String> = env::args().skip(1).collect();
@@ -516,6 +571,7 @@ fn main() {
     let paths = AppPaths::resolve(custom_test_dir.clone());
     if !is_self_test {
         cleanup_stale_old_binaries(&paths.app_root_dir);
+        register_aumid_for_windows_smtc(&paths);
     }
     let mut app_state = AppState::load(&paths.state_file);
     let turbo_cache = TurboCache::new(&paths.portable_data_dir, &paths.webview_data_dir);
@@ -856,11 +912,13 @@ fn main() {
             "artist": app_state.last_track.as_ref().map(|t| t.artist.as_str()).unwrap_or("Готов к воспроизведению"),
             "cover": app_state.last_track.as_ref().map(|t| t.cover.as_str()).unwrap_or(""),
             "isPlaying": false,
+            "isBuffering": false,
             "isLiked": app_state.last_track.as_ref().map(|t| t.is_liked).unwrap_or(false),
             "volume": app_state.volume,
             "isMiniMode": false,
             "windowVisible": !is_self_test,
             "fxEnabled": true,
+            "auraIntensity": app_state.fx.vibrancy,
             "palette": app_state.last_track.as_ref().and_then(|t| t.palette).unwrap_or([[138, 56, 255], [0, 185, 255], [255, 42, 138]]),
         }),
     }));
@@ -1283,6 +1341,9 @@ fn main() {
                                     if let Some(vol) = obj.get("volume").and_then(|v| v.as_f64()) {
                                         r.app_state.volume = vol;
                                     }
+                                    if let Some(ai) = obj.get("auraIntensity").and_then(|v| v.as_f64()) {
+                                        r.app_state.fx.vibrancy = (ai.round() as u8).clamp(10, 100);
+                                    }
                                     if let Some(ref tray) = tray_icon_handle {
                                         let t = r.tray_state_json["title"].as_str().unwrap_or("");
                                         let a = r.tray_state_json["artist"].as_str().unwrap_or("");
@@ -1538,7 +1599,15 @@ fn main() {
                 }
 
                 UserEvent::PaletteSynced(colors) => {
-                    rt.borrow_mut().tray_state_json["palette"] = json!(colors);
+                    let mut r = rt.borrow_mut();
+                    r.tray_state_json["palette"] = json!(colors);
+                    if tray_popup_window.is_visible() {
+                        if let Ok(arg) = serde_json::to_string(&r.tray_state_json) {
+                            let _ = tray_webview.evaluate_script(&format!(
+                                "window.__vkmTraySync && window.__vkmTraySync({arg});"
+                            ));
+                        }
+                    }
                 }
 
                 UserEvent::TrayClick(ev) => {
@@ -1562,6 +1631,7 @@ fn main() {
                                 if tray_popup_window.is_visible() {
                                     close_tray_popup(&tray_popup_window, &rt.borrow());
                                 } else {
+                                    emit_to_preload(&main_webview, "vkm:request-sync", &json!(true));
                                     let wa = get_primary_work_area();
                                     let scale: f64 = tray_popup_window.scale_factor();
                                     let pw = (288.0_f64 * scale).round() as i32;
@@ -1762,8 +1832,9 @@ fn close_tray_popup(tray_popup_window: &Window, r: &PlayerRuntime) {
 }
 
 fn enter_tray_mode(main_window: &Window, main_webview: &WebView, r: &mut PlayerRuntime) {
+    // Скрываем нативное окно ОС, НО оставляем дочерний WebView активным внутри скрытого окна,
+    // чтобы React/MediaSession ВК мгновенно обновляли треки и обложки в трее (наши 2D-холсты и CSS засыпают через vkm:visibility -> 0% ЦП/ГП!).
     main_window.set_visible(false);
-    let _ = main_webview.set_visible(false);
     emit_to_preload(main_webview, "vkm:visibility", &json!({ "hidden": true, "traySleep": true }));
     r.tray_state_json["windowVisible"] = json!(false);
     r.app_state.save(&r.paths.state_file);
@@ -1964,15 +2035,46 @@ fn run_e2e_self_test_step(
                         const targetG = palAfterT2 && palAfterT2.target ? palAfterT2.target[0][1] : 0;
                         const targetR = palAfterT2 && palAfterT2.target ? palAfterT2.target[0][0] : 255;
 
-                        // 2. Теперь кликаем на трек БЕЗ обложки (#track-1) — старая обложка НЕ должна зацикливаться!
+                        // 2. Теперь кликаем на трек БЕЗ обложки (#track-1) — старая обложка НЕ должна зацикливаться, и сразу включается индикатор загрузки!
                         document.querySelector('#track-1 [role="button"]').click();
+                        const loadingShownOnSwitch = sr.getElementById('c-play').classList.contains('loading');
                         const coverClearedOnCoverless =
                             !sr.getElementById('p-cover-a').classList.contains('visible') &&
                             !sr.getElementById('p-cover-b').classList.contains('visible');
                         const palAfterCoverless = window.__vkmDebugPalette ? window.__vkmDebugPalette() : null;
                         const resetToNeutralB = palAfterCoverless && palAfterCoverless.target ? palAfterCoverless.target[0][2] : 0;
 
-                        // 3. Проверяем плашку запроса обновления с кнопкой «Установить и перезапустить»
+                        // 3. Проверяем ползунок «Сочность градиента» (#aura-range): обязан менять прозрачность И фона приложения, И нижних аудио-волн!
+                        const auraInp = sr.getElementById('aura-range');
+                        auraInp.value = '20';
+                        auraInp.dispatchEvent(new Event('input', { bubbles: true }));
+                        const ambOp20 = parseFloat(document.getElementById('vkm-ambient-bg').style.opacity || '0');
+                        const waveOp20 = parseFloat(sr.getElementById('wave-canvas').style.opacity || '0');
+                        auraInp.value = '100';
+                        auraInp.dispatchEvent(new Event('input', { bubbles: true }));
+                        const ambOp100 = parseFloat(document.getElementById('vkm-ambient-bg').style.opacity || '0');
+                        const waveOp100 = parseFloat(sr.getElementById('wave-canvas').style.opacity || '0');
+                        const vibrancyAffectsBoth = ambOp100 > ambOp20 + 0.3 && waveOp100 > waveOp20 + 0.4;
+
+                        // 4. Подготавливаем <audio> для проверки перетаскивания таймлайна, снятия спиннера на playing и переключения VK Микс / трея БЕЗ клика по строке!
+                        window.__selftestAudio = a;
+                        Object.defineProperty(a, 'duration', { value: 200, configurable: true });
+                        a.currentTime = 12;
+                        a.dispatchEvent(new Event('loadedmetadata'));
+                        a.dispatchEvent(new Event('playing'));
+
+                        // Имитируем запуск «Слушать VK Микс» и смену трека кнопкой «Вперёд» (мутация верхней полосы ВК без клика по списку треков!)
+                        let rowClicksDuringMixNext = 0;
+                        document.getElementById('track-1').addEventListener('click', () => { rowClicksDuringMixNext++; });
+                        document.getElementById('track-2').addEventListener('click', () => { rowClicksDuringMixNext++; });
+                        window.__getMixRowClicks = () => rowClicksDuringMixNext;
+                        document.getElementById('mock-vkmix-btn').click();
+                        window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'next' } }));
+                        const inlineSpan = document.querySelector('#dup-top-player span');
+                        if (inlineSpan) inlineSpan.textContent = 'VK Mix Wave Track';
+                        a.dispatchEvent(new Event('playing'));
+
+                        // 5. Проверяем плашку запроса обновления с кнопкой «Установить и перезапустить»
                         const updPromptVisible = !sr.getElementById('update-banner').classList.contains('hidden');
                         const updBtnText = sr.getElementById('ub-install').textContent;
 
@@ -1988,6 +2090,8 @@ fn run_e2e_self_test_step(
                             mirrorUnmounted,
                             stayedSettled,
                             titleAfterLoadstart,
+                            loadingShownOnSwitch,
+                            vibrancyAffectsBoth,
                             coverClearedOnCoverless,
                             resetToNeutralB,
                             updPromptVisible,
@@ -2012,6 +2116,8 @@ fn run_e2e_self_test_step(
                             || v["mirrorUnmounted"] != json!(true)
                             || v["stayedSettled"] != json!(true)
                             || v["titleAfterLoadstart"] != json!("Track Two")
+                            || v["loadingShownOnSwitch"] != json!(true)
+                            || v["vibrancyAffectsBoth"] != json!(true)
                             || v["coverClearedOnCoverless"] != json!(true)
                             || v["resetToNeutralB"] != json!(255)
                             || v["updPromptVisible"] != json!(true)
@@ -2035,10 +2141,102 @@ fn run_e2e_self_test_step(
                             let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Volume hook failed: {gain}"))));
                             return;
                         }
-                        let _ = p.send_event(UserEvent::RunSelfTestStep(5));
+                        let p2 = p.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(160));
+                            let _ = p2.send_event(UserEvent::RunSelfTestStep(10));
+                        });
                     },
                 )
                 .unwrap();
+        }
+        10 => {
+            // Тест 10 (v2.0.4):
+            //  - Подтверждаем, что смена трека в VK Микс / через кнопки Вперёд-Назад обновила название И в плеере, И в Rust tray_state_json БЕЗ клика по строке!
+            //  - Подтверждаем, что спиннер загрузки снялся после playing
+            //  - Проверяем ведение ползунка таймлайна мышкой (pointerdown -> pointermove -> pointerup)
+            //  - Проверяем in-place мутацию MediaMetadata.prototype.title (как делает SMTC/плеер ВК)
+            let tray_title_after_mix = rt.tray_state_json["title"].as_str().unwrap_or("").to_string();
+            if tray_title_after_mix != "VK Mix Wave Track" {
+                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
+                    "Tray title did not sync on non-row VK Mix switch: got '{tray_title_after_mix}'"
+                ))));
+                return;
+            }
+            let p = proxy.clone();
+            main_webview
+                .evaluate_script_with_callback(
+                    r#"
+                    (() => {
+                        const sr = document.getElementById('vkm-neon-shell').shadowRoot;
+                        const uiTitle = sr.getElementById('p-title').textContent;
+                        const loadingCleared = !sr.getElementById('c-play').classList.contains('loading');
+                        const mixRowClicks = window.__getMixRowClicks ? window.__getMixRowClicks() : 99;
+
+                        // Перетаскиваем ползунок таймлайна с 10% до 50% длительности (200 сек -> 100 сек = 1:40)
+                        const bar = sr.getElementById('seek-bar');
+                        const rect = bar.getBoundingClientRect();
+                        const xStart = rect.left + rect.width * 0.10;
+                        const xMid = rect.left + rect.width * 0.50;
+                        const yMid = rect.top + rect.height * 0.50;
+                        bar.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1, clientX: xStart, clientY: yMid }));
+                        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, button: 0, pointerId: 1, clientX: xMid, clientY: yMid }));
+                        const draggingClassActive = bar.classList.contains('dragging');
+                        const timeDuringDrag = sr.getElementById('t-cur').textContent;
+                        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 1, clientX: xMid, clientY: yMid }));
+                        const audioSeekedTo = window.__selftestAudio ? window.__selftestAudio.currentTime : -1;
+
+                        // Теперь имитируем in-place мутацию свойств MediaMetadata (без пересоздания объекта!)
+                        const md = new MediaMetadata({ title: 'Initial MD', artist: 'Artist A', artwork: [] });
+                        navigator.mediaSession.metadata = md;
+                        md.title = 'InPlace Switched Song';
+                        md.artist = 'SMTC Artist';
+
+                        return JSON.stringify({
+                            uiTitle,
+                            loadingCleared,
+                            mixRowClicks,
+                            draggingClassActive,
+                            timeDuringDrag,
+                            audioSeekedTo
+                        });
+                    })()
+                    "#,
+                    move |res| {
+                        let unq: String = serde_json::from_str(&res).unwrap_or(res);
+                        let Ok(v) = serde_json::from_str::<Value>(&unq) else {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 10 JSON: {unq}"))));
+                            return;
+                        };
+                        let seeked_t = v["audioSeekedTo"].as_f64().unwrap_or(-1.0);
+                        if v["uiTitle"] != json!("VK Mix Wave Track")
+                            || v["loadingCleared"] != json!(true)
+                            || v["mixRowClicks"] != json!(0)
+                            || v["draggingClassActive"] != json!(true)
+                            || v["timeDuringDrag"] != json!("1:40")
+                            || (seeked_t - 100.0).abs() > 2.5
+                        {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 10 v2.0.4 check failed: {v}"))));
+                            return;
+                        }
+                        let p2 = p.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(120));
+                            let _ = p2.send_event(UserEvent::RunSelfTestStep(11));
+                        });
+                    },
+                )
+                .unwrap();
+        }
+        11 => {
+            let tray_title_inplace = rt.tray_state_json["title"].as_str().unwrap_or("").to_string();
+            if tray_title_inplace != "InPlace Switched Song" {
+                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
+                    "In-place MediaMetadata mutation did not sync to tray: got '{tray_title_inplace}'"
+                ))));
+                return;
+            }
+            let _ = proxy.send_event(UserEvent::RunSelfTestStep(5));
         }
         5 => {
             // Тест 5: Внутренняя модальная плашка «Подтвердите, что вы не робот» строго внутри интерфейса плеера (без вылета из аккаунта!)
