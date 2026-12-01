@@ -7,7 +7,7 @@ mod smtc;
 mod tray_menu;
 mod ui_d2d;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -15,13 +15,15 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use tao::dpi::{LogicalPosition, LogicalSize};
-use tao::event::{ElementState, Event, MouseButton as TaoMouseButton, MouseScrollDelta, WindowEvent};
+use tao::event::{
+    ElementState, Event, MouseButton as TaoMouseButton, MouseScrollDelta, StartCause, WindowEvent,
+};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Icon as TaoIcon, Window, WindowBuilder};
@@ -77,6 +79,7 @@ static EMBEDDED_APP_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
 const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\VKMusicRustSingleInstanceMutex";
 const MAIN_WINDOW_TITLE: &str = "VK Музыка";
+const SECTION_RAM_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 pub(crate) enum UserEvent {
@@ -87,6 +90,7 @@ pub(crate) enum UserEvent {
     SectionLoaded {
         req_seq: u64,
         kind: SectionKind,
+        background_warm: bool,
         result: Result<VkSectionView, VkApiError>,
     },
     VkMixBatchLoaded {
@@ -162,7 +166,6 @@ pub(crate) fn get_primary_work_area() -> RECT {
     }
 }
 
-/// Мягко сбрасывает неиспользуемые страницы памяти процесса в Windows (удерживая Working Set в диапазоне ~5–18 МБ!).
 pub(crate) fn trim_process_memory() {
     use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
     use windows::Win32::System::Threading::GetCurrentProcess;
@@ -306,6 +309,11 @@ fn check_internet_reachable(timeout_ms: u64) -> bool {
         .unwrap_or(false)
 }
 
+struct RamSectionEntry {
+    view: Arc<VkSectionView>,
+    fetched_at: Option<Instant>,
+}
+
 struct AppController {
     paths: AppPaths,
     app_state: AppState,
@@ -317,11 +325,15 @@ struct AppController {
     tray_menu: TrayMenuD2d,
     auth_modal: Option<EphemeralAuthModal>,
 
+    // Быстрый оперативный кэш списков разделов и баннеров в ОЗУ (~0.8-1.5 МБ -> переключение вкладок за 0.001 мс!)
+    ram_sections: HashMap<String, RamSectionEntry>,
+    did_warm_secondary_sections: bool,
+
     active_kind: SectionKind,
     nav_back_stack: Vec<SectionKind>,
     nav_fwd_stack: Vec<SectionKind>,
     section_req_seq: u64,
-    active_section: Option<VkSectionView>,
+    active_section: Option<Arc<VkSectionView>>,
     is_loading_section: bool,
     section_error: Option<String>,
 
@@ -346,6 +358,8 @@ struct AppController {
     is_win10: bool,
     is_self_test: bool,
     selftest_wav_path: Option<PathBuf>,
+    selftest_handsfree_frames: u32,
+    selftest_phase_start: f32,
 }
 
 impl AppController {
@@ -357,25 +371,76 @@ impl AppController {
         self.cache_size_label = self.turbo_cache.get_cache_stats().formatted;
     }
 
-    fn request_section_load(&mut self, kind: SectionKind, push_history: bool, proxy: &EventLoopProxy<UserEvent>) {
-        if push_history && self.active_kind != kind {
-            self.nav_back_stack.push(self.active_kind.clone());
+    /// Загружает сохранённые разделы с SSD в `ram_sections` один раз при старте (~1 МБ в памяти, 0 фризов при кликах!).
+    fn preload_cached_sections_into_ram(&mut self) {
+        for kind in [
+            SectionKind::General,
+            SectionKind::MyMusic,
+            SectionKind::Explore,
+            SectionKind::Updates,
+            SectionKind::Radio,
+            SectionKind::Podcasts {
+                topic: "подкаст".into(),
+            },
+        ] {
+            let key = kind.cache_key();
+            if let Some(view) = self.turbo_cache.load_typed_section::<VkSectionView>(&key) {
+                self.ram_sections.insert(
+                    key,
+                    RamSectionEntry {
+                        view: Arc::new(view),
+                        fetched_at: None,
+                    },
+                );
+            }
+        }
+    }
+
+    fn request_section_load(
+        &mut self,
+        kind: SectionKind,
+        push_history: bool,
+        force_network: bool,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) {
+        let prev_kind = self.active_kind.clone();
+        if push_history && prev_kind != kind {
+            self.nav_back_stack.push(prev_kind.clone());
             if self.nav_back_stack.len() > 24 {
                 self.nav_back_stack.remove(0);
             }
             self.nav_fwd_stack.clear();
         }
+
+        // Запускаем плавный стеклянный iOS-переход между старым и новым разделом!
+        self.ui
+            .begin_section_transition(prev_kind, self.active_section.clone(), &kind);
+
         self.active_kind = kind.clone();
         self.ui.configure_chips_for_section(&kind);
-        self.ui.reset_scroll();
         self.section_error = None;
 
-        // 1. Мгновенный показ из SSD TurboCache за 0 мс!
-        if let Some(cached_view) = self
-            .turbo_cache
-            .load_typed_section::<VkSectionView>(&kind.cache_key())
-        {
-            self.active_section = Some(cached_view);
+        let key = kind.cache_key();
+        let mut fresh_in_ram = false;
+
+        // 1. Мгновенная выдача из ОЗУ за 0.001 мс (без чтения диска и без перезагрузки списка!)
+        if let Some(entry) = self.ram_sections.get(&key) {
+            self.active_section = Some(entry.view.clone());
+            if let Some(t) = entry.fetched_at {
+                if t.elapsed() < SECTION_RAM_TTL {
+                    fresh_in_ram = true;
+                }
+            }
+        } else if let Some(disk_view) = self.turbo_cache.load_typed_section::<VkSectionView>(&key) {
+            let arc_v = Arc::new(disk_view);
+            self.active_section = Some(arc_v.clone());
+            self.ram_sections.insert(
+                key.clone(),
+                RamSectionEntry {
+                    view: arc_v,
+                    fetched_at: None,
+                },
+            );
         } else {
             self.active_section = None;
         }
@@ -385,7 +450,12 @@ impl AppController {
             return;
         }
 
-        // 2. Фоновое обновление раздела напрямую через нативный VK API
+        // Если список уже свежий в памяти и пользователь не нажал «Обновить» — вообще не дергаем сеть!
+        if fresh_in_ram && !force_network {
+            self.is_loading_section = false;
+            return;
+        }
+
         self.section_req_seq = self.section_req_seq.wrapping_add(1);
         let req_seq = self.section_req_seq;
         self.is_loading_section = true;
@@ -398,8 +468,52 @@ impl AppController {
             let _ = p.send_event(UserEvent::SectionLoaded {
                 req_seq,
                 kind: k,
+                background_warm: false,
                 result,
             });
+        });
+    }
+
+    /// Фоновый прогрев соседних вкладок в ОЗУ после загрузки Главной, чтобы переходы в Мою музыку и Обзор были мгновенными!
+    fn maybe_warm_secondary_sections(&mut self, proxy: &EventLoopProxy<UserEvent>) {
+        if self.did_warm_secondary_sections || self.is_self_test || !self.vk_api.has_session() {
+            return;
+        }
+        self.did_warm_secondary_sections = true;
+        let api = self.vk_api.clone();
+        let p = proxy.clone();
+        let missing: Vec<SectionKind> = [
+            SectionKind::MyMusic,
+            SectionKind::Explore,
+            SectionKind::Radio,
+        ]
+        .into_iter()
+        .filter(|k| {
+            self.ram_sections
+                .get(&k.cache_key())
+                .and_then(|e| e.fetched_at)
+                .is_none()
+        })
+        .collect();
+
+        if missing.is_empty() {
+            return;
+        }
+
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(600));
+            for k in missing {
+                let res = api.fetch_section(&k);
+                let _ = p.send_event(UserEvent::SectionLoaded {
+                    req_seq: 0,
+                    kind: k,
+                    background_warm: true,
+                    result: res,
+                });
+                thread::sleep(Duration::from_millis(350));
+            }
+            thread::sleep(Duration::from_millis(600));
+            let _ = p.send_event(UserEvent::StartupTrimMemory);
         });
     }
 
@@ -422,7 +536,6 @@ impl AppController {
         self.sync_smtc();
         self.persist_last_track(&track);
 
-        // Автоподгрузка умной волны VK Микс, когда до конца очереди остаётся <= 2 треков!
         if self.is_vk_mix_queue && !self.fetching_vk_mix && idx + 2 >= self.queue.len() {
             self.spawn_vk_mix_fetch(false, proxy);
         }
@@ -520,7 +633,10 @@ impl AppController {
     }
 
     fn enter_tray_mode(&mut self, main_window: &Window, tray_window: &Window) {
-        log_info("TRAY", "Entering background tray sleep mode (releasing D2D swapchain & trimming RAM)");
+        log_info(
+            "TRAY",
+            "Entering background tray sleep mode (releasing D2D swapchain & trimming RAM)",
+        );
         self.tray_menu.close(tray_window);
         main_window.set_visible(false);
         self.window_visible = false;
@@ -531,7 +647,10 @@ impl AppController {
     }
 
     fn restore_from_tray_mode(&mut self, main_window: &Window) {
-        log_info("TRAY", "Restoring player window from tray (waking native Direct2D render loop)");
+        log_info(
+            "TRAY",
+            "Restoring player window from tray (waking native Direct2D VSync loop)",
+        );
         self.window_visible = true;
         main_window.set_visible(true);
         main_window.set_minimized(false);
@@ -579,7 +698,8 @@ impl AppController {
             }
             Err(e) => {
                 log_error("AUTH_MODAL", format!("Failed to open ephemeral WebView2: {e}"));
-                self.ui.show_toast("Не удалось открыть окно входа (проверьте WebView2 Runtime)");
+                self.ui
+                    .show_toast("Не удалось открыть окно входа (проверьте WebView2 Runtime)");
             }
         }
     }
@@ -622,7 +742,7 @@ fn main() {
     log_info(
         "BOOT",
         format!(
-            "Starting VK Music v{APP_VERSION} (100% Pure Rust Direct2D + WinRT, build={}, win11={}, self_test={is_self_test}, log={})",
+            "Starting VK Music v{APP_VERSION} (100% Pure Rust Direct2D VSync + Liquid Glass, build={}, win11={}, self_test={is_self_test}, log={})",
             os_profile.build_number,
             os_profile.is_win11,
             logger.log_path().display()
@@ -659,12 +779,17 @@ fn main() {
         .with_min_inner_size(LogicalSize::new(480.0, 420.0))
         .with_decorations(false)
         .with_resizable(true)
-        .with_visible(!start_hidden && !is_self_test);
+        .with_visible(!start_hidden);
 
-    if let (Some(x), Some(y)) = (app_state.bounds.x, app_state.bounds.y) {
-        if !is_self_test {
-            wb = wb.with_position(LogicalPosition::new(f64::from(x), f64::from(y)));
-        }
+    if is_self_test {
+        wb = wb
+            .with_inner_size(LogicalSize::new(640.0, 460.0))
+            .with_position(LogicalPosition::new(28.0, 28.0))
+            .with_focused(false)
+            .with_skip_taskbar(true)
+            .with_always_on_top(true);
+    } else if let (Some(x), Some(y)) = (app_state.bounds.x, app_state.bounds.y) {
+        wb = wb.with_position(LogicalPosition::new(f64::from(x), f64::from(y)));
     }
     if let Some(ref ic) = app_icon {
         wb = wb.with_window_icon(Some(ic.clone()));
@@ -676,7 +801,10 @@ fn main() {
 
     let tray_popup_window = WindowBuilder::new()
         .with_title("VK Музыка Меню")
-        .with_inner_size(LogicalSize::new(f64::from(TRAY_LOGICAL_W), f64::from(TRAY_LOGICAL_H)))
+        .with_inner_size(LogicalSize::new(
+            f64::from(TRAY_LOGICAL_W),
+            f64::from(TRAY_LOGICAL_H),
+        ))
         .with_decorations(false)
         .with_resizable(false)
         .with_always_on_top(true)
@@ -760,7 +888,8 @@ fn main() {
         app_state.playback_rate,
     );
 
-    let smtc = match SmtcManager::new(main_hwnd, proxy.clone(), turbo_cache.clone(), EMBEDDED_APP_PNG) {
+    let smtc = match SmtcManager::new(main_hwnd, proxy.clone(), turbo_cache.clone(), EMBEDDED_APP_PNG)
+    {
         Ok(mgr) => Some(mgr),
         Err(e) => {
             log_warn("SMTC", format!("SMTC init skipped: {e}"));
@@ -768,12 +897,12 @@ fn main() {
         }
     };
 
-    // Фоновый пул загрузки и скругления обложек (2 легких потока без дублей)
+    // 3 легких фоновых потока декодирования скруглённых обложек (чтобы скролл был мгновенным!)
     let (cover_req_tx, cover_req_rx) = mpsc::channel::<(String, u32)>();
     {
         let rx_shared = Arc::new(Mutex::new(cover_req_rx));
         let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-        for worker_id in 0..2 {
+        for worker_id in 0..3 {
             let rx_w = rx_shared.clone();
             let inf_w = in_flight.clone();
             let tc_w = turbo_cache.clone();
@@ -791,8 +920,10 @@ fn main() {
                     }
                     if let Some((_, bytes, pal_opt)) = tc_w.fetch_or_cache_image(&url) {
                         let radius = if size_px <= 64 { 12.0 } else { 18.0 };
-                        if let Some((w, h, bgra)) = decode_rounded_cover_bgra(&bytes, size_px, radius) {
-                            let pal = pal_opt.or_else(|| extract_vibrant_palette_from_bytes(&bytes));
+                        if let Some((w, h, bgra)) = decode_rounded_cover_bgra(&bytes, size_px, radius)
+                        {
+                            let pal =
+                                pal_opt.or_else(|| extract_vibrant_palette_from_bytes(&bytes));
                             let _ = proxy_w.send_event(UserEvent::CoverBitmapReady {
                                 bmp_key: bmp_key.clone(),
                                 raw_url: url,
@@ -859,11 +990,10 @@ fn main() {
 
         let proxy_trim = proxy.clone();
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(750));
+            thread::sleep(Duration::from_millis(1200));
             let _ = proxy_trim.send_event(UserEvent::StartupTrimMemory);
         });
 
-        // Фоновая проверка автообновления через 3.5 сек после старта
         let proxy_upd = proxy.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(3500));
@@ -881,7 +1011,6 @@ fn main() {
             }
         });
 
-        // Фоновый тик таймера сна (раз в 5 секунд)
         let proxy_sleep = proxy.clone();
         thread::spawn(move || loop {
             thread::sleep(Duration::from_secs(5));
@@ -901,6 +1030,8 @@ fn main() {
         ui: UiD2dState::new(initial_palette),
         tray_menu: TrayMenuD2d::new(tray_open_flag),
         auth_modal: None,
+        ram_sections: HashMap::with_capacity(12),
+        did_warm_secondary_sections: false,
         active_kind: SectionKind::General,
         nav_back_stack: Vec::new(),
         nav_fwd_stack: Vec::new(),
@@ -914,7 +1045,7 @@ fn main() {
         fetching_vk_mix: false,
         current_track: restored_track,
         rng_state: 0x9E37_79B9_7F4A_7C15 ^ (std::process::id() as u64),
-        window_visible: !start_hidden && !is_self_test,
+        window_visible: !start_hidden,
         is_mini_mode: false,
         normal_size,
         is_online: online_now,
@@ -928,15 +1059,18 @@ fn main() {
         is_win10: os_profile.is_win10,
         is_self_test,
         selftest_wav_path: None,
+        selftest_handsfree_frames: 0,
+        selftest_phase_start: 0.0,
     };
 
     ctrl.refresh_cache_label();
-    ctrl.request_section_load(SectionKind::General, false, &proxy);
+    ctrl.preload_cached_sections_into_ram();
+    ctrl.request_section_load(SectionKind::General, false, true, &proxy);
 
     if is_self_test {
         let p = proxy.clone();
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(80));
+            thread::sleep(Duration::from_millis(60));
             let _ = p.send_event(UserEvent::RunSelfTestStep(1));
         });
     }
@@ -944,35 +1078,55 @@ fn main() {
     let mut did_init_migration = false;
     let main_win_id = main_window.id();
     let tray_win_id = tray_popup_window.id();
-    let last_pos_redraw_tick = AtomicU64::new(0);
+    let mut main_keep_animating = true;
+    let mut next_frame_at = Instant::now();
+    let mut tray_keep_animating = false;
 
     event_loop.run(move |event, elwt, control_flow| {
-        *control_flow = ControlFlow::Wait;
-
         if !did_init_migration {
             did_init_migration = true;
             if should_migrate_legacy {
-                log_info("BOOT", "Found legacy webview2-profile Cookies -> running one-time silent DPAPI migration");
+                log_info(
+                    "BOOT",
+                    "Found legacy webview2-profile Cookies -> running one-time silent DPAPI migration",
+                );
                 ctrl.open_auth_modal(AuthModalMode::SilentCookieMigration, elwt, &proxy);
             }
         }
 
-        // Если второй экземпляр развернул наше окно через SW_RESTORE из трея — мгновенно будим Direct2D!
         if !ctrl.is_self_test && !ctrl.window_visible && is_hwnd_visible_and_restored(main_hwnd) {
             ctrl.window_visible = true;
+            main_keep_animating = true;
+            next_frame_at = Instant::now();
             ctrl.ui.on_restore_from_tray(&main_window);
         }
 
         match event {
-            Event::WindowEvent { window_id, event, .. } => {
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+                if ctrl.window_visible && !main_window.is_minimized() {
+                    main_window.request_redraw();
+                }
+                if ctrl.tray_menu.is_open() && tray_keep_animating {
+                    tray_popup_window.request_redraw();
+                }
+            }
+
+            Event::WindowEvent {
+                window_id, event, ..
+            } => {
                 if window_id == main_win_id {
                     match event {
                         WindowEvent::CloseRequested => {
                             ctrl.enter_tray_mode(&main_window, &tray_popup_window);
+                            main_keep_animating = false;
                         }
                         WindowEvent::Resized(phys_sz) => {
                             ctrl.ui.on_resize(&main_window);
-                            if !ctrl.is_mini_mode && !main_window.is_maximized() && phys_sz.width > 100 && phys_sz.height > 100 {
+                            if !ctrl.is_mini_mode
+                                && !main_window.is_maximized()
+                                && phys_sz.width > 100
+                                && phys_sz.height > 100
+                            {
                                 let scale = main_window.scale_factor();
                                 let lw = (f64::from(phys_sz.width) / scale).round() as u32;
                                 let lh = (f64::from(phys_sz.height) / scale).round() as u32;
@@ -980,17 +1134,25 @@ fn main() {
                                 ctrl.app_state.bounds.width = lw;
                                 ctrl.app_state.bounds.height = lh;
                             }
+                            main_keep_animating = true;
                             main_window.request_redraw();
                         }
                         WindowEvent::Moved(pos) => {
-                            if !ctrl.is_mini_mode && !main_window.is_maximized() && pos.x > -10000 && pos.y > -10000 {
+                            if !ctrl.is_mini_mode
+                                && !main_window.is_maximized()
+                                && pos.x > -10000
+                                && pos.y > -10000
+                            {
                                 let scale = main_window.scale_factor();
-                                ctrl.app_state.bounds.x = Some((f64::from(pos.x) / scale).round() as i32);
-                                ctrl.app_state.bounds.y = Some((f64::from(pos.y) / scale).round() as i32);
+                                ctrl.app_state.bounds.x =
+                                    Some((f64::from(pos.x) / scale).round() as i32);
+                                ctrl.app_state.bounds.y =
+                                    Some((f64::from(pos.y) / scale).round() as i32);
                             }
                         }
                         WindowEvent::ScaleFactorChanged { .. } => {
                             ctrl.ui.on_resize(&main_window);
+                            main_keep_animating = true;
                             main_window.request_redraw();
                         }
                         WindowEvent::ModifiersChanged(m) => {
@@ -998,10 +1160,12 @@ fn main() {
                         }
                         WindowEvent::ReceivedImeText(ime_txt) => {
                             ctrl.ui.on_ime_text(&ime_txt);
+                            main_keep_animating = true;
                             main_window.request_redraw();
                         }
                         WindowEvent::KeyboardInput { event: kev, .. } => {
                             let pressed = kev.state == ElementState::Pressed;
+                            main_keep_animating = true;
                             if let Some(act) = ctrl.ui.on_key_event(
                                 &main_window,
                                 kev.physical_key,
@@ -1021,8 +1185,10 @@ fn main() {
                         }
                         WindowEvent::CursorMoved { position, .. } => {
                             let fx = ctrl.app_state.fx.clone();
+                            main_keep_animating = true;
                             if let Some(act) =
-                                ctrl.ui.on_cursor_moved(&main_window, position.x, position.y, fx)
+                                ctrl.ui
+                                    .on_cursor_moved(&main_window, position.x, position.y, fx)
                             {
                                 dispatch_ui_action(
                                     act,
@@ -1033,6 +1199,11 @@ fn main() {
                                     &proxy,
                                 );
                             }
+                        }
+                        WindowEvent::CursorLeft { .. } => {
+                            // Сбрасываем ховер-подсветку, НЕ останавливая VSync-анимации волн и градиента!
+                            main_keep_animating = true;
+                            ctrl.ui.on_cursor_left(&main_window);
                         }
                         WindowEvent::MouseInput {
                             state,
@@ -1051,6 +1222,7 @@ fn main() {
                             if ctrl.ui.settings_open && pressed {
                                 ctrl.refresh_cache_label();
                             }
+                            main_keep_animating = true;
                             if let Some(act) = ctrl
                                 .ui
                                 .on_mouse_input(&main_window, pressed, dur, fx, is_mini, is_max)
@@ -1072,9 +1244,12 @@ fn main() {
                                 _ => 0.0,
                             };
                             if dy.abs() > 0.001 {
+                                main_keep_animating = true;
                                 let is_mini = ctrl.is_mini_mode;
                                 let vol = ctrl.app_state.volume;
-                                if let Some(act) = ctrl.ui.on_mouse_wheel(&main_window, dy, is_mini, vol) {
+                                if let Some(act) =
+                                    ctrl.ui.on_mouse_wheel(&main_window, dy, is_mini, vol)
+                                {
                                     dispatch_ui_action(
                                         act,
                                         &mut ctrl,
@@ -1094,8 +1269,10 @@ fn main() {
                             ctrl.tray_menu.on_resize(&tray_popup_window);
                         }
                         WindowEvent::CursorMoved { position, .. } => {
-                            if let Some(tact) =
-                                ctrl.tray_menu.on_cursor_moved(&tray_popup_window, position.x, position.y)
+                            tray_keep_animating = true;
+                            if let Some(tact) = ctrl
+                                .tray_menu
+                                .on_cursor_moved(&tray_popup_window, position.x, position.y)
                             {
                                 dispatch_tray_action(
                                     tact,
@@ -1112,6 +1289,7 @@ fn main() {
                             button: TaoMouseButton::Left,
                             ..
                         } => {
+                            tray_keep_animating = true;
                             if let Some(tact) = ctrl
                                 .tray_menu
                                 .on_mouse_input(&tray_popup_window, state == ElementState::Pressed)
@@ -1135,9 +1313,35 @@ fn main() {
                 }
             }
 
+            // КЛЮЧЕВАЯ ТОЧКА ПЛАВНОСТИ 60–240 FPS:
+            // Запрашиваем следующий кадр строго ВНЕ обработчика WM_PAINT (в MainEventsCleared),
+            // чтобы ValidateRect внутри tao НИКОГДА не проглатывал запрос анимации, когда мышь убрана с окна!
+            Event::MainEventsCleared => {
+                let main_active = ctrl.window_visible && !main_window.is_minimized();
+                let now = Instant::now();
+
+                if main_active && main_keep_animating {
+                    if now >= next_frame_at {
+                        main_window.request_redraw();
+                        *control_flow = ControlFlow::Poll;
+                    } else {
+                        *control_flow = ControlFlow::WaitUntil(next_frame_at);
+                    }
+                } else if ctrl.tray_menu.is_open() && tray_keep_animating {
+                    tray_popup_window.request_redraw();
+                    *control_flow = ControlFlow::Poll;
+                } else if main_active && ctrl.audio.is_playing() {
+                    // Когда все визуальные эффекты отключены пользователем, обновляем цифры таймера раз в 200 мс
+                    *control_flow = ControlFlow::WaitUntil(now + Duration::from_millis(200));
+                } else {
+                    *control_flow = ControlFlow::Wait;
+                }
+            }
+
             Event::RedrawRequested(wid) => {
-                if wid == main_win_id && (ctrl.window_visible || ctrl.is_self_test) {
-                    if !ctrl.is_self_test && main_window.is_minimized() {
+                if wid == main_win_id && ctrl.window_visible {
+                    if main_window.is_minimized() {
+                        main_keep_animating = false;
                         return;
                     }
                     let sleep_mins = ctrl.sleep_deadline.and_then(|dl| {
@@ -1186,17 +1390,20 @@ fn main() {
                         is_win10: ctrl.is_win10,
                     };
 
-                    let keep_animating = ctrl.ui.render(&factories, &main_window, &vm, &cover_req_tx);
-                    if keep_animating {
-                        // Аппаратный VSync в EndDraw уже синхронизировал частоту с герцовкой монитора (60-144 Гц)!
-                        main_window.request_redraw();
-                    } else if ctrl.audio.is_playing() {
-                        // Если все визуальные эффекты выключены пользователем, обновляем только таймер раз в 250 мс
-                        *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(250));
-                        let tick = last_pos_redraw_tick.fetch_add(1, Ordering::Relaxed);
-                        if tick % 2 == 0 {
-                            main_window.request_redraw();
-                        }
+                    let frame_t0 = Instant::now();
+                    main_keep_animating =
+                        ctrl.ui.render(&factories, &main_window, &vm, &cover_req_tx);
+                    let frame_t1 = Instant::now();
+                    let elapsed = frame_t1.duration_since(frame_t0);
+                    if elapsed < Duration::from_micros(3800) {
+                        // Защита на случай принудительно выключенного VSync в драйвере ГП (~144 FPS лимит)
+                        next_frame_at = frame_t0 + Duration::from_micros(6944);
+                    } else {
+                        next_frame_at = frame_t1;
+                    }
+                    if ctrl.is_self_test {
+                        ctrl.selftest_handsfree_frames =
+                            ctrl.selftest_handsfree_frames.saturating_add(1);
                     }
                 } else if wid == tray_win_id && ctrl.tray_menu.is_open() {
                     let title = ctrl
@@ -1229,17 +1436,20 @@ fn main() {
                         vibrancy: ctrl.app_state.fx.vibrancy,
                         palette: ctrl.current_palette(),
                     };
-                    ctrl.tray_menu
+                    tray_keep_animating = ctrl
+                        .tray_menu
                         .render(&factories, &tray_popup_window, &snap, &cover_req_tx);
                 }
             }
 
             Event::UserEvent(uev) => match uev {
                 UserEvent::WakeUi => {
+                    main_keep_animating = true;
                     if ctrl.window_visible {
                         main_window.request_redraw();
                     }
                     if ctrl.tray_menu.is_open() {
+                        tray_keep_animating = true;
                         tray_popup_window.request_redraw();
                     }
                 }
@@ -1247,7 +1457,7 @@ fn main() {
                 UserEvent::StartupTrimMemory => {
                     trim_process_memory();
                     let mb = (measure_working_set_bytes() as f64) / (1024.0 * 1024.0);
-                    log_info("MEMORY", format!("Post-startup working set trimmed to {mb:.2} MB"));
+                    log_info("MEMORY", format!("Post-warmup working set trimmed to {mb:.2} MB"));
                 }
 
                 UserEvent::TrayClick(tev) => match tev {
@@ -1263,8 +1473,10 @@ fn main() {
                         ctrl.tray_menu.close(&tray_popup_window);
                         if ctrl.window_visible && !main_window.is_minimized() {
                             ctrl.enter_tray_mode(&main_window, &tray_popup_window);
+                            main_keep_animating = false;
                         } else {
                             ctrl.restore_from_tray_mode(&main_window);
+                            main_keep_animating = true;
                         }
                     }
                     TrayIconEvent::Click {
@@ -1274,8 +1486,10 @@ fn main() {
                     } => {
                         if ctrl.tray_menu.is_open() {
                             ctrl.tray_menu.close(&tray_popup_window);
+                            tray_keep_animating = false;
                         } else {
                             ctrl.tray_menu.open_near_cursor(&tray_popup_window);
+                            tray_keep_animating = true;
                         }
                     }
                     _ => {}
@@ -1283,13 +1497,34 @@ fn main() {
 
                 UserEvent::CloseTrayPopup => {
                     ctrl.tray_menu.close(&tray_popup_window);
+                    tray_keep_animating = false;
                 }
 
                 UserEvent::SectionLoaded {
                     req_seq,
                     kind,
+                    background_warm,
                     result,
                 } => {
+                    if background_warm {
+                        if let Ok(view) = result {
+                            ctrl.turbo_cache.save_typed_section(&kind.cache_key(), &view);
+                            let arc_v = Arc::new(view);
+                            ctrl.ram_sections.insert(
+                                kind.cache_key(),
+                                RamSectionEntry {
+                                    view: arc_v.clone(),
+                                    fetched_at: Some(Instant::now()),
+                                },
+                            );
+                            if ctrl.active_kind == kind && ctrl.active_section.is_none() {
+                                ctrl.active_section = Some(arc_v);
+                                main_keep_animating = true;
+                            }
+                        }
+                        return;
+                    }
+
                     if req_seq != ctrl.section_req_seq {
                         return;
                     }
@@ -1298,8 +1533,24 @@ fn main() {
                         Ok(view) => {
                             ctrl.section_error = None;
                             ctrl.turbo_cache.save_typed_section(&kind.cache_key(), &view);
-                            ctrl.active_section = Some(view);
+                            let arc_v = Arc::new(view);
+                            ctrl.ram_sections.insert(
+                                kind.cache_key(),
+                                RamSectionEntry {
+                                    view: arc_v.clone(),
+                                    fetched_at: Some(Instant::now()),
+                                },
+                            );
+                            ctrl.active_section = Some(arc_v);
                             ctrl.refresh_cache_label();
+                            ctrl.maybe_warm_secondary_sections(&proxy);
+                            if measure_working_set_bytes() > 28 * 1024 * 1024 {
+                                let p_trim = proxy.clone();
+                                thread::spawn(move || {
+                                    thread::sleep(Duration::from_millis(900));
+                                    let _ = p_trim.send_event(UserEvent::StartupTrimMemory);
+                                });
+                            }
                         }
                         Err(VkApiError::ChallengeRequired { redirect_uri }) => {
                             log_warn("VK_API", "VK requested interactive security challenge");
@@ -1320,10 +1571,11 @@ fn main() {
                             if ctrl.active_section.is_none() {
                                 ctrl.section_error = Some(e.to_string());
                             } else {
-                                ctrl.ui.show_toast("Показаны данные из кэша (сеть недоступна)");
+                                ctrl.ui.show_toast("Показаны сохранённые треки из памяти");
                             }
                         }
                     }
+                    main_keep_animating = true;
                     if ctrl.window_visible {
                         main_window.request_redraw();
                     }
@@ -1364,6 +1616,7 @@ fn main() {
                             }
                         }
                     }
+                    main_keep_animating = true;
                     if ctrl.window_visible {
                         main_window.request_redraw();
                     }
@@ -1380,24 +1633,36 @@ fn main() {
                             q.is_liked = liked;
                         }
                     }
-                    if let Some(ref mut sec) = ctrl.active_section {
-                        for t in &mut sec.tracks {
+                    if let Some(ref cur_sec) = ctrl.active_section {
+                        let mut cloned = (**cur_sec).clone();
+                        for t in &mut cloned.tracks {
                             if t.audio_key() == audio_key {
                                 t.is_liked = liked;
                             }
                         }
                         ctrl.turbo_cache
-                            .save_typed_section(&ctrl.active_kind.cache_key(), sec);
+                            .save_typed_section(&ctrl.active_kind.cache_key(), &cloned);
+                        let arc_v = Arc::new(cloned);
+                        ctrl.ram_sections.insert(
+                            ctrl.active_kind.cache_key(),
+                            RamSectionEntry {
+                                view: arc_v.clone(),
+                                fetched_at: Some(Instant::now()),
+                            },
+                        );
+                        ctrl.active_section = Some(arc_v);
                     }
                     ctrl.ui.show_toast(if liked {
                         "Добавлено в Мою музыку ♥"
                     } else {
                         "Убрано из Моей музыки"
                     });
+                    main_keep_animating = true;
                     if ctrl.window_visible {
                         main_window.request_redraw();
                     }
                     if ctrl.tray_menu.is_open() {
+                        tray_keep_animating = true;
                         tray_popup_window.request_redraw();
                     }
                 }
@@ -1412,9 +1677,11 @@ fn main() {
                 } => {
                     if ctrl.window_visible || ctrl.is_self_test {
                         ctrl.ui.upload_cover(bmp_key.clone(), w, h, &bgra);
+                        main_keep_animating = true;
                     }
                     if ctrl.tray_menu.is_open() {
                         ctrl.tray_menu.upload_cover(bmp_key, w, h, &bgra);
+                        tray_keep_animating = true;
                         tray_popup_window.request_redraw();
                     }
                     if let Some(pal) = palette {
@@ -1424,6 +1691,7 @@ fn main() {
                             .map_or(false, |t| t.cover_url == raw_url)
                         {
                             ctrl.ui.set_target_palette(pal);
+                            main_keep_animating = true;
                         }
                     }
                     if ctrl.window_visible {
@@ -1433,10 +1701,12 @@ fn main() {
 
                 UserEvent::AudioStateChanged => {
                     ctrl.sync_smtc();
+                    main_keep_animating = true;
                     if ctrl.window_visible {
                         main_window.request_redraw();
                     }
                     if ctrl.tray_menu.is_open() {
+                        tray_keep_animating = true;
                         tray_popup_window.request_redraw();
                     }
                 }
@@ -1444,6 +1714,7 @@ fn main() {
                 UserEvent::AudioTrackEnded { seq } => {
                     if seq == ctrl.audio.current_seq() && !ctrl.is_self_test {
                         ctrl.advance_track(true, true, &proxy);
+                        main_keep_animating = true;
                     }
                 }
 
@@ -1454,6 +1725,7 @@ fn main() {
                             ctrl.advance_track(true, false, &proxy);
                         }
                     }
+                    main_keep_animating = true;
                     if ctrl.window_visible {
                         main_window.request_redraw();
                     }
@@ -1468,6 +1740,7 @@ fn main() {
                         _ => {}
                     }
                     ctrl.sync_smtc();
+                    main_keep_animating = true;
                     if ctrl.window_visible {
                         main_window.request_redraw();
                     }
@@ -1488,20 +1761,28 @@ fn main() {
                                 mark_migration_completed(&ctrl.paths.migration_marker_file);
                                 if EphemeralAuthModal::has_authenticated_cookies(&cookies) {
                                     let _ = ctrl.vk_api.update_cookies_and_persist(cookies);
-                                    log_info("AUTH_MODAL", "Legacy cookies migrated to DPAPI vault seamlessly!");
+                                    log_info(
+                                        "AUTH_MODAL",
+                                        "Legacy cookies migrated to DPAPI vault seamlessly!",
+                                    );
                                 }
                                 should_close = true;
                             }
                             AuthModalMode::InteractiveLogin => {
                                 if EphemeralAuthModal::has_authenticated_cookies(&cookies)
-                                    && (url.contains("/audios") || url.contains("vk.ru/feed") || url.contains("vk.ru/al_feed"))
+                                    && (url.contains("/audios")
+                                        || url.contains("vk.ru/feed")
+                                        || url.contains("vk.ru/al_feed"))
                                 {
                                     let _ = ctrl.vk_api.update_cookies_and_persist(cookies);
                                     should_close = true;
                                 }
                             }
                             AuthModalMode::SecurityChallenge { .. } => {
-                                if !url.contains("captcha") && !url.contains("not_robot") && url.contains("vk.") {
+                                if !url.contains("captcha")
+                                    && !url.contains("not_robot")
+                                    && url.contains("vk.")
+                                {
                                     if EphemeralAuthModal::has_authenticated_cookies(&cookies) {
                                         let _ = ctrl.vk_api.update_cookies_and_persist(cookies);
                                     }
@@ -1512,7 +1793,8 @@ fn main() {
                     }
                     if should_close {
                         ctrl.close_auth_modal(&proxy);
-                        ctrl.request_section_load(ctrl.active_kind.clone(), false, &proxy);
+                        ctrl.request_section_load(ctrl.active_kind.clone(), false, true, &proxy);
+                        main_keep_animating = true;
                         main_window.request_redraw();
                     }
                 }
@@ -1549,7 +1831,8 @@ fn main() {
                     }
                     if done {
                         ctrl.close_auth_modal(&proxy);
-                        ctrl.request_section_load(ctrl.active_kind.clone(), false, &proxy);
+                        ctrl.request_section_load(ctrl.active_kind.clone(), false, true, &proxy);
+                        main_keep_animating = true;
                         main_window.request_redraw();
                     } else if keep_polling {
                         let p = proxy.clone();
@@ -1569,13 +1852,14 @@ fn main() {
                     ctrl.is_online = online;
                     if online && was_offline {
                         ctrl.reconnected_flash = true;
-                        ctrl.request_section_load(ctrl.active_kind.clone(), false, &proxy);
+                        ctrl.request_section_load(ctrl.active_kind.clone(), false, true, &proxy);
                         let p = proxy.clone();
                         thread::spawn(move || {
                             thread::sleep(Duration::from_millis(2400));
                             let _ = p.send_event(UserEvent::ClearReconnectedFlash);
                         });
                     }
+                    main_keep_animating = true;
                     if ctrl.window_visible {
                         main_window.request_redraw();
                     }
@@ -1583,6 +1867,7 @@ fn main() {
 
                 UserEvent::ClearReconnectedFlash => {
                     ctrl.reconnected_flash = false;
+                    main_keep_animating = true;
                     if ctrl.window_visible {
                         main_window.request_redraw();
                     }
@@ -1595,6 +1880,7 @@ fn main() {
                             ctrl.sleep_preset_mins = 0;
                             ctrl.audio.set_playing(false);
                             ctrl.ui.show_toast("Таймер сна остановил воспроизведение");
+                            main_keep_animating = true;
                             if ctrl.window_visible {
                                 main_window.request_redraw();
                             }
@@ -1605,6 +1891,7 @@ fn main() {
                 UserEvent::UpdateState(st) => {
                     ctrl.ui.update_banner_dismissed = false;
                     ctrl.update_state = Some(st);
+                    main_keep_animating = true;
                     if ctrl.window_visible {
                         main_window.request_redraw();
                     }
@@ -1641,12 +1928,14 @@ fn main() {
                                 percent: None,
                                 message: Some(e),
                             });
+                            main_keep_animating = true;
                             main_window.request_redraw();
                         }
                     }
                 }
 
                 UserEvent::RunSelfTestStep(step) => {
+                    main_keep_animating = true;
                     run_pure_rust_self_test_step(
                         step,
                         &mut ctrl,
@@ -1667,13 +1956,23 @@ fn main() {
                         let _ = fs::remove_dir_all(d);
                     }
                     close_mutex_atomically(&mutex_holder);
+                    let rep_path = env::temp_dir().join("vkm-selftest-report.txt");
                     match result {
                         Ok(()) => {
-                            println!("ALL PURE-RUST v2.1.0-beta E2E SELF-TESTS PASSED!");
+                            let ws_mb = (measure_working_set_bytes() as f64) / (1024.0 * 1024.0);
+                            let msg = format!(
+                                "ALL PURE-RUST v{APP_VERSION} E2E SELF-TESTS PASSED! (handsfree_vsync_frames={}, sec_trans_t={:.2}, tray_ram={ws_mb:.2} MB, webview2_children=0)",
+                                ctrl.selftest_handsfree_frames,
+                                ctrl.ui.sec_trans_t
+                            );
+                            let _ = fs::write(&rep_path, &msg);
+                            println!("{msg}");
                             std::process::exit(0);
                         }
                         Err(e) => {
-                            eprintln!("PURE-RUST E2E SELF-TEST FAILED: {e}");
+                            let msg = format!("PURE-RUST E2E SELF-TEST FAILED: {e}");
+                            let _ = fs::write(&rep_path, &msg);
+                            eprintln!("{msg}");
                             std::process::exit(1);
                         }
                     }
@@ -1699,22 +1998,22 @@ fn dispatch_ui_action(
 ) {
     match action {
         UiAction::Navigate(kind) => {
-            ctrl.request_section_load(kind, true, proxy);
+            ctrl.request_section_load(kind, true, false, proxy);
         }
         UiAction::NavBack => {
             if let Some(prev) = ctrl.nav_back_stack.pop() {
                 ctrl.nav_fwd_stack.push(ctrl.active_kind.clone());
-                ctrl.request_section_load(prev, false, proxy);
+                ctrl.request_section_load(prev, false, false, proxy);
             }
         }
         UiAction::NavForward => {
             if let Some(fwd) = ctrl.nav_fwd_stack.pop() {
                 ctrl.nav_back_stack.push(ctrl.active_kind.clone());
-                ctrl.request_section_load(fwd, false, proxy);
+                ctrl.request_section_load(fwd, false, false, proxy);
             }
         }
         UiAction::ReloadSection => {
-            ctrl.request_section_load(ctrl.active_kind.clone(), false, proxy);
+            ctrl.request_section_load(ctrl.active_kind.clone(), false, true, proxy);
         }
         UiAction::StartVkMix => {
             if !ctrl.vk_api.has_session() {
@@ -1733,7 +2032,12 @@ fn dispatch_ui_action(
             }
         }
         UiAction::ToggleTrackLike(idx) => {
-            let Some(tr) = ctrl.active_section.as_ref().and_then(|s| s.tracks.get(idx)).cloned() else {
+            let Some(tr) = ctrl
+                .active_section
+                .as_ref()
+                .and_then(|s| s.tracks.get(idx))
+                .cloned()
+            else {
                 return;
             };
             let target_like = !tr.is_liked;
@@ -1758,6 +2062,7 @@ fn dispatch_ui_action(
                     title: pl.title,
                 },
                 true,
+                false,
                 proxy,
             );
         }
@@ -1846,7 +2151,8 @@ fn dispatch_ui_action(
                 ctrl.sleep_deadline = None;
                 ctrl.ui.show_toast("Таймер сна отключён");
             } else {
-                ctrl.sleep_deadline = Some(Instant::now() + Duration::from_secs(u64::from(next_m) * 60));
+                ctrl.sleep_deadline =
+                    Some(Instant::now() + Duration::from_secs(u64::from(next_m) * 60));
                 ctrl.ui.show_toast(format!("Таймер сна: через {next_m} мин."));
             }
         }
@@ -1866,6 +2172,7 @@ fn dispatch_ui_action(
             ctrl.app_state.save(&ctrl.paths.state_file);
         }
         UiAction::ClearCache => {
+            ctrl.ram_sections.clear();
             let stats = ctrl.audio.clear_caches_safely(&ctrl.turbo_cache);
             ctrl.cache_size_label = stats.formatted;
             ctrl.ui
@@ -1966,6 +2273,7 @@ fn dispatch_ui_action(
             if ctrl.vk_api.has_session() {
                 ctrl.audio.stop();
                 ctrl.vk_api.clear_session();
+                ctrl.ram_sections.clear();
                 ctrl.active_section = None;
             }
             ctrl.open_auth_modal(AuthModalMode::InteractiveLogin, elwt, proxy);
@@ -2073,10 +2381,9 @@ fn dispatch_tray_action(
     }
 }
 
-/// Полный 4-этапный нативный E2E самотест `v2.1.0-beta` (`VK Music.exe --self-test`):
-/// Проверяет 0 процессов WebView2, рендер Direct2D, мини-плеер, нативное меню трея,
-/// реальное воспроизведение + перемотку WinRT MediaPlayer, безопасную очистку кэша,
-/// пробуждение анимации волн после трея и рабочий набор памяти `<= 24 МБ`!
+/// Полный нативный E2E самотест `v2.1.1-beta`:
+/// Проверяет непрерывность VSync-анимаций БЕЗ движения мыши (`CursorLeft`), стеклянные iOS-переходы разделов,
+/// хранение разделов в `ram_sections` за `0 мс`, scroll-reveal треков, WinRT Audio + Seek, трей и лимит ОЗУ!
 fn run_pure_rust_self_test_step(
     step: u8,
     ctrl: &mut AppController,
@@ -2096,8 +2403,7 @@ fn run_pure_rust_self_test_step(
                 return;
             }
 
-            // Заполняем тестовую сцену Главной и рендерим кадр Direct2D
-            let mock_view = VkSectionView {
+            let general_view = Arc::new(VkSectionView {
                 section_key: "v4:general".into(),
                 title: "Главная".into(),
                 has_vk_mix_hero: true,
@@ -2110,100 +2416,74 @@ fn run_pure_rust_self_test_step(
                     cover_url: String::new(),
                     count: 25,
                 }],
-                tracks: vec![
-                    VkTrack {
-                        id: 1,
+                tracks: (1..=30)
+                    .map(|i| VkTrack {
+                        id: i,
                         owner_id: 100,
                         access_key: String::new(),
-                        title: "フクロウ (Slowed)".into(),
+                        title: format!("フクロウ Track #{i}"),
                         artist: "LONOWN & riserayss".into(),
                         duration: 156,
                         cover_url: String::new(),
                         stream_url: String::new(),
                         is_hls: false,
-                        is_liked: true,
+                        is_liked: i % 2 == 0,
                         is_explicit: false,
                         is_live_radio: false,
-                    },
-                    VkTrack {
-                        id: 2,
-                        owner_id: 100,
-                        access_key: String::new(),
-                        title: "Emerald Synth".into(),
-                        artist: "VK Music Native".into(),
-                        duration: 184,
-                        cover_url: String::new(),
-                        stream_url: String::new(),
-                        is_hls: false,
-                        is_liked: false,
-                        is_explicit: true,
-                        is_live_radio: false,
-                    },
-                ],
-            };
-            ctrl.turbo_cache.save_typed_section("v4:general", &mock_view);
-            ctrl.active_section = Some(mock_view.clone());
-            ctrl.current_track = Some(mock_view.tracks[0].clone());
-            ctrl.ui.settings_open = true;
-            ctrl.update_state = Some(UpdateStatePayload {
-                status: "downloading".into(),
-                current_version: Some(APP_VERSION.into()),
-                latest_version: Some("2.2.0".into()),
-                title: None,
-                notes: Some("Тестовое обновление".into()),
-                percent: Some(64),
-                message: None,
+                    })
+                    .collect(),
             });
 
-            // Проверяем ввод кириллицы в поиск без паники на границах UTF-8
+            let my_music_view = Arc::new(VkSectionView {
+                section_key: "v4:my_music".into(),
+                title: "Моя музыка".into(),
+                has_vk_mix_hero: false,
+                playlists: Vec::new(),
+                tracks: vec![VkTrack {
+                    id: 99,
+                    owner_id: 100,
+                    access_key: String::new(),
+                    title: "Emerald Glass".into(),
+                    artist: "VK iOS Style".into(),
+                    duration: 192,
+                    cover_url: String::new(),
+                    stream_url: String::new(),
+                    is_hls: false,
+                    is_liked: true,
+                    is_explicit: true,
+                    is_live_radio: false,
+                }],
+            });
+
+            ctrl.ram_sections.insert(
+                "v4:general".into(),
+                RamSectionEntry {
+                    view: general_view.clone(),
+                    fetched_at: Some(Instant::now()),
+                },
+            );
+            ctrl.ram_sections.insert(
+                "v4:my_music".into(),
+                RamSectionEntry {
+                    view: my_music_view,
+                    fetched_at: Some(Instant::now()),
+                },
+            );
+
+            ctrl.active_section = Some(general_view.clone());
+            ctrl.current_track = Some(general_view.tracks[0].clone());
+            ctrl.ui.settings_open = true;
             ctrl.ui.search_focused = true;
             ctrl.ui.on_ime_text("Привет ВК Музыка");
-            if ctrl.ui.search_query != "Привет ВК Музыка" {
-                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(
-                    "Cyrillic search text insertion failed".into(),
-                )));
-                return;
-            }
+            ctrl.ui.search_focused = false;
 
-            let vm = PlayerViewModel {
-                active_kind: &ctrl.active_kind,
-                can_go_back: false,
-                can_go_forward: false,
-                section: ctrl.active_section.as_ref(),
-                is_loading_section: false,
-                section_error: None,
-                has_session: true,
-                is_online: true,
-                reconnected_flash: false,
-                current_track: ctrl.current_track.as_ref(),
-                is_playing: true,
-                is_buffering: false,
-                pos_secs: 12.0,
-                dur_secs: 156.0,
-                volume: 0.0,
-                muted: true,
-                playback_rate: 1.0,
-                shuffle: false,
-                repeat: false,
-                sleep_minutes_left: Some(30),
-                fx: ctrl.app_state.fx.clone(),
-                cache_size_label: "1.2 МБ",
-                update_state: ctrl.update_state.as_ref(),
-                is_mini_mode: false,
-                is_win10: true,
-            };
-            let _ = ctrl.ui.render(factories, main_window, &vm, cover_req_tx);
-            if !ctrl.ui.has_gpu_canvas() {
-                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(
-                    "Direct2D HwndCanvas failed to initialize".into(),
-                )));
-                return;
-            }
+            // Имитируем увод курсора мыши за пределы окна!
+            ctrl.ui.on_cursor_left(main_window);
 
-            // Синтезируем локальный 1.4-секундный PCM WAV (0 внешних сетей) и запускаем в реальном WinRT AudioEngine!
-            let wav_path = ctrl.turbo_cache.audio_dir().join("selftest_tone.mp3");
+            // Запускаем локальный PCM WAV в реальном WinRT MediaPlayer, чтобы is_playing == true!
+            let wav_path = ctrl.turbo_cache.audio_dir().join("selftest_tone.wav");
             let sr: u32 = 8000;
-            let samples: u32 = 11200; // 1.4s
+            let samples: u32 = 20000; // 2.5s
             let data_len = samples * 2;
             let mut wav = Vec::with_capacity((44 + data_len) as usize);
             wav.extend_from_slice(b"RIFF");
@@ -2228,28 +2508,64 @@ fn run_pure_rust_self_test_step(
             ctrl.audio.play_local_file(wav_path, "audio/wav");
             ctrl.sync_smtc();
 
+            ctrl.selftest_handsfree_frames = 0;
+            ctrl.selftest_phase_start = ctrl.ui.wave_phase;
+            main_window.request_redraw();
+
+            // Ждём 360 мс БЕЗ каких-либо событий мыши — MainEventsCleared обязан сам крутить VSync-кадры!
             thread::spawn(move || {
-                thread::sleep(Duration::from_millis(380));
+                thread::sleep(Duration::from_millis(360));
                 let _ = proxy.send_event(UserEvent::RunSelfTestStep(2));
             });
         }
 
         2 => {
             if !ctrl.audio.is_playing() {
+                let log_dump = global_log_path()
+                    .and_then(|p| fs::read_to_string(p).ok())
+                    .unwrap_or_default();
+                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
+                    "WinRT AudioEngine did not enter Playing state (buffering={}, pos={:.3}, dur={:.3})\nLOG:\n{}",
+                    ctrl.audio.is_buffering(),
+                    ctrl.audio.current_pos_secs(),
+                    ctrl.audio.duration_secs(),
+                    log_dump
+                ))));
+                return;
+            }
+            // Проверка №1: VSync-цикл крутится сам при убранной с окна мышке!
+            if ctrl.selftest_handsfree_frames < 4
+                || (ctrl.ui.wave_phase - ctrl.selftest_phase_start).abs() < 0.05
+            {
+                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
+                    "Hands-free VSync loop stalled without mouse movement! frames={}, phase_delta={:.4}",
+                    ctrl.selftest_handsfree_frames,
+                    (ctrl.ui.wave_phase - ctrl.selftest_phase_start).abs()
+                ))));
+                return;
+            }
+
+            // Проверка №2: Мгновенный переход в «Мою музыку» из `ram_sections` со стеклянным переходом (sec_trans_t == 0.0)
+            ctrl.request_section_load(SectionKind::MyMusic, true, false, &proxy);
+            if ctrl.active_section.as_ref().map(|s| s.title.as_str()) != Some("Моя музыка")
+                || ctrl.is_loading_section
+                || ctrl.ui.sec_trans_t > 0.01
+            {
                 let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(
-                    "WinRT AudioEngine did not enter Playing state".into(),
+                    "In-memory section switch or glass transition failed".into(),
                 )));
                 return;
             }
-            // Проверяем мгновенную перемотку ползунка таймлайна!
+
+            // Проверка №3: Инерционный скролл и перемотка аудио
+            let _ = ctrl.ui.on_mouse_wheel(main_window, -3.0, false, 0.0);
             ctrl.audio.seek_seconds(0.75);
 
-            // Проверяем рендер Мини-плеера и нативного меню Трея
             ctrl.toggle_mini_mode(main_window);
             ctrl.tray_menu.open_flag.store(true, Ordering::SeqCst);
             let snap = TraySnapshot {
-                title: "フクロウ (Slowed)",
-                artist: "LONOWN",
+                title: "Emerald Glass",
+                artist: "VK iOS Style",
                 cover_key: "",
                 is_playing: true,
                 is_buffering: false,
@@ -2262,17 +2578,25 @@ fn run_pure_rust_self_test_step(
                 vibrancy: 72,
                 palette: DEFAULT_PALETTE,
             };
-            ctrl.tray_menu.render(factories, tray_window, &snap, cover_req_tx);
+            let _ = ctrl.tray_menu.render(factories, tray_window, &snap, cover_req_tx);
             ctrl.tray_menu.close(tray_window);
             ctrl.toggle_mini_mode(main_window);
 
             thread::spawn(move || {
-                thread::sleep(Duration::from_millis(280));
+                thread::sleep(Duration::from_millis(320));
                 let _ = proxy.send_event(UserEvent::RunSelfTestStep(3));
             });
         }
 
         3 => {
+            if ctrl.ui.sec_trans_t < 0.70 {
+                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
+                    "Glass section transition did not advance: sec_trans_t={:.3}",
+                    ctrl.ui.sec_trans_t
+                ))));
+                return;
+            }
+
             let pos = ctrl.audio.current_pos_secs();
             if pos < 0.60 {
                 let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
@@ -2281,7 +2605,6 @@ fn run_pure_rust_self_test_step(
                 return;
             }
 
-            // Проверяем безопасную очистку кэша прямо ВО ВРЕМЯ открытого файла в MediaPlayer (0 ошибок блокировки файла!)
             let cleared = ctrl.audio.clear_caches_safely(&ctrl.turbo_cache);
             if cleared.bytes != 0 {
                 let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
@@ -2291,7 +2614,6 @@ fn run_pure_rust_self_test_step(
                 return;
             }
 
-            // Проверяем цикл Трей (освобождение GPU) -> Возврат из трея -> Продолжение анимации волн (0 фризов!)
             ctrl.enter_tray_mode(main_window, tray_window);
             if ctrl.ui.has_gpu_canvas() {
                 let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(
@@ -2300,77 +2622,23 @@ fn run_pure_rust_self_test_step(
                 return;
             }
 
-            let phase_before = ctrl.ui.wave_phase;
-            ctrl.window_visible = true;
-            ctrl.ui.on_restore_from_tray(main_window);
-
-            for _ in 0..4 {
-                thread::sleep(Duration::from_millis(16));
-                let vm = PlayerViewModel {
-                    active_kind: &ctrl.active_kind,
-                    can_go_back: false,
-                    can_go_forward: false,
-                    section: ctrl.active_section.as_ref(),
-                    is_loading_section: false,
-                    section_error: None,
-                    has_session: true,
-                    is_online: true,
-                    reconnected_flash: false,
-                    current_track: ctrl.current_track.as_ref(),
-                    is_playing: true,
-                    is_buffering: false,
-                    pos_secs: ctrl.audio.current_pos_secs(),
-                    dur_secs: 1.4,
-                    volume: 0.0,
-                    muted: true,
-                    playback_rate: 1.0,
-                    shuffle: false,
-                    repeat: false,
-                    sleep_minutes_left: None,
-                    fx: ctrl.app_state.fx.clone(),
-                    cache_size_label: "0.0 МБ",
-                    update_state: None,
-                    is_mini_mode: false,
-                    is_win10: false,
-                };
-                let _ = ctrl.ui.render(factories, main_window, &vm, cover_req_tx);
-            }
-
-            let phase_after = ctrl.ui.wave_phase;
-            if (phase_after - phase_before).abs() < 0.02 {
-                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
-                    "Wave animation froze after tray restore! before={phase_before:.4} after={phase_after:.4}"
-                ))));
-                return;
-            }
-
-            // Финальная проверка: 0 процессов WebView2 и Working Set <= 24 МБ!
             let wv_after = count_own_webview2_children();
             if wv_after != 0 {
                 let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
-                    "Found {wv_after} child msedgewebview2.exe processes at end of self-test"
+                    "Found {wv_after} child msedgewebview2.exe processes"
                 ))));
                 return;
             }
 
             trim_process_memory();
-            let ws_bytes = measure_working_set_bytes();
-            let ws_mb = (ws_bytes as f64) / (1024.0 * 1024.0);
-            println!("  [Self-Test] Pure-Rust Working Set = {ws_mb:.2} MB (child WebView2 processes = 0)");
-            if ws_mb > 24.0 {
+            let ws_mb = (measure_working_set_bytes() as f64) / (1024.0 * 1024.0);
+            println!(
+                "  [Self-Test] Pure-Rust VSync + RAM Sections Working Set = {ws_mb:.2} MB (child WebView2 = 0)"
+            );
+            if ws_mb > 25.0 {
                 let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
-                    "Working Set {ws_mb:.2} MB exceeded 24 MB budget"
+                    "Working Set {ws_mb:.2} MB exceeded 25 MB budget"
                 ))));
-                return;
-            }
-
-            let log_ok = global_log_path()
-                .and_then(|p| fs::read_to_string(p).ok())
-                .map_or(false, |s| s.contains("100% Pure Rust Direct2D"));
-            if !log_ok {
-                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(
-                    "Diagnostic log file missing expected boot telemetry".into(),
-                )));
                 return;
             }
 

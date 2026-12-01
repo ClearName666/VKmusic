@@ -1,10 +1,10 @@
 <div align="center">
 
-# VK Музыка Desktop `v2.1.0-beta`
+# VK Музыка Desktop `v2.1.1-beta`
 
 **Сверхлёгкий нативный десктопный плеер для VK Музыки и подкастов под Windows 10 и Windows 11, полностью написанный на Rust.**
 
-[![Скачать установщик](https://img.shields.io/badge/Скачать_установщик-VK--Music--Setup--2.1.0--beta.exe-7c3aed?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/ClearName666/VKmusic/releases/latest/download/VK-Music-Setup-2.1.0-beta.exe)
+[![Скачать установщик](https://img.shields.io/badge/Скачать_установщик-VK--Music--Setup--2.1.1--beta.exe-7c3aed?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/ClearName666/VKmusic/releases/latest/download/VK-Music-Setup-2.1.1-beta.exe)
 [![Актуальный релиз](https://img.shields.io/github/v/release/ClearName666/VKmusic?include_prereleases&style=for-the-badge&label=Версия&color=2563eb)](https://github.com/ClearName666/VKmusic/releases)
 [![Платформа](https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64)-18181b?style=for-the-badge&logo=windows)](https://github.com/ClearName666/VKmusic/releases)
 [![Лицензия](https://img.shields.io/badge/Лицензия-MIT-db2777?style=for-the-badge)](./LICENSE)
@@ -34,8 +34,8 @@
 
 ## Основные возможности
 
-- **100% нативный рендеринг на Rust (`Direct2D` + `DirectWrite`)** — аппаратно-ускоренный интерфейс с частотой 60–144 FPS, эффектом матового стекла, плавными аудио-волнами и нижним градиентом под реальный цвет обложки трека без фоновых браузерных рендереров.
-- **Минимальное потребление ресурсов (`~5–20 МБ` ОЗУ)** — один процесс `VK Music.exe`, виртуализированный список треков (мгновенная прокрутка тысяч композиций) и полное освобождение графического буфера при сворачивании в системный трей (`0%` ЦП/ГП в фоне и мгновенное возобновление анимаций при открытии окна).
+- **100% нативный рендеринг на Rust (`Direct2D` + `DirectWrite`)** — аппаратно-ускоренный интерфейс с аппаратной вертикальной синхронизацией (60–240 FPS VSync), плавными полупрозрачными стеклянными переходами между разделами, анимацией появления треков при прокрутке, аудио-волнами и нижним градиентом под цвет обложки без фоновых браузерных рендереров.
+- **Минимальное потребление ресурсов (`~5–20 МБ` ОЗУ) и мгновенный кэш разделов** — один процесс `VK Music.exe`, хранение списков треков, обложек и баннеров посещённых разделов в оперативной памяти для мгновенного переключения без повторной подгрузки, виртуализированная прокрутка и полное освобождение графического буфера при сворачивании в системный трей (`0%` ЦП/ГП в фоне).
 - **Нативный аудиодвижок `WinRT MediaPlayer` + `TurboCache`** — прямое воспроизведение потоков `MP3` и `HLS` радиостанций с потоковым SSD-кэшированием без нагрузки на кучу, предзагрузкой следующего трека, мгновенной перемоткой ползунка таймлайна, психоакустической кривой громкости, таймером сна и регулировкой скорости (`0.75x–2.0x`).
 - **Зашифрованное хранилище сессии Windows DPAPI** — безопасное шифрование сессии (`CryptProtectData`) с автоматической бесшовной миграцией существующего входа при обновлении с прошлых версий.
 - **Бесшовная интеграция с Windows SMTC и мультимедиа-клавишами** — нативный контроллер `SystemMediaTransportControls` передаёт название приложения (**«VK Музыка»**), исполнителя, трек и обложку в системную медиа-шторку Windows 10/11 без пропадания карточки при переключении песен.
@@ -47,7 +47,7 @@
 
 ## Установка и расположение файлов
 
-1. Скачайте установочный файл **[`VK-Music-Setup-2.1.0-beta.exe`](https://github.com/ClearName666/VKmusic/releases/latest/download/VK-Music-Setup-2.1.0-beta.exe)** из раздела **[Releases](https://github.com/ClearName666/VKmusic/releases)**.
+1. Скачайте установочный файл **[`VK-Music-Setup-2.1.1-beta.exe`](https://github.com/ClearName666/VKmusic/releases/latest/download/VK-Music-Setup-2.1.1-beta.exe)** из раздела **[Releases](https://github.com/ClearName666/VKmusic/releases)**.
 2. Запустите установщик и нажмите **«Установить VK Музыку»** (права администратора не требуются).
    - **Папка программы:** `%LOCALAPPDATA%\Programs\VKMusic`
    - **Данные профиля и кэш:** `%APPDATA%\VKMusicDesktop`

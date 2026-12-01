@@ -52,6 +52,7 @@ pub struct TrayMenuD2d {
     cursor_y: f32,
     dragging_vol: bool,
     spinner_angle: f32,
+    open_fade: f32,
 }
 
 impl TrayMenuD2d {
@@ -63,6 +64,7 @@ impl TrayMenuD2d {
             cursor_y: -100.0,
             dragging_vol: false,
             spinner_angle: 0.0,
+            open_fade: 1.0,
         }
     }
 
@@ -82,8 +84,12 @@ impl TrayMenuD2d {
         let x = (pt.x - pop_w / 2).clamp(wa.left + 8, (wa.right - pop_w - 8).max(wa.left + 8));
         let y = (pt.y - pop_h - 10).clamp(wa.top + 8, (wa.bottom - pop_h - 8).max(wa.top + 8));
 
-        window.set_inner_size(LogicalSize::new(f64::from(TRAY_LOGICAL_W), f64::from(TRAY_LOGICAL_H)));
+        window.set_inner_size(LogicalSize::new(
+            f64::from(TRAY_LOGICAL_W),
+            f64::from(TRAY_LOGICAL_H),
+        ));
         window.set_outer_position(PhysicalPosition::new(x, y));
+        self.open_fade = 0.0;
         window.set_visible(true);
         unsafe {
             let _ = SetForegroundWindow(window.hwnd() as _);
@@ -96,7 +102,6 @@ impl TrayMenuD2d {
         self.dragging_vol = false;
         self.open_flag.store(false, Ordering::SeqCst);
         window.set_visible(false);
-        // Освобождаем GPU swapchain меню трея сразу при закрытии (0.0 МБ в фоне!)
         self.canvas = None;
     }
 
@@ -182,9 +187,9 @@ impl TrayMenuD2d {
         window: &Window,
         snap: &TraySnapshot<'_>,
         cover_req_tx: &std::sync::mpsc::Sender<(String, u32)>,
-    ) {
+    ) -> bool {
         if !self.is_open() {
-            return;
+            return false;
         }
         if self.canvas.is_none() {
             let sz = window.inner_size();
@@ -199,61 +204,73 @@ impl TrayMenuD2d {
             }
         }
         let Some(ref mut c) = self.canvas else {
-            return;
+            return false;
         };
 
-        self.spinner_angle = (self.spinner_angle + 0.16).rem_euclid(std::f32::consts::TAU);
+        self.spinner_angle = (self.spinner_angle + 0.14).rem_euclid(std::f32::consts::TAU);
+        if self.open_fade < 1.0 {
+            self.open_fade = (self.open_fade + 0.12).min(1.0);
+        }
 
         c.begin_draw();
-        c.clear(rgba(10, 10, 15, 1.0));
+        c.clear(rgba(8, 8, 13, 1.0));
 
         let full = rect_f(0.5, 0.5, TRAY_LOGICAL_W - 1.0, TRAY_LOGICAL_H - 1.0);
         c.draw_glass_panel(
             full,
             12.0,
-            rgba(20, 20, 30, 0.96),
-            rgba(10, 10, 16, 0.99),
+            rgba(16, 16, 25, 0.96),
+            0.055,
             rgba(255, 255, 255, 0.18),
         );
 
+        if self.open_fade < 0.999 {
+            c.push_opacity_layer(0, full, self.open_fade);
+        }
+
         if snap.fx_enabled {
             let vib = (f32::from(snap.vibrancy.clamp(10, 100)) / 100.0) * 0.34;
-            c.draw_radial_aura_blob(
+            c.draw_cached_aura_blob(
+                snap.palette,
+                0,
                 full,
                 TRAY_LOGICAL_W * 0.22,
                 TRAY_LOGICAL_H * 0.16,
                 165.0,
                 130.0,
-                snap.palette[0],
                 vib,
             );
-            c.draw_radial_aura_blob(
+            c.draw_cached_aura_blob(
+                snap.palette,
+                1,
                 full,
                 TRAY_LOGICAL_W * 0.82,
                 TRAY_LOGICAL_H * 0.28,
                 150.0,
                 120.0,
-                snap.palette[1],
                 vib * 0.9,
             );
         }
 
-        // Карточка текущего трека
+        // Стеклянная карточка текущего трека
         let tr_card = rect_f(13.0, 13.0, TRAY_LOGICAL_W - 26.0, 58.0);
         c.draw_glass_panel(
             tr_card,
             12.0,
-            rgba(255, 255, 255, 0.095),
-            rgba(255, 255, 255, 0.04),
-            rgba(255, 255, 255, 0.14),
+            rgba(255, 255, 255, 0.065),
+            0.045,
+            rgba(255, 255, 255, 0.15),
         );
 
         let cov_rect = rect_f(23.0, 21.0, 42.0, 42.0);
         c.fill_round(cov_rect, 8.0, rgba(22, 22, 31, 1.0));
         if !snap.cover_key.is_empty() {
             let bmp_key = format!("64:{}", snap.cover_key);
-            if let Some(bmp) = c.get_bitmap(&bmp_key) {
-                c.draw_bitmap(&bmp, cov_rect, 1.0);
+            if let Some((bmp, fade)) = c.get_bitmap_with_fade(&bmp_key) {
+                if fade < 0.99 {
+                    c.draw_brand_squircle(cov_rect, 8.0, None);
+                }
+                c.draw_bitmap(&bmp, cov_rect, fade);
             } else {
                 if c.mark_url_pending(bmp_key) {
                     let _ = cover_req_tx.send((snap.cover_key.to_string(), 64));
@@ -287,29 +304,24 @@ impl TrayMenuD2d {
             sub_txt,
             &factories.fmt_small,
             rect_f(75.0, 42.0, TRAY_LOGICAL_W - 94.0, 18.0),
-            rgba(148, 148, 164, 1.0),
+            rgba(154, 154, 170, 1.0),
             -1,
         );
 
-        // Кнопки управления воспроизведением
         let cx = TRAY_LOGICAL_W * 0.5;
         let prev_r = rect_f(cx - 86.0, 82.0, 34.0, 34.0);
-        let _play_r = rect_f(cx - 42.0, 79.0, 40.0, 40.0);
         let next_r = rect_f(cx + 8.0, 82.0, 34.0, 34.0);
         let like_r = rect_f(cx + 52.0, 82.0, 34.0, 34.0);
 
         for r in [prev_r, next_r, like_r] {
             let hov = pt_in_rect(&r, self.cursor_x, self.cursor_y);
-            c.fill_round(
+            c.draw_glass_panel(
                 r,
                 10.0,
-                if hov {
-                    rgba(255, 255, 255, 0.16)
-                } else {
-                    rgba(255, 255, 255, 0.07)
-                },
+                rgba(255, 255, 255, if hov { 0.16 } else { 0.075 }),
+                if hov { 0.05 } else { 0.02 },
+                rgba(255, 255, 255, 0.13),
             );
-            c.stroke_round(r, 10.0, 1.0, rgba(255, 255, 255, 0.12));
         }
 
         c.draw_skip_icon(factories, cx - 69.0, 99.0, false, rgba(235, 235, 244, 1.0));
@@ -345,9 +357,8 @@ impl TrayMenuD2d {
             );
         }
 
-        // Ползунок громкости
         let vol_box = rect_f(13.0, 132.0, TRAY_LOGICAL_W - 26.0, 28.0);
-        c.fill_round(vol_box, 8.0, rgba(255, 255, 255, 0.035));
+        c.fill_round(vol_box, 8.0, rgba(255, 255, 255, 0.04));
         let eff_vol = if snap.muted { 0.0 } else { snap.volume.clamp(0.0, 1.0) };
         c.draw_text(
             if eff_vol < 0.01 { "🔇" } else { "🔊" },
@@ -379,7 +390,6 @@ impl TrayMenuD2d {
             rgba(255, 255, 255, 0.08),
         );
 
-        // Пункты меню
         let rows: [(&str, Option<&str>, f32, bool); 4] = [
             (
                 if snap.window_visible {
@@ -423,7 +433,7 @@ impl TrayMenuD2d {
                     if is_quit {
                         rgba(225, 29, 72, 0.22)
                     } else {
-                        rgba(255, 255, 255, 0.085)
+                        rgba(255, 255, 255, 0.09)
                     },
                 );
             }
@@ -452,11 +462,15 @@ impl TrayMenuD2d {
             }
         }
 
+        if self.open_fade < 0.999 {
+            c.pop_layer();
+        }
+
+        let fading_bmp = c.has_fading_bitmaps();
         if matches!(c.end_draw(), EndDrawOutcome::RecreateTarget) {
             self.canvas = None;
-            window.request_redraw();
-        } else if snap.is_buffering {
-            window.request_redraw();
+            return true;
         }
+        snap.is_buffering || self.open_fade < 0.999 || fading_bmp
     }
 }

@@ -1,9 +1,12 @@
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
+use std::time::Instant;
 
 use image::imageops::FilterType;
-use windows::core::HSTRING;
+use vkm_core::palette::RgbTriplet;
+use windows::core::{Interface, HSTRING};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
@@ -12,15 +15,17 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry,
-    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
-    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_WINDOW_STATE_OCCLUDED,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1Layer,
+    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -36,7 +41,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 
 pub const D2DERR_RECREATE_TARGET_HR: i32 = -2003238900; // 0x8899000C
-const MAX_BITMAP_LRU: usize = 48;
+/// Вмещает ~220 обложек треков и плейлистов (~5–6 МБ), полностью исключая повторные подгрузки при скролле и переключении вкладок!
+const MAX_BITMAP_LRU: usize = 224;
+const MAX_TEXT_METRIC_CACHE: usize = 2048;
 
 #[inline]
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -68,6 +75,12 @@ pub const fn pt2(x: f32, y: f32) -> D2D_POINT_2F {
     D2D_POINT_2F { x, y }
 }
 
+#[inline]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let x = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - x * x * x
+}
+
 pub struct D2dSharedFactories {
     pub d2d: ID2D1Factory,
     pub dwrite: IDWriteFactory,
@@ -84,6 +97,7 @@ pub struct D2dSharedFactories {
     pub fmt_small_bold: IDWriteTextFormat,
     pub fmt_tiny_bold: IDWriteTextFormat,
     pub fmt_wrap_sub: IDWriteTextFormat,
+    width_cache: RefCell<HashMap<(usize, String), f32>>,
 }
 
 impl D2dSharedFactories {
@@ -140,34 +154,50 @@ impl D2dSharedFactories {
             fmt_nav: make_fmt(13.2, DWRITE_FONT_WEIGHT_MEDIUM, false)?,
             fmt_nav_bold: make_fmt(13.2, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
             fmt_sec_cap: make_fmt(10.5, DWRITE_FONT_WEIGHT_BOLD, false)?,
-            fmt_h1: make_fmt(17.0, DWRITE_FONT_WEIGHT_BOLD, false)?,
-            fmt_h2: make_fmt(15.0, DWRITE_FONT_WEIGHT_BOLD, false)?,
+            fmt_h1: make_fmt(17.5, DWRITE_FONT_WEIGHT_BOLD, false)?,
+            fmt_h2: make_fmt(15.2, DWRITE_FONT_WEIGHT_BOLD, false)?,
             fmt_track_title: make_fmt(13.2, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
             fmt_track_sub: make_fmt(12.0, DWRITE_FONT_WEIGHT_REGULAR, false)?,
             fmt_small: make_fmt(11.5, DWRITE_FONT_WEIGHT_REGULAR, false)?,
             fmt_small_bold: make_fmt(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
             fmt_tiny_bold: make_fmt(10.0, DWRITE_FONT_WEIGHT_BOLD, false)?,
             fmt_wrap_sub: make_fmt(12.0, DWRITE_FONT_WEIGHT_REGULAR, true)?,
+            width_cache: RefCell::new(HashMap::with_capacity(512)),
             d2d,
             dwrite,
         })
     }
 
-    /// Точно измеряет ширину строки в логических пикселях (в том числе для каретки поиска с кириллицей и эмодзи).
+    /// Мгновенно возвращает ширину текста из кэша (0 вызовов `CreateTextLayout` на повторных кадрах!).
     pub fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
+        let fmt_id = fmt.as_raw() as usize;
+        if let Some(&cached) = self.width_cache.borrow().get(&(fmt_id, text.to_string())) {
+            return cached;
+        }
+
         let utf16: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
+        let measured = unsafe {
             if let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, fmt, 4096.0, 64.0) {
                 let mut metrics = std::mem::zeroed();
                 if layout.GetMetrics(&mut metrics).is_ok() {
-                    return metrics.widthIncludingTrailingWhitespace;
+                    metrics.widthIncludingTrailingWhitespace
+                } else {
+                    (text.chars().count() as f32) * 7.2
                 }
+            } else {
+                (text.chars().count() as f32) * 7.2
             }
+        };
+
+        let mut map = self.width_cache.borrow_mut();
+        if map.len() >= MAX_TEXT_METRIC_CACHE {
+            map.clear();
         }
-        (text.chars().count() as f32) * 7.2
+        map.insert((fmt_id, text.to_string()), measured);
+        measured
     }
 }
 
@@ -176,11 +206,21 @@ pub enum EndDrawOutcome {
     RecreateTarget,
 }
 
+struct CachedPaletteBrushes {
+    palette: RgbTriplet,
+    aura_blobs: [ID2D1RadialGradientBrush; 3],
+    wave_grad: ID2D1LinearGradientBrush,
+}
+
 pub struct HwndCanvas {
     pub rt: ID2D1HwndRenderTarget,
     pub brush: ID2D1SolidColorBrush,
+    brand_brush: ID2D1LinearGradientBrush,
+    white_sheen_brush: ID2D1LinearGradientBrush,
     pub round_stroke: windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle,
-    bitmaps: VecDeque<(String, ID2D1Bitmap)>,
+    layers_pool: [ID2D1Layer; 2],
+    pal_brushes: RefCell<Option<CachedPaletteBrushes>>,
+    bitmaps: VecDeque<(String, ID2D1Bitmap, Instant)>,
     pending_urls: RefCell<HashSet<String>>,
 }
 
@@ -210,7 +250,7 @@ impl HwndCanvas {
                 width: phys_w.max(1),
                 height: phys_h.max(1),
             },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE, // Аппаратный VSync монитора 60-144 Гц!
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE, // Честный аппаратный VSync монитора 60-240 Гц!
         };
 
         let rt = unsafe {
@@ -228,6 +268,22 @@ impl HwndCanvas {
                 .map_err(|e| format!("CreateSolidColorBrush: {e}"))?
         };
 
+        let brand_brush = create_linear_brush(
+            &rt,
+            &[
+                (0.0, rgba(0, 119, 255, 1.0)),
+                (0.52, rgba(143, 43, 255, 1.0)),
+                (1.0, rgba(255, 42, 138, 1.0)),
+            ],
+        )?;
+        let white_sheen_brush = create_linear_brush(
+            &rt,
+            &[
+                (0.0, rgba(255, 255, 255, 1.0)),
+                (1.0, rgba(255, 255, 255, 0.22)),
+            ],
+        )?;
+
         let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
             startCap: D2D1_CAP_STYLE_ROUND,
             endCap: D2D1_CAP_STYLE_ROUND,
@@ -243,21 +299,20 @@ impl HwndCanvas {
                 .map_err(|e| format!("CreateStrokeStyle: {e}"))?
         };
 
+        let layer0 = unsafe { rt.CreateLayer(None).map_err(|e| format!("CreateLayer0: {e}"))? };
+        let layer1 = unsafe { rt.CreateLayer(None).map_err(|e| format!("CreateLayer1: {e}"))? };
+
         Ok(Self {
             rt,
             brush,
+            brand_brush,
+            white_sheen_brush,
             round_stroke,
+            layers_pool: [layer0, layer1],
+            pal_brushes: RefCell::new(None),
             bitmaps: VecDeque::with_capacity(MAX_BITMAP_LRU),
             pending_urls: RefCell::new(HashSet::new()),
         })
-    }
-
-    pub fn mark_url_pending(&self, key: String) -> bool {
-        self.pending_urls.borrow_mut().insert(key)
-    }
-
-    pub fn is_occluded(&self) -> bool {
-        unsafe { (self.rt.CheckWindowState().0 & D2D1_WINDOW_STATE_OCCLUDED.0) != 0 }
     }
 
     pub fn resize(&self, phys_w: u32, phys_h: u32, scale_factor: f64) {
@@ -269,6 +324,10 @@ impl HwndCanvas {
                 height: phys_h.max(1),
             });
         }
+    }
+
+    pub fn mark_url_pending(&self, key: String) -> bool {
+        self.pending_urls.borrow_mut().insert(key)
     }
 
     pub fn begin_draw(&self) {
@@ -292,11 +351,54 @@ impl HwndCanvas {
         }
     }
 
-    pub fn get_bitmap(&self, key: &str) -> Option<ID2D1Bitmap> {
+    /// Открывает аппаратный слой прозрачности iOS-перехода (`slot` = 0 или 1, 0 аллокаций на кадр!).
+    pub fn push_opacity_layer(&self, slot: usize, bounds: D2D_RECT_F, opacity: f32) {
+        let layer = &self.layers_pool[slot.min(1)];
+        let params = D2D1_LAYER_PARAMETERS {
+            contentBounds: bounds,
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: opacity.clamp(0.0, 1.0),
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        unsafe {
+            self.rt.PushLayer(&params, layer);
+        }
+    }
+
+    pub fn pop_layer(&self) {
+        unsafe {
+            self.rt.PopLayer();
+        }
+    }
+
+    pub fn push_clip(&self, bounds: D2D_RECT_F) {
+        unsafe {
+            self.rt
+                .PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe {
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+
+    /// Возвращает текстуру обложки и прогресс её мягкого появления (`0.0..=1.0` за `210 мс`).
+    pub fn get_bitmap_with_fade(&self, key: &str) -> Option<(ID2D1Bitmap, f32)> {
+        self.bitmaps.iter().find(|(k, _, _)| k == key).map(|(_, bmp, t0)| {
+            let fade = (t0.elapsed().as_secs_f32() / 0.21).clamp(0.08, 1.0);
+            (bmp.clone(), ease_out_cubic(fade))
+        })
+    }
+
+    pub fn has_fading_bitmaps(&self) -> bool {
         self.bitmaps
             .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, bmp)| bmp.clone())
+            .any(|(_, _, t0)| t0.elapsed().as_secs_f32() < 0.22)
     }
 
     pub fn upload_premultiplied_bgra_bitmap(
@@ -308,6 +410,10 @@ impl HwndCanvas {
     ) {
         self.pending_urls.borrow_mut().remove(&key);
         if width == 0 || height == 0 || bgra.len() < (width * height * 4) as usize {
+            return;
+        }
+        // Если обложка уже есть в кэше — не перезаписываем таймер появления
+        if self.bitmaps.iter().any(|(k, _, _)| k == &key) {
             return;
         }
         let props = D2D1_BITMAP_PROPERTIES {
@@ -327,11 +433,10 @@ impl HwndCanvas {
             )
         };
         if let Ok(bmp) = bmp_res {
-            self.bitmaps.retain(|(k, _)| k != &key);
             if self.bitmaps.len() >= MAX_BITMAP_LRU {
                 self.bitmaps.pop_front();
             }
-            self.bitmaps.push_back((key, bmp));
+            self.bitmaps.push_back((key, bmp, Instant::now()));
         }
     }
 
@@ -339,13 +444,6 @@ impl HwndCanvas {
     pub fn set_color(&self, c: D2D1_COLOR_F) {
         unsafe {
             self.brush.SetColor(&c);
-        }
-    }
-
-    pub fn fill_rect(&self, r: D2D_RECT_F, c: D2D1_COLOR_F) {
-        self.set_color(c);
-        unsafe {
-            self.rt.FillRectangle(&r, &self.brush);
         }
     }
 
@@ -393,123 +491,127 @@ impl HwndCanvas {
         }
     }
 
-    /// Матовая стеклянная карточка в стиле iOS Liquid Glass (градиент + верхний блик + тонкая рамка).
+    /// Быстрая отрисовка фирменного градиента без пересоздания кисти!
+    pub fn fill_brand_round(&self, r: D2D_RECT_F, radius: f32, opacity: f32) {
+        unsafe {
+            self.brand_brush.SetStartPoint(pt2(r.left, r.top));
+            self.brand_brush.SetEndPoint(pt2(r.right, r.bottom));
+            self.brand_brush.SetOpacity(opacity.clamp(0.0, 1.0));
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.rt.FillRoundedRectangle(&rr, &self.brand_brush);
+        }
+    }
+
+    /// Матовая стеклянная панель в стиле iOS 18 Liquid Glass без единой аллокации COM-объектов на кадр!
     pub fn draw_glass_panel(
         &self,
         r: D2D_RECT_F,
         radius: f32,
-        top_col: D2D1_COLOR_F,
-        bot_col: D2D1_COLOR_F,
+        base_col: D2D1_COLOR_F,
+        sheen_alpha: f32,
         border_col: D2D1_COLOR_F,
     ) {
-        self.fill_linear_grad_round(
-            r,
-            radius,
-            pt2(r.left, r.top),
-            pt2(r.left, r.bottom),
-            &[(0.0, top_col), (1.0, bot_col)],
-        );
-        self.stroke_round(r, radius, 1.0, border_col);
-        // Тонкий внутренний верхний блик стекла
-        if r.right - r.left > radius * 2.2 {
-            self.draw_line(
-                pt2(r.left + radius * 0.85, r.top + 0.8),
-                pt2(r.right - radius * 0.85, r.top + 0.8),
-                1.0,
-                rgba(255, 255, 255, border_col.a * 0.65),
-            );
-        }
-    }
-
-    pub fn fill_linear_grad_round(
-        &self,
-        r: D2D_RECT_F,
-        radius: f32,
-        start: D2D_POINT_2F,
-        end: D2D_POINT_2F,
-        stops: &[(f32, D2D1_COLOR_F)],
-    ) {
-        let raw_stops: Vec<D2D1_GRADIENT_STOP> = stops
-            .iter()
-            .map(|&(pos, color)| D2D1_GRADIENT_STOP { position: pos, color })
-            .collect();
-        unsafe {
-            let Ok(coll) =
-                self.rt
-                    .CreateGradientStopCollection(&raw_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            else {
-                return;
-            };
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: start,
-                endPoint: end,
-            };
-            if let Ok(gbrush) = self.rt.CreateLinearGradientBrush(&props, None, &coll) {
+        self.fill_round(r, radius, base_col);
+        if sheen_alpha > 0.004 {
+            unsafe {
+                self.white_sheen_brush.SetStartPoint(pt2(r.left, r.top));
+                self.white_sheen_brush
+                    .SetEndPoint(pt2(r.left + (r.right - r.left) * 0.25, r.bottom));
+                self.white_sheen_brush.SetOpacity(sheen_alpha.clamp(0.0, 1.0));
                 let rr = D2D1_ROUNDED_RECT {
                     rect: r,
                     radiusX: radius,
                     radiusY: radius,
                 };
-                self.rt.FillRoundedRectangle(&rr, &gbrush);
+                self.rt.FillRoundedRectangle(&rr, &self.white_sheen_brush);
             }
+        }
+        self.stroke_round(r, radius, 1.0, border_col);
+        // Верхний зеркальный блик жидкого стекла iOS
+        if r.right - r.left > radius * 2.2 {
+            self.draw_line(
+                pt2(r.left + radius * 0.82, r.top + 0.8),
+                pt2(r.right - radius * 0.82, r.top + 0.8),
+                1.0,
+                rgba(255, 255, 255, (border_col.a * 0.85).min(0.42)),
+            );
         }
     }
 
-    pub fn draw_radial_aura_blob(
+    fn ensure_palette_brushes(&self, pal: RgbTriplet) {
+        let needs_rebuild = self
+            .pal_brushes
+            .borrow()
+            .as_ref()
+            .map_or(true, |b| b.palette != pal);
+        if !needs_rebuild {
+            return;
+        }
+        let Ok(b0) = create_radial_brush(&self.rt, pal[0]) else {
+            return;
+        };
+        let Ok(b1) = create_radial_brush(&self.rt, pal[1]) else {
+            return;
+        };
+        let Ok(b2) = create_radial_brush(&self.rt, pal[2]) else {
+            return;
+        };
+        let Ok(wg) = create_linear_brush(
+            &self.rt,
+            &[
+                (0.0, rgba(pal[0][0], pal[0][1], pal[0][2], 1.0)),
+                (0.5, rgba(pal[1][0], pal[1][1], pal[1][2], 0.94)),
+                (1.0, rgba(pal[2][0], pal[2][1], pal[2][2], 1.0)),
+            ],
+        ) else {
+            return;
+        };
+        *self.pal_brushes.borrow_mut() = Some(CachedPaletteBrushes {
+            palette: pal,
+            aura_blobs: [b0, b1, b2],
+            wave_grad: wg,
+        });
+    }
+
+    /// Рисует радиальное облако атмосферного свечения с переиспользованием GPU-кисти (0 аллокаций!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_cached_aura_blob(
         &self,
+        pal: RgbTriplet,
+        slot: usize,
         bounds: D2D_RECT_F,
         cx: f32,
         cy: f32,
         rx: f32,
         ry: f32,
-        rgb: [u8; 3],
         alpha: f32,
     ) {
         if alpha <= 0.004 {
             return;
         }
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: rgba(rgb[0], rgb[1], rgb[2], alpha),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.55,
-                color: rgba(rgb[0], rgb[1], rgb[2], alpha * 0.42),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: rgba(rgb[0], rgb[1], rgb[2], 0.0),
-            },
-        ];
-        unsafe {
-            let Ok(coll) =
-                self.rt
-                    .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            else {
-                return;
-            };
-            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                center: pt2(cx, cy),
-                gradientOriginOffset: pt2(0.0, 0.0),
-                radiusX: rx.max(1.0),
-                radiusY: ry.max(1.0),
-            };
-            if let Ok(rbrush) = self.rt.CreateRadialGradientBrush(&props, None, &coll) {
-                self.rt.FillRectangle(&bounds, &rbrush);
+        self.ensure_palette_brushes(pal);
+        if let Some(ref cached) = *self.pal_brushes.borrow() {
+            let b = &cached.aura_blobs[slot.min(2)];
+            unsafe {
+                b.SetCenter(pt2(cx, cy));
+                b.SetRadiusX(rx.max(1.0));
+                b.SetRadiusY(ry.max(1.0));
+                b.SetOpacity(alpha.clamp(0.0, 1.0));
+                self.rt.FillRectangle(&bounds, b);
             }
         }
     }
 
-    /// Рисует 3 плавных градиентных слоя аудио-волн Direct2D (`ID2D1PathGeometry`) под цвет обложки трека.
-    #[allow(clippy::too_many_arguments)]
+    /// Рисует 3 плавных градиентных слоя аудио-волн с кэшированной градиентной кистью и сглаженными Безье-сегментами.
     pub fn draw_audio_waves(
         &self,
         factories: &D2dSharedFactories,
         dock_rect: D2D_RECT_F,
-        c1: [u8; 3],
-        c2: [u8; 3],
-        c3: [u8; 3],
+        pal: RgbTriplet,
         wave_phase: f32,
         smooth_amp: f32,
         vibrancy_norm: f32,
@@ -519,40 +621,26 @@ impl HwndCanvas {
         if w < 40.0 || h < 20.0 {
             return;
         }
-        let base_opacity = (0.12 + vibrancy_norm * 0.88).clamp(0.0, 1.0);
+        self.ensure_palette_brushes(pal);
+        let Some(ref cached) = *self.pal_brushes.borrow() else {
+            return;
+        };
+
+        let base_opacity = (0.14 + vibrancy_norm * 0.86).clamp(0.0, 1.0);
+        unsafe {
+            cached
+                .wave_grad
+                .SetStartPoint(pt2(dock_rect.left, dock_rect.bottom));
+            cached
+                .wave_grad
+                .SetEndPoint(pt2(dock_rect.right, dock_rect.bottom));
+        }
 
         for layer in 0..3 {
             let lf = layer as f32;
-            let layer_alpha = (0.52 - lf * 0.13) * base_opacity;
-            let stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: rgba(c1[0], c1[1], c1[2], layer_alpha),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.5,
-                    color: rgba(c2[0], c2[1], c2[2], layer_alpha * 0.94),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: rgba(c3[0], c3[1], c3[2], layer_alpha),
-                },
-            ];
-
+            let layer_alpha = ((0.54 - lf * 0.13) * base_opacity).clamp(0.0, 1.0);
             unsafe {
-                let Ok(coll) =
-                    self.rt
-                        .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                else {
-                    continue;
-                };
-                let gprops = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: pt2(dock_rect.left, dock_rect.bottom),
-                    endPoint: pt2(dock_rect.right, dock_rect.bottom),
-                };
-                let Ok(gbrush) = self.rt.CreateLinearGradientBrush(&gprops, None, &coll) else {
-                    continue;
-                };
+                cached.wave_grad.SetOpacity(layer_alpha);
                 let Ok(geom): Result<ID2D1PathGeometry, _> = factories.d2d.CreatePathGeometry() else {
                     continue;
                 };
@@ -560,27 +648,27 @@ impl HwndCanvas {
                     continue;
                 };
 
-                let max_amp = 13.5 - lf * 2.8;
-                let amp = 2.4 + (max_amp - 2.4) * smooth_amp;
-                let freq = 0.0075 + lf * 0.0028;
-                let speed = wave_phase * (1.0 + lf * 0.32) + lf * 1.7;
-                let base_y = dock_rect.bottom - 22.0 - lf * 6.5;
+                let max_amp = 14.5 - lf * 3.0;
+                let amp = 2.6 + (max_amp - 2.6) * smooth_amp;
+                let freq = 0.0072 + lf * 0.0027;
+                let speed = wave_phase * (1.0 + lf * 0.34) + lf * 1.75;
+                let base_y = dock_rect.bottom - 23.0 - lf * 6.5;
 
                 sink.BeginFigure(pt2(dock_rect.left, dock_rect.bottom), D2D1_FIGURE_BEGIN_FILLED);
-                let steps = ((w / 10.0).ceil() as usize).clamp(16, 220);
+                let steps = ((w / 8.0).ceil() as usize).clamp(20, 240);
                 for s in 0..=steps {
                     let ratio = (s as f32) / (steps as f32);
                     let x = dock_rect.left + ratio * w;
                     let env = (ratio * std::f32::consts::PI).sin();
                     let y = base_y
                         + ((x - dock_rect.left) * freq + speed).sin() * amp * env
-                        + ((x - dock_rect.left) * freq * 1.8 - speed * 0.7).cos() * (amp * 0.45) * env;
+                        + ((x - dock_rect.left) * freq * 1.85 - speed * 0.72).cos() * (amp * 0.46) * env;
                     sink.AddLine(pt2(x, y));
                 }
                 sink.AddLine(pt2(dock_rect.right, dock_rect.bottom));
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 if sink.Close().is_ok() {
-                    self.rt.FillGeometry(&geom, &gbrush, None);
+                    self.rt.FillGeometry(&geom, &cached.wave_grad, None);
                 }
             }
         }
@@ -609,7 +697,7 @@ impl HwndCanvas {
         color: D2D1_COLOR_F,
         align: i32,
     ) {
-        if text.is_empty() || rect.right <= rect.left {
+        if text.is_empty() || rect.right <= rect.left || color.a <= 0.005 {
             return;
         }
         let utf16: Vec<u16> = text.encode_utf16().collect();
@@ -635,7 +723,6 @@ impl HwndCanvas {
         }
     }
 
-    /// Рисует вращающуюся дугу индикатора буферизации вокруг кнопки Play или обложки.
     pub fn draw_spinner_arc(
         &self,
         factories: &D2dSharedFactories,
@@ -682,7 +769,6 @@ impl HwndCanvas {
         }
     }
 
-    /// Рисует векторное сердечко лайка (залитое или контурное) через кривые Безье Direct2D.
     pub fn draw_heart_icon(
         &self,
         factories: &D2dSharedFactories,
@@ -767,6 +853,19 @@ impl HwndCanvas {
         self.fill_round(rect_f(cx + gap * 0.5, cy - h * 0.5, bw, h), 1.4, color);
     }
 
+    /// Анимированный мини-эквалайзер поверх играющего трека в списке (в стиле iOS Музыки).
+    pub fn draw_live_eq_bars(&self, cx: f32, cy: f32, phase: f32, color: D2D1_COLOR_F) {
+        let bar_w = 2.6;
+        let step = 4.6;
+        for i in 0..4 {
+            let fi = i as f32;
+            let wave = (phase * 4.2 + fi * 1.15).sin().abs();
+            let h = 4.5 + wave * 11.5;
+            let bx = cx + (fi - 1.5) * step - bar_w * 0.5;
+            self.fill_round(rect_f(bx, cy - h * 0.5, bar_w, h), 1.3, color);
+        }
+    }
+
     pub fn draw_skip_icon(
         &self,
         factories: &D2dSharedFactories,
@@ -794,19 +893,8 @@ impl HwndCanvas {
         self.fill_round(rect_f(bar_x, cy - 5.2, 1.9, 10.4), 0.9, color);
     }
 
-    /// Фирменный градиентный значок VK Музыки с 5 эквалайзерными полосками (статичный или анимированный).
     pub fn draw_brand_squircle(&self, r: D2D_RECT_F, radius: f32, anim_phase: Option<f32>) {
-        self.fill_linear_grad_round(
-            r,
-            radius,
-            pt2(r.left, r.top),
-            pt2(r.right, r.bottom),
-            &[
-                (0.0, rgba(0, 119, 255, 1.0)),
-                (0.52, rgba(143, 43, 255, 1.0)),
-                (1.0, rgba(255, 42, 138, 1.0)),
-            ],
-        );
+        self.fill_brand_round(r, radius, 1.0);
         self.stroke_round(r, radius, 1.0, rgba(255, 255, 255, 0.25));
 
         let w = r.right - r.left;
@@ -819,7 +907,7 @@ impl HwndCanvas {
 
         for (idx, &br) in base_ratios.iter().enumerate() {
             let mult = if let Some(ph) = anim_phase {
-                0.55 + 0.55 * ((ph * 3.8 + (idx as f32) * 0.85).sin().abs())
+                0.52 + 0.58 * ((ph * 3.8 + (idx as f32) * 0.85).sin().abs())
             } else {
                 1.0
             };
@@ -834,8 +922,65 @@ impl HwndCanvas {
     }
 }
 
-/// Декодирует JPEG/PNG/WebP в premultiplied `BGRA8` заданного размера с антиалиасингом скруглённых углов!
-pub fn decode_rounded_cover_bgra(bytes: &[u8], target_px: u32, corner_radius_px: f32) -> Option<(u32, u32, Vec<u8>)> {
+fn create_linear_brush(
+    rt: &ID2D1HwndRenderTarget,
+    stops: &[(f32, D2D1_COLOR_F)],
+) -> Result<ID2D1LinearGradientBrush, String> {
+    let raw: Vec<D2D1_GRADIENT_STOP> = stops
+        .iter()
+        .map(|&(position, color)| D2D1_GRADIENT_STOP { position, color })
+        .collect();
+    unsafe {
+        let coll = rt
+            .CreateGradientStopCollection(&raw, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .map_err(|e| format!("StopColl: {e}"))?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: pt2(0.0, 0.0),
+            endPoint: pt2(100.0, 100.0),
+        };
+        rt.CreateLinearGradientBrush(&props, None, &coll)
+            .map_err(|e| format!("LinearBrush: {e}"))
+    }
+}
+
+fn create_radial_brush(
+    rt: &ID2D1HwndRenderTarget,
+    rgb: [u8; 3],
+) -> Result<ID2D1RadialGradientBrush, String> {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgba(rgb[0], rgb[1], rgb[2], 1.0),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.55,
+            color: rgba(rgb[0], rgb[1], rgb[2], 0.42),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: rgba(rgb[0], rgb[1], rgb[2], 0.0),
+        },
+    ];
+    unsafe {
+        let coll = rt
+            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .map_err(|e| format!("RadialStops: {e}"))?;
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: pt2(50.0, 50.0),
+            gradientOriginOffset: pt2(0.0, 0.0),
+            radiusX: 50.0,
+            radiusY: 50.0,
+        };
+        rt.CreateRadialGradientBrush(&props, None, &coll)
+            .map_err(|e| format!("RadialBrush: {e}"))
+    }
+}
+
+pub fn decode_rounded_cover_bgra(
+    bytes: &[u8],
+    target_px: u32,
+    corner_radius_px: f32,
+) -> Option<(u32, u32, Vec<u8>)> {
     let img = image::load_from_memory(bytes).ok()?;
     let resized = img
         .resize_to_fill(target_px, target_px, FilterType::Triangle)
@@ -851,7 +996,6 @@ pub fn decode_rounded_cover_bgra(bytes: &[u8], target_px: u32, corner_radius_px:
         let xf = (x as f32) + 0.5;
         let yf = (y as f32) + 0.5;
 
-        // Антиалиасинг скруглённого прямоугольника через SDF (идеально гладкие углы на любом фоне!)
         let qx = (xf - wf * 0.5).abs() - (wf * 0.5 - rad);
         let qy = (yf - hf * 0.5).abs() - (hf * 0.5 - rad);
         let dist = (qx.max(0.0).hypot(qy.max(0.0))) + qx.min(0.0).max(qy.min(0.0)) - rad;

@@ -96,7 +96,13 @@ if ($fviSetup.FileDescription -ne "Установщик VK Музыки") { thro
 if ($fviUninst.FileDescription -ne "Удаление VK Музыки") { throw "Uninstaller Mojibake detected: '$($fviUninst.FileDescription)'!" }
 
 Write-Host " -> Запуск E2E самотестирования нативного плеера (VK Music.exe --self-test)..."
+$repFile = Join-Path $env:TEMP "vkm-selftest-report.txt"
+Remove-Item -Force -ErrorAction SilentlyContinue $repFile
 $pPlayer = Start-Process -FilePath (Join-Path $distApp "VK Music.exe") -ArgumentList "--self-test" -Wait -PassThru
+if (Test-Path $repFile) {
+    Write-Host "    $(Get-Content $repFile -Raw)"
+    Remove-Item -Force -ErrorAction SilentlyContinue $repFile
+}
 if ($pPlayer.ExitCode -ne 0) { throw "VK Music.exe --self-test failed with code $($pPlayer.ExitCode)" }
 
 $tmpInstallTest = Join-Path $env:TEMP ("vkm-rust-e2e-inst-" + [guid]::NewGuid().ToString("N").Substring(0, 8))

@@ -89,6 +89,7 @@ enum WorkerCmd {
     ClearCachesSafely {
         reply: mpsc::Sender<CacheStats>,
     },
+    InternalMediaOpened,
     InternalMediaEnded,
     InternalStateChanged,
     InternalMediaFailed(String),
@@ -309,12 +310,19 @@ fn run_mta_audio_worker(
     if let Ok(internal_smtc) = player.SystemMediaTransportControls() {
         let _ = internal_smtc.SetIsEnabled(false);
     }
+    let _ = player.SetAutoPlay(true);
 
     let gain = if initial_muted { 0.0 } else { ui_to_gain(initial_volume) };
     let _ = player.SetVolume(gain);
     if let Ok(sess) = player.PlaybackSession() {
         let _ = sess.SetPlaybackRate(initial_rate.clamp(0.5, 2.5));
     }
+
+    let tx_open = cmd_tx.clone();
+    let _opened_tok = player.MediaOpened(&TypedEventHandler::new(move |_, _| {
+        let _ = tx_open.send(WorkerCmd::InternalMediaOpened);
+        Ok(())
+    }));
 
     let tx_end = cmd_tx.clone();
     let _ended_tok = player.MediaEnded(&TypedEventHandler::new(move |_, _| {
@@ -350,6 +358,8 @@ fn run_mta_audio_worker(
     let mut active_seq: u64 = 0;
     let mut current_rate = initial_rate.clamp(0.5, 2.5);
     let mut last_prefetch_key = String::new();
+    let mut want_playing = false;
+    let mut play_requested_at: Option<Instant> = None;
 
     log_info("AUDIO", "Native MTA WinRT AudioEngine started cleanly");
 
@@ -379,6 +389,8 @@ fn run_mta_audio_worker(
                         continue;
                     }
                     active_seq = seq;
+                    want_playing = true;
+                    play_requested_at = Some(Instant::now());
                     active_res.close_all(&player);
                     telemetry.is_buffering.store(true, Ordering::SeqCst);
                     let _ = proxy.send_event(UserEvent::WakeUi);
@@ -409,7 +421,6 @@ fn run_mta_audio_worker(
                         ) {
                             telemetry.is_buffering.store(false, Ordering::SeqCst);
                             telemetry.is_playing.store(true, Ordering::SeqCst);
-                            sync_session_metrics(&player, &telemetry);
                             let _ = proxy.send_event(UserEvent::AudioStateChanged);
                             if let Some(next_tr) = prefetch_next {
                                 maybe_spawn_prefetch(
@@ -478,6 +489,8 @@ fn run_mta_audio_worker(
                         continue;
                     }
                     active_seq = seq;
+                    want_playing = true;
+                    play_requested_at = Some(Instant::now());
                     active_res.close_all(&player);
                     if open_local_stream_into_player(
                         &player,
@@ -489,7 +502,6 @@ fn run_mta_audio_worker(
                     ) {
                         telemetry.is_buffering.store(false, Ordering::SeqCst);
                         telemetry.is_playing.store(true, Ordering::SeqCst);
-                        sync_session_metrics(&player, &telemetry);
                         let _ = proxy.send_event(UserEvent::AudioStateChanged);
                     } else {
                         telemetry.is_buffering.store(false, Ordering::SeqCst);
@@ -508,6 +520,8 @@ fn run_mta_audio_worker(
                     if seq != telemetry.play_seq.load(Ordering::SeqCst) {
                         continue;
                     }
+                    want_playing = true;
+                    play_requested_at = Some(Instant::now());
                     active_res.close_all(&player);
                     if open_local_stream_into_player(
                         &player,
@@ -519,7 +533,6 @@ fn run_mta_audio_worker(
                     ) {
                         telemetry.is_buffering.store(false, Ordering::SeqCst);
                         telemetry.is_playing.store(true, Ordering::SeqCst);
-                        sync_session_metrics(&player, &telemetry);
                         let _ = proxy.send_event(UserEvent::AudioStateChanged);
                     } else {
                         let _ = fs::remove_file(&path);
@@ -539,7 +552,6 @@ fn run_mta_audio_worker(
                     if open_hls_into_player(&player, &mut active_res, &url, current_rate) {
                         telemetry.is_buffering.store(false, Ordering::SeqCst);
                         telemetry.is_playing.store(true, Ordering::SeqCst);
-                        sync_session_metrics(&player, &telemetry);
                         let _ = proxy.send_event(UserEvent::AudioStateChanged);
                     } else {
                         telemetry.is_buffering.store(false, Ordering::SeqCst);
@@ -564,9 +576,13 @@ fn run_mta_audio_worker(
                     if active_res.source.is_some() {
                         let currently_playing = telemetry.is_playing.load(Ordering::SeqCst);
                         if currently_playing {
+                            want_playing = false;
+                            play_requested_at = None;
                             let _ = player.Pause();
                             telemetry.is_playing.store(false, Ordering::SeqCst);
                         } else {
+                            want_playing = true;
+                            play_requested_at = Some(Instant::now());
                             let _ = player.Play();
                             telemetry.is_playing.store(true, Ordering::SeqCst);
                         }
@@ -577,9 +593,13 @@ fn run_mta_audio_worker(
                 WorkerCmd::SetPlaying(play) => {
                     if active_res.source.is_some() {
                         if play {
+                            want_playing = true;
+                            play_requested_at = Some(Instant::now());
                             let _ = player.Play();
                             telemetry.is_playing.store(true, Ordering::SeqCst);
                         } else {
+                            want_playing = false;
+                            play_requested_at = None;
                             let _ = player.Pause();
                             telemetry.is_playing.store(false, Ordering::SeqCst);
                         }
@@ -648,6 +668,8 @@ fn run_mta_audio_worker(
                 }
 
                 WorkerCmd::Stop => {
+                    want_playing = false;
+                    play_requested_at = None;
                     active_res.close_all(&player);
                     telemetry.is_playing.store(false, Ordering::SeqCst);
                     telemetry.is_buffering.store(false, Ordering::SeqCst);
@@ -658,7 +680,7 @@ fn run_mta_audio_worker(
                 WorkerCmd::ClearCachesSafely { reply } => {
                     // Если сейчас открыт локальный .mp3 из turbo-cache/audio, переносим его в InMemoryRandomAccessStream,
                     // закрываем файловый дескриптор ОС, очищаем весь SSD-кэш в 0.0 МБ и бесшовно продолжаем играть!
-                    let mut resume_snapshot: Option<(Vec<u8>, i64, bool)> = None;
+                    let mut resume_snapshot: Option<(Vec<u8>, &'static str, i64, bool)> = None;
                     if let Some(ref fpath) = active_res.file_path {
                         if fpath.starts_with(turbo_cache.turbo_dir()) {
                             let pos_ticks = player
@@ -668,8 +690,17 @@ fn run_mta_audio_worker(
                                 .map(|t| t.Duration)
                                 .unwrap_or(0);
                             let was_playing = telemetry.is_playing.load(Ordering::SeqCst);
+                            let mime = if fpath
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map_or(false, |e| e.eq_ignore_ascii_case("wav"))
+                            {
+                                "audio/wav"
+                            } else {
+                                "audio/mpeg"
+                            };
                             if let Ok(bytes) = fs::read(fpath) {
-                                resume_snapshot = Some((bytes, pos_ticks, was_playing));
+                                resume_snapshot = Some((bytes, mime, pos_ticks, was_playing));
                             }
                             active_res.close_all(&player);
                         }
@@ -677,7 +708,7 @@ fn run_mta_audio_worker(
 
                     let stats = turbo_cache.clear_all_caches();
 
-                    if let Some((bytes, pos_ticks, was_playing)) = resume_snapshot {
+                    if let Some((bytes, mime, pos_ticks, was_playing)) = resume_snapshot {
                         if let Ok(ms) = InMemoryRandomAccessStream::new() {
                             if let Ok(writer) = DataWriter::CreateDataWriter(&ms) {
                                 if writer.WriteBytes(&bytes).is_ok() {
@@ -689,7 +720,7 @@ fn run_mta_audio_worker(
                                     }
                                     let _ = writer.DetachStream();
                                     let _ = ms.Seek(0);
-                                    if let Ok(src) = MediaSource::CreateFromStream(&ms, &HSTRING::from("audio/mpeg")) {
+                                    if let Ok(src) = MediaSource::CreateFromStream(&ms, &HSTRING::from(mime)) {
                                         if player.SetSource(&src).is_ok() {
                                             active_res.source = Some(src);
                                             active_res.mem_stream = Some(ms);
@@ -710,7 +741,19 @@ fn run_mta_audio_worker(
                     let _ = reply.send(stats);
                 }
 
+                WorkerCmd::InternalMediaOpened => {
+                    if want_playing && active_res.source.is_some() {
+                        let _ = player.Play();
+                        telemetry.is_playing.store(true, Ordering::SeqCst);
+                        telemetry.is_buffering.store(false, Ordering::SeqCst);
+                    }
+                    sync_session_metrics(&player, &telemetry, want_playing, play_requested_at);
+                    let _ = proxy.send_event(UserEvent::AudioStateChanged);
+                }
+
                 WorkerCmd::InternalMediaEnded => {
+                    want_playing = false;
+                    play_requested_at = None;
                     telemetry.is_playing.store(false, Ordering::SeqCst);
                     telemetry.is_buffering.store(false, Ordering::SeqCst);
                     log_info("AUDIO", format!("Track ended naturally (seq={active_seq})"));
@@ -718,6 +761,8 @@ fn run_mta_audio_worker(
                 }
 
                 WorkerCmd::InternalMediaFailed(msg) => {
+                    want_playing = false;
+                    play_requested_at = None;
                     telemetry.is_playing.store(false, Ordering::SeqCst);
                     telemetry.is_buffering.store(false, Ordering::SeqCst);
                     log_warn("AUDIO", format!("WinRT MediaFailed (seq={active_seq}): {msg}"));
@@ -728,13 +773,13 @@ fn run_mta_audio_worker(
                 }
 
                 WorkerCmd::InternalStateChanged => {
-                    sync_session_metrics(&player, &telemetry);
+                    sync_session_metrics(&player, &telemetry, want_playing, play_requested_at);
                     let _ = proxy.send_event(UserEvent::AudioStateChanged);
                 }
             },
 
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                sync_session_metrics(&player, &telemetry);
+                sync_session_metrics(&player, &telemetry, want_playing, play_requested_at);
             }
 
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -746,7 +791,12 @@ fn run_mta_audio_worker(
     }
 }
 
-fn sync_session_metrics(player: &MediaPlayer, telemetry: &AudioTelemetry) {
+fn sync_session_metrics(
+    player: &MediaPlayer,
+    telemetry: &AudioTelemetry,
+    want_playing: bool,
+    play_requested_at: Option<Instant>,
+) {
     let Ok(sess) = player.PlaybackSession() else {
         return;
     };
@@ -760,8 +810,16 @@ fn sync_session_metrics(player: &MediaPlayer, telemetry: &AudioTelemetry) {
                 telemetry.is_buffering.store(true, Ordering::Relaxed);
             }
             MediaPlaybackState::Paused => {
-                telemetry.is_playing.store(false, Ordering::Relaxed);
-                telemetry.is_buffering.store(false, Ordering::Relaxed);
+                if want_playing
+                    && play_requested_at.map_or(false, |t| t.elapsed() < Duration::from_millis(850))
+                {
+                    let _ = player.Play();
+                    telemetry.is_playing.store(true, Ordering::Relaxed);
+                    telemetry.is_buffering.store(false, Ordering::Relaxed);
+                } else {
+                    telemetry.is_playing.store(false, Ordering::Relaxed);
+                    telemetry.is_buffering.store(false, Ordering::Relaxed);
+                }
             }
             _ => {}
         }
@@ -790,20 +848,28 @@ fn open_local_stream_into_player(
     audio_key: &str,
     playback_rate: f64,
 ) -> bool {
-    let Ok(op) = FileRandomAccessStream::OpenAsync(
+    let fstream = match FileRandomAccessStream::OpenAsync(
         &HSTRING::from(path.to_string_lossy().as_ref()),
         FileAccessMode::Read,
-    ) else {
-        return false;
+    )
+    .and_then(|op| op.get())
+    {
+        Ok(s) => s,
+        Err(e) => {
+            log_warn("AUDIO", format!("FileRandomAccessStream::OpenAsync failed for {}: {e}", path.display()));
+            return false;
+        }
     };
-    let Ok(fstream) = op.get() else {
-        return false;
+    let src = match MediaSource::CreateFromStream(&fstream, &HSTRING::from(mime)) {
+        Ok(s) => s,
+        Err(e) => {
+            log_warn("AUDIO", format!("MediaSource::CreateFromStream({mime}) failed: {e}"));
+            let _ = fstream.Close();
+            return false;
+        }
     };
-    let Ok(src) = MediaSource::CreateFromStream(&fstream, &HSTRING::from(mime)) else {
-        let _ = fstream.Close();
-        return false;
-    };
-    if player.SetSource(&src).is_err() {
+    if let Err(e) = player.SetSource(&src) {
+        log_warn("AUDIO", format!("MediaPlayer::SetSource failed: {e}"));
         let _ = src.Close();
         let _ = fstream.Close();
         return false;

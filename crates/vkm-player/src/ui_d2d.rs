@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::f32::consts::TAU;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tao::keyboard::{Key, KeyCode, ModifiersState};
@@ -11,7 +13,7 @@ use vkm_core::vk_api::{SectionKind, VkPlaylist, VkSectionView, VkTrack};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::d2d_kit::{
-    pt2, pt_in_rect, rect_f, rgba, D2dSharedFactories, EndDrawOutcome, HwndCanvas,
+    ease_out_cubic, pt2, pt_in_rect, rect_f, rgba, D2dSharedFactories, EndDrawOutcome, HwndCanvas,
 };
 
 #[derive(Debug, Clone)]
@@ -76,11 +78,18 @@ enum ActiveDrag {
     Scrollbar(D2D_RECT_F),
 }
 
+struct OutgoingSectionState {
+    kind: SectionKind,
+    view: Arc<VkSectionView>,
+    scroll_y: f32,
+    dir_sign: f32,
+}
+
 pub struct PlayerViewModel<'a> {
     pub active_kind: &'a SectionKind,
     pub can_go_back: bool,
     pub can_go_forward: bool,
-    pub section: Option<&'a VkSectionView>,
+    pub section: Option<&'a Arc<VkSectionView>>,
     pub is_loading_section: bool,
     pub section_error: Option<&'a str>,
     pub has_session: bool,
@@ -115,7 +124,7 @@ pub struct UiD2dState {
     seek_guard_until: Option<Instant>,
     committed_seek_secs: f64,
 
-    // Поиск с полной поддержкой кириллицы, UTF-8 границ, выделения и буфера обмена
+    // Поиск с полной поддержкой кириллицы, UTF-8 границ и буфера обмена
     pub search_query: String,
     search_cursor_byte: usize,
     pub search_focused: bool,
@@ -123,29 +132,44 @@ pub struct UiD2dState {
     pub subbar_chips: Vec<(String, String)>,
     pub active_chip_idx: usize,
 
-    // Инерционный виртуализированный скролл центральной сцены
+    // Инерционный скролл ProMotion + анимированное проявление треков и плейлистов при прокрутке
     pub scroll_y: f32,
     pub target_scroll_y: f32,
+    scroll_dir_sign: f32,
     max_scroll_y: f32,
+    row_reveal: HashMap<u32, f32>,
+    pl_reveal: HashMap<u32, f32>,
+    hover_glows: HashMap<u32, f32>,
 
-    // Настройки, тосты и баннеры
+    // Плавные стеклянные переходы между разделами и скользящая плашка навигации (iOS VK Music style)
+    outgoing_sec: Option<OutgoingSectionState>,
+    pub sec_trans_t: f32,
+    nav_pill_y: f32,
+    nav_pill_initialized: bool,
+
+    // Настройки, тосты и баннеры с пружинной прозрачностью
     pub settings_open: bool,
+    settings_anim_t: f32,
     pub update_banner_dismissed: bool,
+    update_anim_t: f32,
+    offline_anim_t: f32,
     toast_text: String,
     toast_until: Option<Instant>,
+    toast_anim_t: f32,
     last_titlebar_click: Option<Instant>,
 
-    // Плавные анимации Direct2D (60-144 FPS, 0 зависаний после трея!)
+    // Плавные анимации Direct2D (60-240 FPS VSync, работают непрерывно даже без мыши на окне!)
     current_palette: [[f32; 3]; 3],
     target_palette: [[f32; 3]; 3],
     pub wave_phase: f32,
     pub aura_phase: f32,
     smooth_wave_amp: f32,
+    cover_play_scale: f32,
     loader_phase: f32,
     caret_phase: f32,
     last_frame_instant: Option<Instant>,
 
-    // Двойной буфер кроссфейда обложки
+    // Двойной буфер кроссфейда обложки в плеере
     cur_cover_url: String,
     prev_cover_url: String,
     cover_fade: f32,
@@ -156,7 +180,7 @@ impl UiD2dState {
         let pal_f = palette_to_f32(initial_palette);
         Self {
             canvas: None,
-            hits: Vec::with_capacity(96),
+            hits: Vec::with_capacity(112),
             cursor_x: -100.0,
             cursor_y: -100.0,
             modifiers: ModifiersState::empty(),
@@ -172,17 +196,30 @@ impl UiD2dState {
             active_chip_idx: 0,
             scroll_y: 0.0,
             target_scroll_y: 0.0,
+            scroll_dir_sign: 1.0,
             max_scroll_y: 0.0,
+            row_reveal: HashMap::with_capacity(48),
+            pl_reveal: HashMap::with_capacity(24),
+            hover_glows: HashMap::with_capacity(64),
+            outgoing_sec: None,
+            sec_trans_t: 1.0,
+            nav_pill_y: 148.0,
+            nav_pill_initialized: false,
             settings_open: false,
+            settings_anim_t: 0.0,
             update_banner_dismissed: false,
+            update_anim_t: 0.0,
+            offline_anim_t: 0.0,
             toast_text: String::new(),
             toast_until: None,
+            toast_anim_t: 0.0,
             last_titlebar_click: None,
             current_palette: pal_f,
             target_palette: pal_f,
             wave_phase: 0.0,
             aura_phase: 0.0,
             smooth_wave_amp: 0.18,
+            cover_play_scale: 0.94,
             loader_phase: 0.0,
             caret_phase: 0.0,
             last_frame_instant: None,
@@ -192,7 +229,6 @@ impl UiD2dState {
         }
     }
 
-    /// Вызывается при уходе в трей: полностью освобождает GPU swapchain и текстуры обложек (`~4-8 МБ` экономии!).
     pub fn release_gpu_resources_for_tray(&mut self) {
         self.canvas = None;
         self.active_drag = ActiveDrag::None;
@@ -203,7 +239,6 @@ impl UiD2dState {
         self.canvas.is_some()
     }
 
-    /// Вызывается при выходе из трея: сбрасывает дельту времени и мгновенно будит рендер без скачков и фризов!
     pub fn on_restore_from_tray(&mut self, window: &Window) {
         self.last_frame_instant = Some(Instant::now());
         window.request_redraw();
@@ -238,9 +273,33 @@ impl UiD2dState {
         self.toast_until = Some(Instant::now() + Duration::from_millis(2400));
     }
 
-    pub fn reset_scroll(&mut self) {
+    /// Запускает стеклянный кроссфейд-слайд при переходе между разделами!
+    pub fn begin_section_transition(
+        &mut self,
+        prev_kind: SectionKind,
+        prev_view: Option<Arc<VkSectionView>>,
+        next_kind: &SectionKind,
+    ) {
+        let prev_ord = section_order_index(&prev_kind);
+        let next_ord = section_order_index(next_kind);
+        let dir_sign = if next_ord >= prev_ord { 1.0 } else { -1.0 };
+
+        if let Some(view) = prev_view {
+            if prev_kind != *next_kind {
+                self.outgoing_sec = Some(OutgoingSectionState {
+                    kind: prev_kind,
+                    view,
+                    scroll_y: self.scroll_y,
+                    dir_sign,
+                });
+                self.sec_trans_t = 0.0;
+            }
+        }
         self.scroll_y = 0.0;
         self.target_scroll_y = 0.0;
+        self.scroll_dir_sign = 1.0;
+        self.row_reveal.clear();
+        self.pl_reveal.clear();
     }
 
     pub fn configure_chips_for_section(&mut self, kind: &SectionKind) {
@@ -334,7 +393,6 @@ impl UiD2dState {
         }
         let ctrl = self.modifiers.control_key() && !self.modifiers.alt_key();
 
-        // Физические коды клавиш работают идентично на русской (ЙЦУКЕН) и английской (QWERTY) раскладках!
         if ctrl {
             match physical_key {
                 KeyCode::KeyK => {
@@ -485,7 +543,6 @@ impl UiD2dState {
             return None;
         }
 
-        // Глобальные хоткеи плеера (когда фокус НЕ в строке поиска)
         if !ctrl && !self.modifiers.alt_key() && !self.modifiers.super_key() {
             match logical_key {
                 Key::Space => return Some(UiAction::TogglePlay),
@@ -521,7 +578,9 @@ impl UiD2dState {
         }
 
         if !is_mini && self.cursor_y > 46.0 && self.cursor_y < win_h - 92.0 {
-            self.target_scroll_y = (self.target_scroll_y - delta_y * 68.0).clamp(0.0, self.max_scroll_y);
+            self.scroll_dir_sign = if delta_y < 0.0 { 1.0 } else { -1.0 };
+            self.target_scroll_y =
+                (self.target_scroll_y - delta_y * 84.0).clamp(0.0, self.max_scroll_y);
             window.request_redraw();
         }
         None
@@ -542,15 +601,18 @@ impl UiD2dState {
         match self.active_drag {
             ActiveDrag::None => None,
             ActiveDrag::Seek(r) => {
-                self.drag_seek_ratio = ((self.cursor_x - r.left) / (r.right - r.left).max(1.0)).clamp(0.0, 1.0);
+                self.drag_seek_ratio =
+                    ((self.cursor_x - r.left) / (r.right - r.left).max(1.0)).clamp(0.0, 1.0);
                 None
             }
             ActiveDrag::Volume(r) => {
-                let ratio = ((self.cursor_x - r.left) / (r.right - r.left).max(1.0)).clamp(0.0, 1.0);
+                let ratio =
+                    ((self.cursor_x - r.left) / (r.right - r.left).max(1.0)).clamp(0.0, 1.0);
                 Some(UiAction::SetVolume(f64::from(ratio)))
             }
             ActiveDrag::Vibrancy(r) => {
-                let ratio = ((self.cursor_x - r.left) / (r.right - r.left).max(1.0)).clamp(0.0, 1.0);
+                let ratio =
+                    ((self.cursor_x - r.left) / (r.right - r.left).max(1.0)).clamp(0.0, 1.0);
                 let vib = (10.0 + ratio * 90.0).round().clamp(10.0, 100.0) as u8;
                 let mut next_fx = fx;
                 next_fx.vibrancy = vib;
@@ -558,11 +620,20 @@ impl UiD2dState {
             }
             ActiveDrag::Scrollbar(r) => {
                 let ratio = ((self.cursor_y - r.top) / (r.bottom - r.top).max(1.0)).clamp(0.0, 1.0);
-                self.target_scroll_y = ratio * self.max_scroll_y;
-                self.scroll_y = self.target_scroll_y;
+                let next_s = ratio * self.max_scroll_y;
+                self.scroll_dir_sign = if next_s >= self.scroll_y { 1.0 } else { -1.0 };
+                self.target_scroll_y = next_s;
+                self.scroll_y = next_s;
                 None
             }
         }
+    }
+
+    pub fn on_cursor_left(&mut self, window: &Window) {
+        // Убираем ховер-координату при уходе мыши за пределы окна, НЕ останавливая VSync-анимации!
+        self.cursor_x = -200.0;
+        self.cursor_y = -200.0;
+        window.request_redraw();
     }
 
     pub fn on_mouse_input(
@@ -597,14 +668,12 @@ impl UiD2dState {
         let win_w = (sz.width as f32) / scale;
         let win_h = (sz.height as f32) / scale;
 
-        // 1. 8-сторонний ресайз безрамочного окна (в обычном не развернутом режиме)
         if !is_mini && !is_maximized {
             if let Some(dir) = hit_resize_border(x, y, win_w, win_h) {
                 return Some(UiAction::ResizeWindow(dir));
             }
         }
 
-        // 2. Проверяем интерактивные зоны сверху вниз (обратный порядок слоев Z)
         let mut clicked_target: Option<HitTarget> = None;
         for (rect, target) in self.hits.iter().rev() {
             if pt_in_rect(rect, x, y) {
@@ -613,7 +682,6 @@ impl UiD2dState {
             }
         }
 
-        // Закрываем настройки при клике мимо поповера
         if self.settings_open {
             let pop_rect = rect_f(win_w - 342.0, 54.0, 328.0, 340.0);
             if !pt_in_rect(&pop_rect, x, y)
@@ -715,7 +783,6 @@ impl UiD2dState {
             }
         }
 
-        // Перетаскивание окна за шапку (или двойной клик для разворота)
         let tb_h = if is_mini { 32.0 } else { 46.0 };
         if y <= tb_h {
             let now = Instant::now();
@@ -734,7 +801,6 @@ impl UiD2dState {
         None
     }
 
-    /// Главный кадр рендера Direct2D (возвращает `true`, если нужен следующий VSync-кадр анимации).
     pub fn render(
         &mut self,
         factories: &D2dSharedFactories,
@@ -761,17 +827,7 @@ impl UiD2dState {
                 self.canvas = Some(c);
             }
         }
-        let Some(ref mut c) = self.canvas else {
-            return false;
-        };
 
-        // Если окно перекрыто / экран погашен — не крутим цикл впустую!
-        if c.is_occluded() {
-            self.last_frame_instant = None;
-            return false;
-        }
-
-        // Честный delta-time с защитой от скачков после паузы/трея
         let now = Instant::now();
         let dt = self
             .last_frame_instant
@@ -779,7 +835,7 @@ impl UiD2dState {
             .unwrap_or(1.0 / 60.0);
         self.last_frame_instant = Some(now);
 
-        // 1. Обновление кроссфейда обложки
+        // 1. Кроссфейд обложки и масштаб в такт Play/Pause (как в iOS Музыке)
         let next_cov = vm
             .current_track
             .map(|t| t.cover_url.as_str())
@@ -789,11 +845,14 @@ impl UiD2dState {
             self.cover_fade = 0.0;
         }
         if self.cover_fade < 1.0 {
-            self.cover_fade = (self.cover_fade + dt * 4.2).min(1.0);
+            self.cover_fade = (self.cover_fade + dt * 4.5).min(1.0);
         }
+        let target_cov_scale = if vm.is_playing { 1.0 } else { 0.93 };
+        let cov_scale_diff = target_cov_scale - self.cover_play_scale;
+        self.cover_play_scale += cov_scale_diff * (1.0 - (-dt * 10.0).exp());
 
         // 2. Плавный перелив палитры обложки
-        let blend = 1.0 - (-dt * 2.1).exp();
+        let blend = 1.0 - (-dt * 2.2).exp();
         let mut color_transitioning = false;
         for i in 0..3 {
             for ch in 0..3 {
@@ -805,109 +864,145 @@ impl UiD2dState {
             }
         }
 
-        // 3. Амплитуда и фаза аудио-волн (строго по модулю TAU — 0 потери точности f32 за сутки!)
+        // 3. Аудио-волны и фоновое свечение (строго по модулю TAU)
         let target_amp = if vm.is_playing { 1.0 } else { 0.0 };
         let amp_diff = target_amp - self.smooth_wave_amp;
-        let amp_transitioning = amp_diff.abs() > 0.01;
-        self.smooth_wave_amp += amp_diff * (1.0 - (-dt * 5.2).exp());
+        let amp_transitioning = amp_diff.abs() > 0.008;
+        self.smooth_wave_amp += amp_diff * (1.0 - (-dt * 5.6).exp());
 
         if vm.is_playing || amp_transitioning {
-            self.wave_phase = (self.wave_phase + dt * 2.05).rem_euclid(TAU);
-            self.aura_phase = (self.aura_phase + dt * 0.78).rem_euclid(TAU);
+            self.wave_phase = (self.wave_phase + dt * 2.15).rem_euclid(TAU);
+            self.aura_phase = (self.aura_phase + dt * 0.82).rem_euclid(TAU);
         } else if color_transitioning {
             self.aura_phase = (self.aura_phase + dt * 0.28).rem_euclid(TAU);
         }
 
-        if vm.is_buffering || vm.is_loading_section {
-            self.loader_phase = (self.loader_phase + dt * 2.4).rem_euclid(TAU);
+        if vm.is_buffering || vm.is_loading_section || !vm.has_session {
+            self.loader_phase = (self.loader_phase + dt * 2.45).rem_euclid(TAU);
         }
         if self.search_focused {
-            self.caret_phase = (self.caret_phase + dt * 2.0).rem_euclid(TAU);
+            self.caret_phase = (self.caret_phase + dt * 2.1).rem_euclid(TAU);
         }
 
-        // 4. Плавная инерция скролла
-        self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_y);
-        let scroll_diff = self.target_scroll_y - self.scroll_y;
-        let scrolling_active = scroll_diff.abs() > 0.35;
-        if scrolling_active {
-            self.scroll_y += scroll_diff * (1.0 - (-dt * 16.0).exp());
-        } else {
-            self.scroll_y = self.target_scroll_y;
+        // 4. Стеклянный переход между разделами (250 мс)
+        if self.sec_trans_t < 1.0 {
+            self.sec_trans_t = (self.sec_trans_t + dt * 4.0).min(1.0);
+            if self.sec_trans_t >= 1.0 {
+                self.outgoing_sec = None;
+            }
         }
+
+        // 5. Пружинные переходы стеклянных поповеров и плашек (iOS Liquid Glass)
+        let step_anim = |cur: &mut f32, open: bool, speed: f32| -> bool {
+            let tgt = if open { 1.0 } else { 0.0 };
+            let d = tgt - *cur;
+            if d.abs() > 0.006 {
+                *cur = (*cur + d * (1.0 - (-dt * speed).exp())).clamp(0.0, 1.0);
+                true
+            } else {
+                *cur = tgt;
+                false
+            }
+        };
+        let settings_moving = step_anim(&mut self.settings_anim_t, self.settings_open, 18.0);
+        let show_upd = !self.update_banner_dismissed
+            && vm
+                .update_state
+                .map_or(false, |u| matches!(u.status.as_str(), "available" | "downloading" | "error"));
+        let upd_moving = step_anim(&mut self.update_anim_t, show_upd, 15.0);
+        let show_off = !vm.is_online || vm.reconnected_flash;
+        let off_moving = step_anim(&mut self.offline_anim_t, show_off, 15.0);
 
         if let Some(until) = self.toast_until {
             if now >= until {
                 self.toast_until = None;
-                self.toast_text.clear();
             }
         }
+        let toast_moving = step_anim(&mut self.toast_anim_t, self.toast_until.is_some(), 16.0);
+        if self.toast_anim_t <= 0.01 && self.toast_until.is_none() {
+            self.toast_text.clear();
+        }
 
-        let pal = [
-            [
-                self.current_palette[0][0].round().clamp(0.0, 255.0) as u8,
-                self.current_palette[0][1].round().clamp(0.0, 255.0) as u8,
-                self.current_palette[0][2].round().clamp(0.0, 255.0) as u8,
-            ],
-            [
-                self.current_palette[1][0].round().clamp(0.0, 255.0) as u8,
-                self.current_palette[1][1].round().clamp(0.0, 255.0) as u8,
-                self.current_palette[1][2].round().clamp(0.0, 255.0) as u8,
-            ],
-            [
-                self.current_palette[2][0].round().clamp(0.0, 255.0) as u8,
-                self.current_palette[2][1].round().clamp(0.0, 255.0) as u8,
-                self.current_palette[2][2].round().clamp(0.0, 255.0) as u8,
-            ],
-        ];
+        // 6. Плавная инерция прокрутки ProMotion
+        self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_y);
+        let scroll_diff = self.target_scroll_y - self.scroll_y;
+        let scrolling_active = scroll_diff.abs() > 0.25;
+        if scrolling_active {
+            self.scroll_y += scroll_diff * (1.0 - (-dt * 18.5).exp());
+        } else {
+            self.scroll_y = self.target_scroll_y;
+        }
+
+        let pal = self.current_palette_u8();
         let vibrancy_norm = f32::from(vm.fx.vibrancy.clamp(10, 100)) / 100.0;
+
+        let Some(ref mut c) = self.canvas else {
+            return false;
+        };
 
         self.hits.clear();
         c.begin_draw();
-        c.clear(rgba(3, 3, 6, 1.0));
+        c.clear(rgba(4, 4, 8, 1.0));
 
-        // ================= АТМОСФЕРНЫЙ ГРАДИЕНТ НИЖНЕЙ ПОЛОВИНЫ ОКНА =================
+        // ================= АТМОСФЕРНЫЙ ГРАДИЕНТ ПОД ЦВЕТ ОБЛОЖКИ =================
         if vm.fx.aura {
-            let aura_alpha = vibrancy_norm * 0.56;
-            let aura_bounds = rect_f(0.0, win_h * 0.32, win_w, win_h * 0.68);
-            c.draw_radial_aura_blob(
+            let aura_alpha = vibrancy_norm * 0.58;
+            let aura_bounds = rect_f(0.0, 0.0, win_w, win_h);
+            // Мягкое верхнее эхо в стиле iOS 18 Музыки + глубокое нижнее свечение
+            c.draw_cached_aura_blob(
+                pal,
+                0,
                 aura_bounds,
-                win_w * (0.20 + (self.aura_phase * 0.7).sin() * 0.08),
+                win_w * (0.22 + (self.aura_phase * 0.7).sin() * 0.08),
                 win_h * (0.86 + (self.aura_phase * 0.55).cos() * 0.06),
+                win_w * 0.50,
+                win_h * 0.46,
+                aura_alpha * 0.86,
+            );
+            c.draw_cached_aura_blob(
+                pal,
+                1,
+                aura_bounds,
+                win_w * (0.55 + (self.aura_phase * 0.62).cos() * 0.10),
+                win_h * (0.90 + (self.aura_phase * 0.8).sin() * 0.05),
                 win_w * 0.48,
                 win_h * 0.44,
-                pal[0],
-                aura_alpha * 0.85,
-            );
-            c.draw_radial_aura_blob(
-                aura_bounds,
-                win_w * (0.54 + (self.aura_phase * 0.62).cos() * 0.10),
-                win_h * (0.90 + (self.aura_phase * 0.8).sin() * 0.05),
-                win_w * 0.46,
-                win_h * 0.42,
-                pal[1],
                 aura_alpha * 0.78,
             );
-            c.draw_radial_aura_blob(
+            c.draw_cached_aura_blob(
+                pal,
+                2,
                 aura_bounds,
                 win_w * (0.86 + (self.aura_phase * 0.5 + 1.8).sin() * 0.08),
                 win_h * (0.84 + (self.aura_phase * 0.72 + 1.1).cos() * 0.06),
-                win_w * 0.44,
-                win_h * 0.40,
-                pal[2],
+                win_w * 0.46,
+                win_h * 0.42,
                 aura_alpha * 0.82,
+            );
+            c.draw_cached_aura_blob(
+                pal,
+                0,
+                aura_bounds,
+                win_w * 0.36,
+                win_h * 0.12,
+                win_w * 0.45,
+                win_h * 0.28,
+                aura_alpha * 0.16,
             );
         }
 
         let effective_pos = if matches!(self.active_drag, ActiveDrag::Seek(_)) {
             f64::from(self.drag_seek_ratio) * vm.dur_secs
-        } else if self
-            .seek_guard_until
-            .map_or(false, |until| now < until && (vm.pos_secs - self.committed_seek_secs).abs() > 1.5)
-        {
+        } else if self.seek_guard_until.map_or(false, |until| {
+            now < until && (vm.pos_secs - self.committed_seek_secs).abs() > 1.5
+        }) {
             self.committed_seek_secs
         } else {
             vm.pos_secs
         };
+
+        let mut reveal_still_moving = false;
+        let mut pill_moving = false;
 
         if vm.is_mini_mode {
             render_mini_player_layout(
@@ -938,7 +1033,11 @@ impl UiD2dState {
             } else {
                 220.0
             };
-            let subbar_h = if self.subbar_chips.is_empty() { 0.0 } else { 42.0 };
+            let subbar_h = if self.subbar_chips.is_empty() {
+                0.0
+            } else {
+                42.0
+            };
             let stage_rect = rect_f(
                 side_w,
                 46.0 + subbar_h,
@@ -946,30 +1045,97 @@ impl UiD2dState {
                 (win_h - 46.0 - subbar_h - 92.0).max(80.0),
             );
 
-            // 1. Виртуализированная центральная сцена
-            self.max_scroll_y = render_center_stage(
+            // 1. Центральная сцена с плавным стеклянным переходом между разделами + scroll-reveal треков!
+            c.push_clip(stage_rect);
+
+            let trans_ease = ease_out_cubic(self.sec_trans_t);
+            let mut in_slide_y = 0.0f32;
+
+            if let Some(ref out) = self.outgoing_sec {
+                if trans_ease < 0.995 {
+                    let out_alpha = (1.0 - trans_ease) * 0.82;
+                    let out_slide_y = -out.dir_sign * 20.0 * trans_ease;
+                    c.push_opacity_layer(0, stage_rect, out_alpha);
+                    let mut dummy_hits = Vec::new();
+                    let mut dummy_rev = HashMap::new();
+                    let mut dummy_pl = HashMap::new();
+                    let _ = render_section_body(
+                        c,
+                        factories,
+                        &mut dummy_hits,
+                        -500.0,
+                        -500.0,
+                        stage_rect,
+                        out.scroll_y - out_slide_y,
+                        1.0,
+                        &out.kind,
+                        Some(&out.view),
+                        false,
+                        None,
+                        vm.has_session,
+                        vm.current_track,
+                        vm.is_playing,
+                        pal,
+                        self.wave_phase,
+                        self.loader_phase,
+                        dt,
+                        false,
+                        &mut dummy_rev,
+                        &mut dummy_pl,
+                        &mut self.hover_glows,
+                        cover_req_tx,
+                    );
+                    c.pop_layer();
+                    in_slide_y = out.dir_sign * 22.0 * (1.0 - trans_ease);
+                }
+            }
+
+            if trans_ease < 0.995 {
+                c.push_opacity_layer(1, stage_rect, trans_ease);
+            }
+            let (max_sc, rev_anim) = render_section_body(
                 c,
                 factories,
                 &mut self.hits,
                 self.cursor_x,
                 self.cursor_y,
                 stage_rect,
-                self.scroll_y,
-                vm,
+                self.scroll_y - in_slide_y,
+                self.scroll_dir_sign,
+                vm.active_kind,
+                vm.section,
+                vm.is_loading_section,
+                vm.section_error,
+                vm.has_session,
+                vm.current_track,
+                vm.is_playing,
                 pal,
+                self.wave_phase,
                 self.loader_phase,
+                dt,
+                true,
+                &mut self.row_reveal,
+                &mut self.pl_reveal,
+                &mut self.hover_glows,
                 cover_req_tx,
             );
+            if trans_ease < 0.995 {
+                c.pop_layer();
+            }
+            self.max_scroll_y = max_sc;
+            reveal_still_moving = rev_anim;
 
-            // 2. Субпанель фильтр-чипов (Подкасты / Поиск)
+            c.pop_clip();
+
+            // 2. Субпанель фильтр-чипов
             if subbar_h > 0.0 {
                 let sb_rect = rect_f(side_w, 46.0, win_w - side_w, subbar_h);
-                c.fill_rect(sb_rect, rgba(12, 12, 19, 0.80));
-                c.draw_line(
-                    pt2(sb_rect.left, sb_rect.bottom),
-                    pt2(sb_rect.right, sb_rect.bottom),
-                    1.0,
-                    rgba(255, 255, 255, 0.09),
+                c.draw_glass_panel(
+                    sb_rect,
+                    0.0,
+                    rgba(12, 12, 20, 0.78),
+                    0.03,
+                    rgba(255, 255, 255, 0.08),
                 );
                 let mut cx_chip = side_w + 18.0;
                 for (idx, (label, _)) in self.subbar_chips.iter().enumerate() {
@@ -985,21 +1151,18 @@ impl UiD2dState {
                         c.fill_round(cr, 14.0, rgba(255, 255, 255, 1.0));
                         c.draw_text(label, &factories.fmt_small_bold, cr, rgba(0, 0, 0, 1.0), 0);
                     } else {
-                        c.fill_round(
+                        c.draw_glass_panel(
                             cr,
                             14.0,
-                            if hov {
-                                rgba(255, 255, 255, 0.14)
-                            } else {
-                                rgba(255, 255, 255, 0.065)
-                            },
+                            rgba(255, 255, 255, if hov { 0.15 } else { 0.065 }),
+                            0.03,
+                            rgba(255, 255, 255, 0.14),
                         );
-                        c.stroke_round(cr, 14.0, 1.0, rgba(255, 255, 255, 0.14));
                         c.draw_text(
                             label,
                             &factories.fmt_small_bold,
                             cr,
-                            rgba(220, 220, 232, 1.0),
+                            rgba(224, 224, 236, 1.0),
                             0,
                         );
                     }
@@ -1008,9 +1171,9 @@ impl UiD2dState {
                 }
             }
 
-            // 3. Левая боковая панель
+            // 3. Левая боковая панель со скользящей стеклянной плашкой iOS
             if side_w > 0.0 {
-                render_sidebar(
+                pill_moving = render_sidebar(
                     c,
                     factories,
                     &mut self.hits,
@@ -1019,10 +1182,14 @@ impl UiD2dState {
                     side_w,
                     win_h,
                     vm,
+                    pal,
+                    dt,
+                    &mut self.nav_pill_y,
+                    &mut self.nav_pill_initialized,
                 );
             }
 
-            // 4. Верхняя шапка 46px с интерактивным поиском
+            // 4. Верхняя стеклянная шапка 46px
             render_titlebar(
                 c,
                 factories,
@@ -1038,7 +1205,7 @@ impl UiD2dState {
                 self.settings_open,
             );
 
-            // 5. Нижний док плеера 92px + градиентные аудио-волны
+            // 5. Нижний док плеера 92px + волны + дышащая обложка
             render_bottom_dock(
                 c,
                 factories,
@@ -1052,6 +1219,7 @@ impl UiD2dState {
                 vibrancy_norm,
                 self.wave_phase,
                 self.smooth_wave_amp,
+                self.cover_play_scale,
                 self.loader_phase,
                 effective_pos,
                 matches!(self.active_drag, ActiveDrag::Seek(_)),
@@ -1061,8 +1229,8 @@ impl UiD2dState {
                 cover_req_tx,
             );
 
-            // 6. Баннер офлайн / восстановления сети
-            if !vm.is_online || vm.reconnected_flash {
+            // 6. Анимированный баннер офлайн / восстановления сети
+            if self.offline_anim_t > 0.01 {
                 render_offline_banner(
                     c,
                     factories,
@@ -1072,28 +1240,28 @@ impl UiD2dState {
                     side_w,
                     win_w,
                     vm.is_online,
+                    self.offline_anim_t,
                 );
             }
 
-            // 7. Плашка автообновления GitHub
-            if !self.update_banner_dismissed {
+            // 7. Анимированная стеклянная плашка обновления GitHub
+            if self.update_anim_t > 0.01 {
                 if let Some(upd) = vm.update_state {
-                    if matches!(upd.status.as_str(), "available" | "downloading" | "error") {
-                        render_update_banner(
-                            c,
-                            factories,
-                            &mut self.hits,
-                            self.cursor_x,
-                            self.cursor_y,
-                            win_w,
-                            upd,
-                        );
-                    }
+                    render_update_banner(
+                        c,
+                        factories,
+                        &mut self.hits,
+                        self.cursor_x,
+                        self.cursor_y,
+                        win_w,
+                        upd,
+                        self.update_anim_t,
+                    );
                 }
             }
 
-            // 8. Всплывающее окно настроек анимаций, кэша и логов
-            if self.settings_open {
+            // 8. Пружинный стеклянный лист настроек
+            if self.settings_anim_t > 0.01 {
                 render_settings_popover(
                     c,
                     factories,
@@ -1102,24 +1270,29 @@ impl UiD2dState {
                     self.cursor_y,
                     win_w,
                     vm,
+                    self.settings_anim_t,
+                    self.settings_open,
                 );
             }
         }
 
-        // Тост-уведомление
-        if self.toast_until.is_some() && !self.toast_text.is_empty() {
+        // Анимированный стеклянный тост
+        if self.toast_anim_t > 0.01 && !self.toast_text.is_empty() {
+            let ease = ease_out_cubic(self.toast_anim_t);
             let tw = factories
                 .measure_text_width(&self.toast_text, &factories.fmt_nav)
                 .clamp(120.0, win_w - 40.0)
-                + 30.0;
-            let ty = if vm.is_mini_mode { 38.0 } else { win_h - 140.0 };
+                + 32.0;
+            let base_ty = if vm.is_mini_mode { 38.0 } else { win_h - 142.0 };
+            let ty = base_ty + (1.0 - ease) * 12.0;
             let tr = rect_f(win_w - tw - 18.0, ty, tw, 36.0);
+            c.push_opacity_layer(0, tr, ease);
             c.draw_glass_panel(
                 tr,
-                11.0,
-                rgba(24, 24, 36, 0.94),
-                rgba(14, 14, 22, 0.97),
-                rgba(255, 255, 255, 0.22),
+                12.0,
+                rgba(22, 22, 34, 0.90),
+                0.08,
+                rgba(255, 255, 255, 0.24),
             );
             c.draw_text(
                 &self.toast_text,
@@ -1128,9 +1301,9 @@ impl UiD2dState {
                 rgba(255, 255, 255, 1.0),
                 0,
             );
+            c.pop_layer();
         }
 
-        // Тонкая четкая рамка безрамочного окна для Windows 10
         if vm.is_win10 {
             c.stroke_round(
                 rect_f(0.5, 0.5, win_w - 1.0, win_h - 1.0),
@@ -1140,22 +1313,49 @@ impl UiD2dState {
             );
         }
 
+        let bitmaps_fading = c.has_fading_bitmaps();
         if matches!(c.end_draw(), EndDrawOutcome::RecreateTarget) {
             self.canvas = None;
             return true;
         }
 
-        let needs_next_frame = (vm.is_playing && (vm.fx.waves || vm.fx.aura))
+        let hover_animating = self
+            .hover_glows
+            .values()
+            .any(|&v| v > 0.015 && v < 0.985);
+
+        (vm.is_playing && (vm.fx.waves || vm.fx.aura))
             || vm.is_buffering
             || vm.is_loading_section
+            || !vm.has_session
             || color_transitioning
             || amp_transitioning
+            || cov_scale_diff.abs() > 0.004
             || scrolling_active
+            || self.sec_trans_t < 1.0
+            || reveal_still_moving
+            || pill_moving
+            || hover_animating
+            || settings_moving
+            || upd_moving
+            || off_moving
+            || toast_moving
+            || bitmaps_fading
             || self.cover_fade < 1.0
             || self.search_focused
-            || self.toast_until.is_some();
+    }
+}
 
-        needs_next_frame
+fn section_order_index(k: &SectionKind) -> i32 {
+    match k {
+        SectionKind::General => 0,
+        SectionKind::MyMusic => 1,
+        SectionKind::Explore => 2,
+        SectionKind::Updates => 3,
+        SectionKind::Podcasts { .. } => 4,
+        SectionKind::Radio => 5,
+        SectionKind::Playlist { .. } => 6,
+        SectionKind::Search { .. } => 7,
     }
 }
 
@@ -1175,11 +1375,11 @@ fn render_titlebar(
     settings_open: bool,
 ) {
     let tb = rect_f(0.0, 0.0, win_w, 46.0);
-    c.fill_rect(tb, rgba(12, 12, 19, 0.86));
-    c.draw_line(
-        pt2(0.0, 46.0),
-        pt2(win_w, 46.0),
-        1.0,
+    c.draw_glass_panel(
+        tb,
+        0.0,
+        rgba(11, 11, 18, 0.80),
+        0.045,
         rgba(255, 255, 255, 0.11),
     );
 
@@ -1193,8 +1393,13 @@ fn render_titlebar(
     );
 
     let beta_r = rect_f(136.0, 14.0, 42.0, 18.0);
-    c.fill_round(beta_r, 9.0, rgba(168, 85, 247, 0.24));
-    c.stroke_round(beta_r, 9.0, 1.0, rgba(216, 180, 254, 0.42));
+    c.draw_glass_panel(
+        beta_r,
+        9.0,
+        rgba(168, 85, 247, 0.24),
+        0.06,
+        rgba(216, 180, 254, 0.44),
+    );
     c.draw_text(
         "BETA",
         &factories.fmt_beta,
@@ -1203,7 +1408,6 @@ fn render_titlebar(
         0,
     );
 
-    // Кнопки истории < > ↻
     let nav_items: [(f32, &str, bool, UiAction); 3] = [
         (188.0, "‹", vm.can_go_back, UiAction::NavBack),
         (220.0, "›", vm.can_go_forward, UiAction::NavForward),
@@ -1213,18 +1417,18 @@ fn render_titlebar(
         let br = rect_f(bx, 8.0, 28.0, 30.0);
         let hov = enabled && pt_in_rect(&br, mx, my);
         if hov {
-            c.fill_round(br, 8.0, rgba(255, 255, 255, 0.09));
+            c.fill_round(br, 8.0, rgba(255, 255, 255, 0.10));
         }
         c.draw_text(
             sym,
             &factories.fmt_h2,
             br,
             if !enabled {
-                rgba(90, 90, 102, 0.55)
+                rgba(90, 90, 102, 0.50)
             } else if hov {
                 rgba(255, 255, 255, 1.0)
             } else {
-                rgba(156, 156, 170, 1.0)
+                rgba(162, 162, 178, 1.0)
             },
             0,
         );
@@ -1233,28 +1437,21 @@ fn render_titlebar(
         }
     }
 
-    // Поле поиска по центру
     let right_controls_w = 216.0;
-    let search_left = 292.0f32.max((win_w - 480.0) * 0.5).min(win_w - right_controls_w - 150.0);
+    let search_left = 292.0f32
+        .max((win_w - 480.0) * 0.5)
+        .min(win_w - right_controls_w - 150.0);
     let search_w = (win_w - right_controls_w - search_left - 12.0).clamp(130.0, 480.0);
     let sr = rect_f(search_left, 7.0, search_w, 32.0);
-    c.fill_round(
+    c.draw_glass_panel(
         sr,
-        10.5,
+        11.0,
+        rgba(255, 255, 255, if focused { 0.11 } else { 0.06 }),
+        if focused { 0.05 } else { 0.025 },
         if focused {
-            rgba(255, 255, 255, 0.105)
+            rgba(192, 132, 252, 0.65)
         } else {
-            rgba(255, 255, 255, 0.065)
-        },
-    );
-    c.stroke_round(
-        sr,
-        10.5,
-        1.0,
-        if focused {
-            rgba(192, 132, 252, 0.62)
-        } else {
-            rgba(255, 255, 255, 0.13)
+            rgba(255, 255, 255, 0.14)
         },
     );
 
@@ -1262,7 +1459,7 @@ fn render_titlebar(
         "🔍",
         &factories.fmt_small,
         rect_f(sr.left + 8.0, sr.top, 22.0, 32.0),
-        rgba(130, 130, 144, 1.0),
+        rgba(136, 136, 152, 1.0),
         0,
     );
 
@@ -1284,7 +1481,7 @@ fn render_titlebar(
             "Поиск музыки, артистов, подкастов... (Ctrl+K)",
             &factories.fmt_nav,
             text_box,
-            rgba(108, 108, 122, 1.0),
+            rgba(112, 112, 128, 1.0),
             -1,
         );
     } else {
@@ -1318,8 +1515,8 @@ fn render_titlebar(
         c.draw_line(
             pt2(caret_x, sr.top + 7.0),
             pt2(caret_x, sr.bottom - 7.0),
-            1.4,
-            rgba(216, 180, 254, 0.95),
+            1.5,
+            rgba(216, 180, 254, 0.96),
         );
     }
 
@@ -1346,7 +1543,6 @@ fn render_titlebar(
     );
     hits.push((go_btn, HitTarget::SubmitSearch));
 
-    // Кнопки окна справа: Настройки, Мини, Трей, Свернуть, Развернуть, Закрыть
     let mut wx = win_w - 212.0;
     let win_items: [(&str, HitTarget, bool, bool); 6] = [
         ("⚙", HitTarget::OpenSettings, settings_open, false),
@@ -1362,11 +1558,11 @@ fn render_titlebar(
         if hov || active {
             c.fill_round(
                 wr,
-                7.0,
+                7.5,
                 if is_close && hov {
                     rgba(225, 29, 72, 1.0)
                 } else {
-                    rgba(255, 255, 255, 0.10)
+                    rgba(255, 255, 255, 0.11)
                 },
             );
         }
@@ -1377,7 +1573,7 @@ fn render_titlebar(
             if hov || active {
                 rgba(255, 255, 255, 1.0)
             } else {
-                rgba(150, 150, 164, 1.0)
+                rgba(154, 154, 170, 1.0)
             },
             0,
         );
@@ -1396,36 +1592,30 @@ fn render_sidebar(
     side_w: f32,
     win_h: f32,
     vm: &PlayerViewModel<'_>,
-) {
+    pal: RgbTriplet,
+    dt: f32,
+    nav_pill_y: &mut f32,
+    nav_pill_init: &mut bool,
+) -> bool {
     let sb = rect_f(0.0, 46.0, side_w, win_h - 46.0 - 92.0);
-    c.fill_linear_grad_round(
+    c.draw_glass_panel(
         sb,
         0.0,
-        pt2(0.0, sb.top),
-        pt2(0.0, sb.bottom),
-        &[
-            (0.0, rgba(14, 14, 22, 0.72)),
-            (1.0, rgba(8, 8, 14, 0.56)),
-        ],
-    );
-    c.draw_line(
-        pt2(side_w, sb.top),
-        pt2(side_w, sb.bottom),
-        1.0,
-        rgba(255, 255, 255, 0.095),
+        rgba(10, 10, 17, 0.64),
+        0.035,
+        rgba(255, 255, 255, 0.085),
     );
 
     let compact = side_w < 120.0;
 
-    // Кнопка «VK Микс»
     let mix_r = rect_f(10.0, 60.0, side_w - 20.0, 52.0);
     let mix_hov = pt_in_rect(&mix_r, mx, my);
     c.draw_glass_panel(
         mix_r,
         14.0,
-        rgba(255, 255, 255, if mix_hov { 0.16 } else { 0.115 }),
-        rgba(255, 255, 255, if mix_hov { 0.07 } else { 0.04 }),
-        rgba(255, 255, 255, if mix_hov { 0.30 } else { 0.18 }),
+        rgba(pal[0][0], pal[0][1], pal[0][2], if mix_hov { 0.20 } else { 0.11 }),
+        if mix_hov { 0.08 } else { 0.05 },
+        rgba(255, 255, 255, if mix_hov { 0.34 } else { 0.20 }),
     );
     let play_cx = if compact { side_w * 0.5 } else { 33.0 };
     c.fill_circle(play_cx, 86.0, 15.0, rgba(255, 255, 255, 1.0));
@@ -1442,7 +1632,7 @@ fn render_sidebar(
             "Моя умная волна",
             &factories.fmt_small,
             rect_f(56.0, 85.0, side_w - 68.0, 18.0),
-            rgba(148, 148, 164, 1.0),
+            rgba(176, 176, 194, 1.0),
             -1,
         );
     }
@@ -1454,7 +1644,7 @@ fn render_sidebar(
             "МУЗЫКА",
             &factories.fmt_sec_cap,
             rect_f(20.0, ny, side_w - 30.0, 18.0),
-            rgba(98, 98, 114, 1.0),
+            rgba(104, 104, 122, 1.0),
             -1,
         );
         ny += 22.0;
@@ -1477,37 +1667,73 @@ fn render_sidebar(
         ("📻", "Радиостанции", "radio", SectionKind::Radio),
     ];
 
-    for (idx, (ico, title, sid, kind)) in nav_defs.into_iter().enumerate() {
+    // Вычисляем Y-координату каждой кнопки и анимируем скользящую стеклянную капсулу iOS!
+    let mut item_ys = [0.0f32; 6];
+    let mut scan_y = ny;
+    let mut target_pill_y: Option<f32> = None;
+    for (idx, (_, _, sid, _)) in nav_defs.iter().enumerate() {
         if idx == 4 && !compact {
-            ny += 8.0;
+            scan_y += 30.0;
+        }
+        item_ys[idx] = scan_y;
+        if active_id == *sid {
+            target_pill_y = Some(scan_y);
+        }
+        scan_y += 41.0;
+    }
+
+    let mut pill_moving = false;
+    if let Some(ty) = target_pill_y {
+        if !*nav_pill_init {
+            *nav_pill_y = ty;
+            *nav_pill_init = true;
+        } else {
+            let diff = ty - *nav_pill_y;
+            if diff.abs() > 0.35 {
+                *nav_pill_y += diff * (1.0 - (-dt * 20.0).exp());
+                pill_moving = true;
+            } else {
+                *nav_pill_y = ty;
+            }
+        }
+        let pill_r = rect_f(10.0, *nav_pill_y, side_w - 20.0, 38.0);
+        c.draw_glass_panel(
+            pill_r,
+            11.5,
+            rgba(255, 255, 255, 0.115),
+            0.065,
+            rgba(255, 255, 255, 0.22),
+        );
+        // Акцентный стеклянный индикатор слева
+        c.fill_round(
+            rect_f(10.5, *nav_pill_y + 9.0, 3.0, 20.0),
+            1.5,
+            rgba(pal[0][0], pal[0][1], pal[0][2], 0.95),
+        );
+    }
+
+    for (idx, (ico, title, sid, kind)) in nav_defs.into_iter().enumerate() {
+        let row_y = item_ys[idx];
+        if idx == 4 && !compact {
             c.draw_text(
                 "ШОУ И ЭФИР",
                 &factories.fmt_sec_cap,
-                rect_f(20.0, ny, side_w - 30.0, 18.0),
-                rgba(98, 98, 114, 1.0),
+                rect_f(20.0, row_y - 22.0, side_w - 30.0, 18.0),
+                rgba(104, 104, 122, 1.0),
                 -1,
             );
-            ny += 22.0;
         }
-        let nr = rect_f(10.0, ny, side_w - 20.0, 38.0);
+        let nr = rect_f(10.0, row_y, side_w - 20.0, 38.0);
         let is_act = active_id == sid;
         let hov = pt_in_rect(&nr, mx, my);
-        if is_act {
-            c.draw_glass_panel(
-                nr,
-                11.0,
-                rgba(255, 255, 255, 0.145),
-                rgba(255, 255, 255, 0.065),
-                rgba(255, 255, 255, 0.16),
-            );
-        } else if hov {
-            c.fill_round(nr, 11.0, rgba(255, 255, 255, 0.065));
+        if !is_act && hov {
+            c.fill_round(nr, 11.5, rgba(255, 255, 255, 0.06));
         }
 
         let col = if is_act || hov {
             rgba(255, 255, 255, 1.0)
         } else {
-            rgba(162, 162, 178, 1.0)
+            rgba(164, 164, 180, 1.0)
         };
         if compact {
             c.draw_text(ico, &factories.fmt_nav_bold, nr, col, 0);
@@ -1515,7 +1741,7 @@ fn render_sidebar(
             c.draw_text(
                 ico,
                 &factories.fmt_nav,
-                rect_f(18.0, ny, 24.0, 38.0),
+                rect_f(19.0, row_y, 24.0, 38.0),
                 col,
                 0,
             );
@@ -1526,17 +1752,15 @@ fn render_sidebar(
                 } else {
                     &factories.fmt_nav
                 },
-                rect_f(46.0, ny, side_w - 60.0, 38.0),
+                rect_f(47.0, row_y, side_w - 60.0, 38.0),
                 col,
                 -1,
             );
         }
         hits.push((nr, HitTarget::Action(UiAction::Navigate(kind))));
-        ny += 41.0;
     }
 
-    // Нижний блок боковой панели
-    let foot_top = (sb.bottom - 116.0).max(ny + 10.0);
+    let foot_top = (sb.bottom - 116.0).max(scan_y + 10.0);
     if foot_top + 104.0 <= sb.bottom {
         c.draw_line(
             pt2(12.0, foot_top),
@@ -1572,9 +1796,9 @@ fn render_sidebar(
                     fr,
                     9.0,
                     if is_acc && vm.has_session {
-                        rgba(225, 29, 72, 0.15)
+                        rgba(225, 29, 72, 0.16)
                     } else {
-                        rgba(255, 255, 255, 0.065)
+                        rgba(255, 255, 255, 0.07)
                     },
                 );
             }
@@ -1583,7 +1807,7 @@ fn render_sidebar(
             } else if hov {
                 rgba(255, 255, 255, 1.0)
             } else {
-                rgba(148, 148, 162, 1.0)
+                rgba(150, 150, 166, 1.0)
             };
             if compact {
                 c.draw_text(ico, &factories.fmt_small_bold, fr, col, 0);
@@ -1607,10 +1831,12 @@ fn render_sidebar(
             fy += 34.0;
         }
     }
+
+    pill_moving
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_center_stage(
+fn render_section_body(
     c: &HwndCanvas,
     factories: &D2dSharedFactories,
     hits: &mut Vec<(D2D_RECT_F, HitTarget)>,
@@ -1618,29 +1844,41 @@ fn render_center_stage(
     my: f32,
     stage: D2D_RECT_F,
     scroll_y: f32,
-    vm: &PlayerViewModel<'_>,
+    scroll_dir_sign: f32,
+    active_kind: &SectionKind,
+    section_opt: Option<&Arc<VkSectionView>>,
+    is_loading_section: bool,
+    section_error: Option<&str>,
+    has_session: bool,
+    current_track: Option<&VkTrack>,
+    is_playing: bool,
     pal: RgbTriplet,
+    wave_phase: f32,
     loader_phase: f32,
+    dt: f32,
+    interactive: bool,
+    row_reveal: &mut HashMap<u32, f32>,
+    pl_reveal: &mut HashMap<u32, f32>,
+    hover_glows: &mut HashMap<u32, f32>,
     cover_req_tx: &std::sync::mpsc::Sender<(String, u32)>,
-) -> f32 {
-    unsafe {
-        c.rt.PushAxisAlignedClip(&stage, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
-    }
-
+) -> (f32, bool) {
     let stage_w = stage.right - stage.left;
     let stage_h = stage.bottom - stage.top;
     let content_pad = (stage_w * 0.025).clamp(16.0, 28.0);
     let inner_w = (stage_w - content_pad * 2.0 - 10.0).min(1460.0);
     let base_x = stage.left + (stage_w - inner_w) * 0.5;
 
-    let has_tracks = vm.section.map_or(false, |s| !s.tracks.is_empty());
-    let has_playlists = vm.section.map_or(false, |s| !s.playlists.is_empty());
+    let has_tracks = section_opt.map_or(false, |s| !s.tracks.is_empty());
+    let has_playlists = section_opt.map_or(false, |s| !s.playlists.is_empty());
 
-    // 1. Если пользователь еще не вошел в аккаунт и нет кэша — экран приветствия
-    if !vm.has_session && !has_tracks && !has_playlists {
+    if !has_session && !has_tracks && !has_playlists {
         let cx = stage.left + stage_w * 0.5;
         let cy = stage.top + stage_h * 0.48;
-        c.draw_brand_squircle(rect_f(cx - 41.0, cy - 110.0, 82.0, 82.0), 24.0, Some(loader_phase));
+        c.draw_brand_squircle(
+            rect_f(cx - 41.0, cy - 110.0, 82.0, 82.0),
+            24.0,
+            Some(loader_phase),
+        );
         c.draw_text(
             "Добро пожаловать в VK Музыку",
             &factories.fmt_h1,
@@ -1649,17 +1887,17 @@ fn render_center_stage(
             0,
         );
         c.draw_text(
-            "Нативный клиент на чистом Rust • Ультра-низкое потребление ОЗУ",
+            "Нативный клиент на чистом Rust • Жидкое стекло и плавные переходы",
             &factories.fmt_track_sub,
-            rect_f(cx - 240.0, cy + 14.0, 480.0, 22.0),
-            rgba(154, 154, 172, 1.0),
+            rect_f(cx - 260.0, cy + 14.0, 520.0, 22.0),
+            rgba(158, 158, 176, 1.0),
             0,
         );
         let btn = rect_f(cx - 115.0, cy + 50.0, 230.0, 38.0);
-        let hov = pt_in_rect(&btn, mx, my);
+        let hov = interactive && pt_in_rect(&btn, mx, my);
         c.fill_round(
             btn,
-            11.0,
+            12.0,
             if hov {
                 rgba(235, 235, 245, 1.0)
             } else {
@@ -1673,28 +1911,26 @@ fn render_center_stage(
             rgba(0, 0, 0, 1.0),
             0,
         );
-        hits.push((btn, HitTarget::Action(UiAction::LoginOrSwitchAccount)));
-        unsafe {
-            c.rt.PopAxisAlignedClip();
+        if interactive {
+            hits.push((btn, HitTarget::Action(UiAction::LoginOrSwitchAccount)));
         }
-        return 0.0;
+        return (0.0, false);
     }
 
-    // 2. Экран загрузки или диагностики ошибки (когда кэш раздела еще пуст)
     if !has_tracks && !has_playlists {
         let cx = stage.left + stage_w * 0.5;
         let cy = stage.top + stage_h * 0.46;
         c.draw_brand_squircle(
             rect_f(cx - 41.0, cy - 96.0, 82.0, 82.0),
             24.0,
-            if vm.section_error.is_some() {
+            if section_error.is_some() {
                 None
             } else {
                 Some(loader_phase)
             },
         );
 
-        if let Some(err) = vm.section_error {
+        if let Some(err) = section_error {
             c.draw_text(
                 "Не удалось загрузить раздел",
                 &factories.fmt_h1,
@@ -1705,10 +1941,10 @@ fn render_center_stage(
             let box_r = rect_f(cx - 240.0, cy + 30.0, 480.0, 102.0);
             c.draw_glass_panel(
                 box_r,
-                15.0,
-                rgba(32, 16, 26, 0.85),
-                rgba(16, 14, 22, 0.90),
-                rgba(251, 113, 133, 0.40),
+                16.0,
+                rgba(30, 15, 24, 0.86),
+                0.05,
+                rgba(251, 113, 133, 0.42),
             );
             c.draw_text(
                 err,
@@ -1719,10 +1955,15 @@ fn render_center_stage(
             );
             let b_retry = rect_f(cx - 146.0, box_r.bottom - 42.0, 136.0, 32.0);
             let b_log = rect_f(cx + 10.0, box_r.bottom - 42.0, 136.0, 32.0);
-            c.fill_round(b_retry, 9.0, rgba(255, 255, 255, 1.0));
+            c.fill_round(b_retry, 9.5, rgba(255, 255, 255, 1.0));
             c.draw_text("Повторить", &factories.fmt_small_bold, b_retry, rgba(0, 0, 0, 1.0), 0);
-            c.fill_round(b_log, 9.0, rgba(255, 255, 255, 0.10));
-            c.stroke_round(b_log, 9.0, 1.0, rgba(255, 255, 255, 0.18));
+            c.draw_glass_panel(
+                b_log,
+                9.5,
+                rgba(255, 255, 255, 0.08),
+                0.03,
+                rgba(255, 255, 255, 0.18),
+            );
             c.draw_text(
                 "Открыть лог",
                 &factories.fmt_small_bold,
@@ -1730,8 +1971,10 @@ fn render_center_stage(
                 rgba(255, 255, 255, 1.0),
                 0,
             );
-            hits.push((b_retry, HitTarget::Action(UiAction::ReloadSection)));
-            hits.push((b_log, HitTarget::Action(UiAction::OpenLogFile)));
+            if interactive {
+                hits.push((b_retry, HitTarget::Action(UiAction::ReloadSection)));
+                hits.push((b_log, HitTarget::Action(UiAction::OpenLogFile)));
+            }
         } else {
             c.draw_text(
                 "Загружаем медиатеку ВК...",
@@ -1741,30 +1984,24 @@ fn render_center_stage(
                 0,
             );
             c.draw_text(
-                "Прямое защищённое соединение без браузерных процессов",
+                "Синхронизация плейлистов и треков в память",
                 &factories.fmt_track_sub,
                 rect_f(cx - 230.0, cy + 30.0, 460.0, 22.0),
-                rgba(150, 150, 168, 1.0),
+                rgba(154, 154, 172, 1.0),
                 0,
             );
         }
-
-        unsafe {
-            c.rt.PopAxisAlignedClip();
-        }
-        return 0.0;
+        return (0.0, false);
     }
 
-    let Some(sec) = vm.section else {
-        unsafe {
-            c.rt.PopAxisAlignedClip();
-        }
-        return 0.0;
+    let Some(sec) = section_opt else {
+        return (0.0, false);
     };
 
-    let mut cur_y = stage.top + 16.0 - scroll_y;
+    let mut any_reveal_anim = false;
+    let mut cur_y = stage.top + 18.0 - scroll_y;
 
-    // Заголовок активного раздела + индикатор фонового обновления кэша
+    // Заголовок активного раздела
     let head_r = rect_f(base_x, cur_y, inner_w, 30.0);
     if head_r.bottom >= stage.top && head_r.top <= stage.bottom {
         c.draw_text(
@@ -1774,12 +2011,17 @@ fn render_center_stage(
             rgba(255, 255, 255, 1.0),
             -1,
         );
-        if vm.is_loading_section {
-            let sync_r = rect_f(base_x + inner_w - 156.0, cur_y + 3.0, 156.0, 24.0);
-            c.fill_round(sync_r, 12.0, rgba(168, 85, 247, 0.16));
-            c.stroke_round(sync_r, 12.0, 1.0, rgba(192, 132, 252, 0.32));
+        if is_loading_section {
+            let sync_r = rect_f(base_x + inner_w - 148.0, cur_y + 3.0, 148.0, 24.0);
+            c.draw_glass_panel(
+                sync_r,
+                12.0,
+                rgba(168, 85, 247, 0.16),
+                0.05,
+                rgba(192, 132, 252, 0.34),
+            );
             c.draw_text(
-                "• Обновление...",
+                "• Синхронизация",
                 &factories.fmt_small_bold,
                 sync_r,
                 rgba(233, 213, 255, 1.0),
@@ -1789,40 +2031,43 @@ fn render_center_stage(
     }
     cur_y += 40.0;
 
-    // 3. Интерактивный баннер «Слушать VK Микс» на Главной
+    // Стеклянный живой баннер «Слушать VK Микс» на Главной
     if sec.has_vk_mix_hero {
-        let hero_h = 164.0;
+        let hero_h = 166.0;
         let hero_r = rect_f(base_x, cur_y, inner_w, hero_h);
         if hero_r.bottom >= stage.top && hero_r.top <= stage.bottom {
-            let hov = pt_in_rect(&hero_r, mx, my);
+            let hov = interactive && pt_in_rect(&hero_r, mx, my);
+            let h_glow = update_hover_glow(hover_glows, 900_001, hov, dt);
             c.draw_glass_panel(
                 hero_r,
-                16.0,
-                rgba(18, 18, 26, 0.88),
-                rgba(10, 10, 16, 0.92),
-                rgba(255, 255, 255, if hov { 0.22 } else { 0.09 }),
+                18.0,
+                rgba(16, 16, 25, 0.68 + h_glow * 0.08),
+                0.065 + h_glow * 0.05,
+                rgba(255, 255, 255, 0.13 + h_glow * 0.18),
             );
-            c.draw_radial_aura_blob(
+            c.draw_cached_aura_blob(
+                pal,
+                0,
                 hero_r,
-                hero_r.left + inner_w * 0.28,
+                hero_r.left + inner_w * (0.28 + (wave_phase * 0.3).sin() * 0.05),
                 hero_r.top + hero_h * 0.5,
-                inner_w * 0.36,
-                hero_h * 0.95,
-                pal[0],
-                0.28,
+                inner_w * 0.38,
+                hero_h * 0.98,
+                0.30 + h_glow * 0.08,
             );
-            c.draw_radial_aura_blob(
+            c.draw_cached_aura_blob(
+                pal,
+                1,
                 hero_r,
-                hero_r.left + inner_w * 0.74,
+                hero_r.left + inner_w * (0.74 + (wave_phase * 0.25).cos() * 0.05),
                 hero_r.top + hero_h * 0.55,
-                inner_w * 0.34,
-                hero_h * 0.90,
-                pal[1],
-                0.24,
+                inner_w * 0.36,
+                hero_h * 0.92,
+                0.25 + h_glow * 0.08,
             );
             let hcx = hero_r.left + inner_w * 0.5;
-            let hcy = hero_r.top + 56.0;
-            c.fill_circle(hcx, hcy, 24.0, rgba(255, 255, 255, 1.0));
+            let hcy = hero_r.top + 56.0 - h_glow * 2.0;
+            c.fill_circle(hcx, hcy, 24.0 + h_glow * 1.5, rgba(255, 255, 255, 1.0));
             c.draw_play_triangle(factories, hcx, hcy, 10.5, rgba(0, 0, 0, 1.0));
             c.draw_text(
                 "Слушать VK Микс",
@@ -1832,20 +2077,20 @@ fn render_center_stage(
                 0,
             );
             c.draw_text(
-                "Музыкальные рекомендации для вас",
+                "Персональный поток треков под ваше настроение",
                 &factories.fmt_track_sub,
-                rect_f(hcx - 180.0, hero_r.top + 118.0, 360.0, 20.0),
-                rgba(164, 164, 180, 1.0),
+                rect_f(hcx - 210.0, hero_r.top + 118.0, 420.0, 20.0),
+                rgba(182, 182, 198, 1.0),
                 0,
             );
-            if my >= stage.top && my <= stage.bottom {
+            if interactive && my >= stage.top && my <= stage.bottom {
                 hits.push((hero_r, HitTarget::Action(UiAction::StartVkMix)));
             }
         }
-        cur_y += hero_h + 20.0;
+        cur_y += hero_h + 22.0;
     }
 
-    // 4. Горизонтальная сетка плейлистов / альбомов
+    // Плейлисты и подборки со стеклянным подсвечиванием и плавным появлением при скролле
     if !sec.playlists.is_empty() {
         let cap_r = rect_f(base_x, cur_y, inner_w, 24.0);
         if cap_r.bottom >= stage.top && cap_r.top <= stage.bottom {
@@ -1862,35 +2107,60 @@ fn render_center_stage(
         let cols = ((inner_w / 154.0).floor() as usize).clamp(2, 8);
         let gap = 14.0;
         let card_w = (inner_w - gap * ((cols - 1) as f32)) / (cols as f32);
-        let card_h = card_w + 44.0;
+        let card_h = card_w + 46.0;
         let shown = sec.playlists.len().min(cols * 2);
         let rows_count = (shown + cols - 1) / cols;
 
         for row in 0..rows_count {
-            let ry = cur_y + (row as f32) * (card_h + 14.0);
-            if ry + card_h >= stage.top && ry <= stage.bottom {
+            let base_ry = cur_y + (row as f32) * (card_h + 14.0);
+            if base_ry + card_h >= stage.top - 20.0 && base_ry <= stage.bottom + 20.0 {
                 for col in 0..cols {
                     let pidx = row * cols + col;
                     if pidx >= shown {
                         break;
                     }
+                    let rev = if interactive {
+                        let entry = pl_reveal.entry(pidx as u32).or_insert_with(|| {
+                            (0.28 - (col as f32) * 0.04).clamp(0.05, 0.28)
+                        });
+                        if *entry < 0.998 {
+                            *entry = (*entry + dt * 4.6).min(1.0);
+                            any_reveal_anim = true;
+                        }
+                        ease_out_cubic(*entry)
+                    } else {
+                        1.0
+                    };
+
                     let pl = &sec.playlists[pidx];
                     let rx = base_x + (col as f32) * (card_w + gap);
-                    let item_r = rect_f(rx, ry, card_w, card_h);
-                    let hov = pt_in_rect(&item_r, mx, my);
-                    if hov {
-                        c.fill_round(
-                            rect_f(rx - 5.0, ry - 5.0, card_w + 10.0, card_h + 8.0),
-                            14.0,
-                            rgba(255, 255, 255, 0.06),
+                    let slide_y = scroll_dir_sign * (1.0 - rev) * 14.0;
+                    let ry = base_ry + slide_y;
+
+                    let raw_hit = rect_f(rx, base_ry, card_w, card_h);
+                    let hov = interactive && pt_in_rect(&raw_hit, mx, my);
+                    let h_glow = update_hover_glow(hover_glows, 800_000 + pidx as u32, hov, dt);
+                    let lift_y = -h_glow * 3.0;
+
+                    if h_glow > 0.01 {
+                        c.draw_glass_panel(
+                            rect_f(rx - 6.0, ry + lift_y - 6.0, card_w + 12.0, card_h + 10.0),
+                            15.0,
+                            rgba(255, 255, 255, 0.065 * h_glow * rev),
+                            0.04 * h_glow * rev,
+                            rgba(255, 255, 255, 0.16 * h_glow * rev),
                         );
                     }
-                    let cov_r = rect_f(rx, ry, card_w, card_w);
-                    c.fill_round(cov_r, 12.0, rgba(22, 22, 32, 1.0));
+
+                    let cov_r = rect_f(rx, ry + lift_y, card_w, card_w);
+                    c.fill_round(cov_r, 12.0, rgba(22, 22, 32, 0.85 * rev));
                     if !pl.cover_url.is_empty() {
                         let bkey = format!("144:{}", pl.cover_url);
-                        if let Some(bmp) = c.get_bitmap(&bkey) {
-                            c.draw_bitmap(&bmp, cov_r, 1.0);
+                        if let Some((bmp, bfade)) = c.get_bitmap_with_fade(&bkey) {
+                            if bfade < 0.99 {
+                                c.draw_brand_squircle(cov_r, 12.0, None);
+                            }
+                            c.draw_bitmap(&bmp, cov_r, rev * bfade);
                         } else {
                             if c.mark_url_pending(bkey) {
                                 let _ = cover_req_tx.send((pl.cover_url.clone(), 144));
@@ -1900,33 +2170,33 @@ fn render_center_stage(
                     } else {
                         c.draw_brand_squircle(cov_r, 12.0, None);
                     }
-                    c.stroke_round(cov_r, 12.0, 1.0, rgba(255, 255, 255, 0.09));
+                    c.stroke_round(cov_r, 12.0, 1.0, rgba(255, 255, 255, 0.11 * rev));
                     c.draw_text(
                         &pl.title,
                         &factories.fmt_small_bold,
-                        rect_f(rx, ry + card_w + 5.0, card_w, 18.0),
-                        rgba(244, 244, 248, 1.0),
+                        rect_f(rx, ry + lift_y + card_w + 5.0, card_w, 18.0),
+                        rgba(246, 246, 250, rev),
                         -1,
                     );
                     c.draw_text(
                         &pl.subtitle,
                         &factories.fmt_small,
-                        rect_f(rx, ry + card_w + 22.0, card_w, 17.0),
-                        rgba(138, 138, 154, 1.0),
+                        rect_f(rx, ry + lift_y + card_w + 22.0, card_w, 17.0),
+                        rgba(144, 144, 162, rev),
                         -1,
                     );
-                    if my >= stage.top && my <= stage.bottom {
-                        hits.push((item_r, HitTarget::Action(UiAction::OpenPlaylist(pl.clone()))));
+                    if interactive && my >= stage.top && my <= stage.bottom {
+                        hits.push((raw_hit, HitTarget::Action(UiAction::OpenPlaylist(pl.clone()))));
                     }
                 }
             }
         }
-        cur_y += (rows_count as f32) * (card_h + 14.0) + 10.0;
+        cur_y += (rows_count as f32) * (card_h + 14.0) + 12.0;
     }
 
-    // 5. Виртуализированный список треков (O(видимых_строк) — 0 лагов даже на 3000 треков!)
+    // Стеклянная подложка списка треков + плавное scroll-reveal появление строк при прокрутке!
     if !sec.tracks.is_empty() {
-        let cap_title = if matches!(vm.active_kind, SectionKind::Radio) {
+        let cap_title = if matches!(active_kind, SectionKind::Radio) {
             format!("Эфирные станции ({})", sec.tracks.len())
         } else {
             format!("Треки ({})", sec.tracks.len())
@@ -1943,7 +2213,7 @@ fn render_center_stage(
         }
         cur_y += 32.0;
 
-        let two_cols = matches!(vm.active_kind, SectionKind::General) && inner_w >= 760.0;
+        let two_cols = matches!(active_kind, SectionKind::General) && inner_w >= 760.0;
         let cols = if two_cols { 2usize } else { 1usize };
         let row_h = 54.0f32;
         let col_gap = 16.0f32;
@@ -1962,65 +2232,137 @@ fn render_center_stage(
         let max_vis_rows = ((stage_h / row_h).ceil() as usize) + 3;
         let end_row = (first_vis_row + max_vis_rows).min(total_rows);
 
-        let cur_playing_key = vm.current_track.map(|t| t.audio_key());
+        // Очищаем далёкие строки за пределами экрана, чтобы при повторной прокрутке к ним они снова плавно проявлялись!
+        if interactive {
+            let min_keep = first_vis_row.saturating_sub(4) as u32;
+            let max_keep = (end_row + 4) as u32;
+            row_reveal.retain(|&idx, _| idx >= min_keep && idx <= max_keep);
+        }
+
+        let cur_playing_key = current_track.map(|t| t.audio_key());
 
         for r_idx in first_vis_row..end_row {
-            let ry = cur_y + (r_idx as f32) * row_h;
+            let rev = if interactive {
+                let entry = row_reveal.entry(r_idx as u32).or_insert_with(|| {
+                    let rel = r_idx.saturating_sub(first_vis_row).min(8) as f32;
+                    (0.24 - rel * 0.025).clamp(0.04, 0.24)
+                });
+                if *entry < 0.998 {
+                    *entry = (*entry + dt * 5.2).min(1.0);
+                    any_reveal_anim = true;
+                }
+                ease_out_cubic(*entry)
+            } else {
+                1.0
+            };
+
+            let base_ry = cur_y + (r_idx as f32) * row_h;
+            let slide_y = scroll_dir_sign * (1.0 - rev) * 15.0;
+            let inset_x = (1.0 - rev) * 7.0;
+            let ry = base_ry + slide_y;
+            let alpha = (0.12 + 0.88 * rev).clamp(0.0, 1.0);
+
             for c_idx in 0..cols {
                 let tidx = r_idx * cols + c_idx;
                 if tidx >= sec.tracks.len() {
                     break;
                 }
                 let tr = &sec.tracks[tidx];
-                let rx = base_x + (c_idx as f32) * (col_w + col_gap);
-                let row_rect = rect_f(rx, ry, col_w, row_h - 4.0);
+                let rx = base_x + (c_idx as f32) * (col_w + col_gap) + inset_x * 0.5;
+                let draw_w = col_w - inset_x;
+                let row_rect = rect_f(rx, ry, draw_w, row_h - 4.0);
+                let hit_rect = rect_f(
+                    base_x + (c_idx as f32) * (col_w + col_gap),
+                    base_ry,
+                    col_w,
+                    row_h - 4.0,
+                );
+
                 let is_cur = cur_playing_key.as_deref() == Some(tr.audio_key().as_str());
-                let hov = pt_in_rect(&row_rect, mx, my);
+                let hov = interactive && pt_in_rect(&hit_rect, mx, my);
+                let h_glow = update_hover_glow(hover_glows, tidx as u32, hov, dt);
 
                 if is_cur {
-                    c.fill_round(row_rect, 11.0, rgba(168, 85, 247, 0.15));
-                    c.stroke_round(row_rect, 11.0, 1.0, rgba(192, 132, 252, 0.30));
-                } else if hov {
-                    c.fill_round(row_rect, 11.0, rgba(255, 255, 255, 0.068));
+                    c.draw_glass_panel(
+                        row_rect,
+                        12.0,
+                        rgba(pal[0][0], pal[0][1], pal[0][2], 0.18 * alpha),
+                        0.06 * alpha,
+                        rgba(pal[0][0], pal[0][1], pal[0][2], 0.42 * alpha),
+                    );
+                } else if h_glow > 0.01 || rev < 0.96 {
+                    let gleam = ((1.0 - rev) * 0.06 + h_glow * 0.085) * alpha;
+                    if gleam > 0.006 {
+                        c.draw_glass_panel(
+                            row_rect,
+                            12.0,
+                            rgba(255, 255, 255, gleam),
+                            0.035 * h_glow * alpha,
+                            rgba(255, 255, 255, (0.14 * h_glow + (1.0 - rev) * 0.08) * alpha),
+                        );
+                    }
                 }
 
                 let cov_r = rect_f(rx + 7.0, ry + 5.0, 40.0, 40.0);
-                c.fill_round(cov_r, 8.0, rgba(22, 22, 32, 1.0));
+                c.fill_round(cov_r, 8.5, rgba(22, 22, 32, 0.9 * alpha));
                 if !tr.cover_url.is_empty() {
                     let bkey = format!("64:{}", tr.cover_url);
-                    if let Some(bmp) = c.get_bitmap(&bkey) {
-                        c.draw_bitmap(&bmp, cov_r, 1.0);
+                    if let Some((bmp, bfade)) = c.get_bitmap_with_fade(&bkey) {
+                        if bfade < 0.99 {
+                            c.draw_brand_squircle(cov_r, 8.5, None);
+                        }
+                        c.draw_bitmap(&bmp, cov_r, alpha * bfade);
                     } else {
                         if c.mark_url_pending(bkey) {
                             let _ = cover_req_tx.send((tr.cover_url.clone(), 64));
                         }
-                        c.draw_brand_squircle(cov_r, 8.0, None);
+                        c.draw_brand_squircle(cov_r, 8.5, None);
                     }
                 } else {
-                    c.draw_brand_squircle(cov_r, 8.0, None);
+                    c.draw_brand_squircle(cov_r, 8.5, None);
                 }
 
                 if is_cur {
-                    c.fill_round(cov_r, 8.0, rgba(0, 0, 0, 0.45));
-                    if vm.is_playing {
-                        c.draw_pause_bars(rx + 27.0, ry + 25.0, 12.0, rgba(255, 255, 255, 1.0));
+                    c.fill_round(cov_r, 8.5, rgba(0, 0, 0, 0.52 * alpha));
+                    if is_playing {
+                        c.draw_live_eq_bars(
+                            rx + 27.0,
+                            ry + 25.0,
+                            wave_phase,
+                            rgba(255, 255, 255, alpha),
+                        );
                     } else {
-                        c.draw_play_triangle(factories, rx + 27.0, ry + 25.0, 7.5, rgba(255, 255, 255, 1.0));
+                        c.draw_play_triangle(
+                            factories,
+                            rx + 27.0,
+                            ry + 25.0,
+                            7.5,
+                            rgba(255, 255, 255, alpha),
+                        );
                     }
+                } else if h_glow > 0.15 {
+                    c.fill_round(cov_r, 8.5, rgba(0, 0, 0, 0.38 * h_glow * alpha));
+                    c.draw_play_triangle(
+                        factories,
+                        rx + 27.0,
+                        ry + 25.0,
+                        7.2,
+                        rgba(255, 255, 255, h_glow * alpha),
+                    );
                 }
 
-                let heart_r = rect_f(row_rect.right - 78.0, ry + 11.0, 28.0, 28.0);
-                let heart_hov = pt_in_rect(&heart_r, mx, my);
-                let meta_w = (col_w - 140.0).max(40.0);
+                let heart_r = rect_f(hit_rect.right - 78.0, base_ry + 11.0, 28.0, 28.0);
+                let heart_hov = interactive && pt_in_rect(&heart_r, mx, my);
+                let meta_w = (draw_w - 140.0).max(40.0);
 
                 c.draw_text(
                     &tr.title,
                     &factories.fmt_track_title,
                     rect_f(rx + 58.0, ry + 6.0, meta_w, 20.0),
                     if is_cur {
-                        rgba(233, 213, 255, 1.0)
+                        rgba(243, 232, 255, alpha)
                     } else {
-                        rgba(244, 244, 248, 1.0)
+                        rgba(246, 246, 250, alpha)
                     },
                     -1,
                 );
@@ -2028,23 +2370,23 @@ fn render_center_stage(
                     &tr.artist,
                     &factories.fmt_track_sub,
                     rect_f(rx + 58.0, ry + 25.0, meta_w, 18.0),
-                    rgba(142, 142, 158, 1.0),
+                    rgba(148, 148, 166, alpha),
                     -1,
                 );
 
                 if !tr.is_live_radio && (hov || tr.is_liked) {
                     c.draw_heart_icon(
                         factories,
-                        heart_r.left + 14.0,
-                        heart_r.top + 14.0,
+                        row_rect.right - 64.0,
+                        ry + 25.0,
                         0.76,
                         tr.is_liked,
                         if tr.is_liked {
-                            rgba(244, 63, 94, 1.0)
+                            rgba(244, 63, 94, alpha)
                         } else if heart_hov {
-                            rgba(255, 255, 255, 1.0)
+                            rgba(255, 255, 255, alpha)
                         } else {
-                            rgba(140, 140, 156, 1.0)
+                            rgba(150, 150, 168, alpha * h_glow.max(0.4))
                         },
                     );
                 }
@@ -2059,39 +2401,39 @@ fn render_center_stage(
                     &factories.fmt_small,
                     rect_f(row_rect.right - 48.0, ry, 40.0, row_h - 4.0),
                     if tr.is_live_radio {
-                        rgba(52, 211, 153, 1.0)
+                        rgba(52, 211, 153, alpha)
                     } else {
-                        rgba(130, 130, 146, 1.0)
+                        rgba(136, 136, 152, alpha)
                     },
                     1,
                 );
 
-                if my >= stage.top && my <= stage.bottom {
+                if interactive && my >= stage.top && my <= stage.bottom {
                     if !tr.is_live_radio && heart_hov {
                         hits.push((heart_r, HitTarget::Action(UiAction::ToggleTrackLike(tidx))));
                     } else {
-                        hits.push((row_rect, HitTarget::Action(UiAction::PlaySectionTrack(tidx))));
+                        hits.push((hit_rect, HitTarget::Action(UiAction::PlaySectionTrack(tidx))));
                     }
                 }
             }
         }
 
-        cur_y += (total_rows as f32) * row_h + 24.0;
+        cur_y += (total_rows as f32) * row_h + 26.0;
     }
 
     let total_content_h = (cur_y + scroll_y) - stage.top;
     let max_scroll = (total_content_h - stage_h).max(0.0);
 
-    // Аккуратная полоса прокрутки справа
-    if max_scroll > 8.0 {
+    if interactive && max_scroll > 8.0 {
         let sb_track = rect_f(stage.right - 8.0, stage.top + 6.0, 5.0, stage_h - 12.0);
         let track_h = sb_track.bottom - sb_track.top;
         let thumb_h = ((stage_h / total_content_h) * track_h).clamp(28.0, track_h);
-        let thumb_y = sb_track.top + (scroll_y / max_scroll).clamp(0.0, 1.0) * (track_h - thumb_h);
+        let thumb_y =
+            sb_track.top + (scroll_y / max_scroll).clamp(0.0, 1.0) * (track_h - thumb_h);
         c.fill_round(
             rect_f(sb_track.left, thumb_y, 5.0, thumb_h),
             2.5,
-            rgba(255, 255, 255, 0.22),
+            rgba(255, 255, 255, 0.24),
         );
         hits.push((
             rect_f(stage.right - 14.0, sb_track.top, 14.0, track_h),
@@ -2099,10 +2441,27 @@ fn render_center_stage(
         ));
     }
 
-    unsafe {
-        c.rt.PopAxisAlignedClip();
+    (max_scroll, any_reveal_anim)
+}
+
+fn update_hover_glow(map: &mut HashMap<u32, f32>, key: u32, hovered: bool, dt: f32) -> f32 {
+    if map.len() > 256 && !hovered {
+        map.retain(|_, v| *v > 0.02);
     }
-    max_scroll
+    let cur = map.get(&key).copied().unwrap_or(0.0);
+    if !hovered && cur <= 0.005 {
+        return 0.0;
+    }
+    let tgt = if hovered { 1.0 } else { 0.0 };
+    let speed = if hovered { 16.0 } else { 11.0 };
+    let next = (cur + (tgt - cur) * (1.0 - (-dt * speed).exp())).clamp(0.0, 1.0);
+    if next <= 0.005 && !hovered {
+        map.remove(&key);
+        0.0
+    } else {
+        map.insert(key, next);
+        next
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2119,6 +2478,7 @@ fn render_bottom_dock(
     vibrancy_norm: f32,
     wave_phase: f32,
     smooth_wave_amp: f32,
+    cover_scale: f32,
     loader_phase: f32,
     pos_secs: f64,
     dragging_seek: bool,
@@ -2128,47 +2488,49 @@ fn render_bottom_dock(
     cover_req_tx: &std::sync::mpsc::Sender<(String, u32)>,
 ) {
     let dock = rect_f(0.0, win_h - 92.0, win_w, 92.0);
-    c.fill_linear_grad_round(
+    c.draw_glass_panel(
         dock,
         0.0,
-        pt2(0.0, dock.top),
-        pt2(0.0, dock.bottom),
-        &[
-            (0.0, rgba(20, 20, 30, 0.78)),
-            (1.0, rgba(8, 8, 14, 0.90)),
-        ],
+        rgba(12, 12, 20, 0.78),
+        0.05,
+        rgba(255, 255, 255, 0.16),
     );
 
     if vm.fx.waves {
         c.draw_audio_waves(
             factories,
             dock,
-            pal[0],
-            pal[1],
-            pal[2],
+            pal,
             wave_phase,
             smooth_wave_amp,
             vibrancy_norm,
         );
     }
 
-    c.draw_line(
-        pt2(0.0, dock.top),
-        pt2(win_w, dock.top),
-        1.0,
-        rgba(255, 255, 255, 0.15),
-    );
-
-    // 1. Левый блок: обложка с двухслойным кроссфейдом + название + исполнитель + лайк
-    let cov_r = rect_f(18.0, dock.top + 19.0, 54.0, 54.0);
+    // Дышащая обложка с мягким ореолом в стиле iOS 18 Музыки
+    let cov_sz = 54.0 * cover_scale;
+    let cov_pad = (54.0 - cov_sz) * 0.5;
+    let cov_r = rect_f(18.0 + cov_pad, dock.top + 19.0 + cov_pad, cov_sz, cov_sz);
+    if vm.is_playing {
+        c.draw_cached_aura_blob(
+            pal,
+            0,
+            rect_f(4.0, dock.top + 4.0, 84.0, 84.0),
+            45.0,
+            dock.top + 46.0,
+            38.0,
+            38.0,
+            0.35,
+        );
+    }
     c.fill_round(cov_r, 11.0, rgba(16, 16, 22, 1.0));
     draw_crossfaded_cover(c, cov_r, 11.0, cur_cover, prev_cover, cover_fade, cover_req_tx);
-    c.stroke_round(cov_r, 11.0, 1.0, rgba(255, 255, 255, 0.12));
+    c.stroke_round(cov_r, 11.0, 1.0, rgba(255, 255, 255, 0.15));
     if vm.is_buffering {
         c.draw_spinner_arc(
             factories,
-            cov_r.left + 27.0,
-            cov_r.top + 27.0,
+            cov_r.left + cov_sz * 0.5,
+            cov_r.top + cov_sz * 0.5,
             13.0,
             loader_phase * 2.5,
             2.2,
@@ -2202,16 +2564,22 @@ fn render_bottom_dock(
         artist_str,
         &factories.fmt_track_sub,
         rect_f(84.0, dock.top + 45.0, left_max_w, 19.0),
-        rgba(150, 150, 165, 1.0),
+        rgba(158, 158, 174, 1.0),
         -1,
     );
 
     if vm.current_track.map_or(false, |t| !t.is_live_radio) {
-        let heart_x = 84.0 + title_w.max(factories.measure_text_width(artist_str, &factories.fmt_track_sub).min(left_max_w)) + 8.0;
+        let heart_x = 84.0
+            + title_w.max(
+                factories
+                    .measure_text_width(artist_str, &factories.fmt_track_sub)
+                    .min(left_max_w),
+            )
+            + 8.0;
         let hr = rect_f(heart_x.min(84.0 + left_max_w + 6.0), dock.top + 31.0, 28.0, 28.0);
         let h_hov = pt_in_rect(&hr, mx, my);
         if h_hov {
-            c.fill_round(hr, 8.0, rgba(255, 255, 255, 0.08));
+            c.fill_round(hr, 8.0, rgba(255, 255, 255, 0.09));
         }
         c.draw_heart_icon(
             factories,
@@ -2224,13 +2592,12 @@ fn render_bottom_dock(
             } else if h_hov {
                 rgba(255, 255, 255, 1.0)
             } else {
-                rgba(136, 136, 152, 1.0)
+                rgba(144, 144, 160, 1.0)
             },
         );
         hits.push((hr, HitTarget::Action(UiAction::ToggleCurrentLike)));
     }
 
-    // 2. Центральный блок: управление + ползунок таймлайна с предпросмотром времени
     let cx = win_w * 0.5;
     let cy_btn = dock.top + 31.0;
 
@@ -2247,14 +2614,14 @@ fn render_bottom_dock(
         let br = rect_f(bx, cy_btn - 14.0, bw, 28.0);
         let hov = pt_in_rect(&br, mx, my);
         if act_flag {
-            c.fill_round(br, 8.0, rgba(255, 255, 255, 0.16));
+            c.fill_round(br, 8.0, rgba(255, 255, 255, 0.17));
         } else if hov {
-            c.fill_round(br, 8.0, rgba(255, 255, 255, 0.085));
+            c.fill_round(br, 8.0, rgba(255, 255, 255, 0.095));
         }
         let col = if act_flag || hov {
             rgba(255, 255, 255, 1.0)
         } else {
-            rgba(160, 160, 175, 1.0)
+            rgba(166, 166, 182, 1.0)
         };
         if lbl == "⏮" {
             c.draw_skip_icon(factories, br.left + bw * 0.5, cy_btn, false, col);
@@ -2266,9 +2633,14 @@ fn render_bottom_dock(
         hits.push((br, HitTarget::Action(action)));
     }
 
-    // Главная круглая кнопка Play/Pause
     let play_r = rect_f(cx - 20.0, cy_btn - 20.0, 40.0, 40.0);
-    c.fill_circle(cx, cy_btn, 20.0, rgba(255, 255, 255, 1.0));
+    let play_hov = pt_in_rect(&play_r, mx, my);
+    c.fill_circle(
+        cx,
+        cy_btn,
+        if play_hov { 21.0 } else { 20.0 },
+        rgba(255, 255, 255, 1.0),
+    );
     if vm.is_playing {
         c.draw_pause_bars(cx, cy_btn, 13.0, rgba(0, 0, 0, 1.0));
     } else {
@@ -2279,7 +2651,7 @@ fn render_bottom_dock(
             factories,
             cx,
             cy_btn,
-            23.5,
+            23.8,
             loader_phase * 2.5,
             2.3,
             rgba(168, 85, 247, 1.0),
@@ -2287,7 +2659,6 @@ fn render_bottom_dock(
     }
     hits.push((play_r, HitTarget::Action(UiAction::TogglePlay)));
 
-    // Таймлайн перемотки
     let seek_w = (win_w * 0.36).clamp(180.0, 460.0);
     let seek_rail = rect_f(cx - seek_w * 0.5, dock.top + 68.0, seek_w, 4.5);
     let seek_hit = rect_f(seek_rail.left, dock.top + 58.0, seek_w, 22.0);
@@ -2297,7 +2668,7 @@ fn render_bottom_dock(
         &format_time(pos_secs),
         &factories.fmt_small,
         rect_f(seek_rail.left - 46.0, dock.top + 60.0, 40.0, 20.0),
-        rgba(140, 140, 155, 1.0),
+        rgba(146, 146, 162, 1.0),
         1,
     );
     let dur_str = if vm.current_track.map_or(false, |t| t.is_live_radio) {
@@ -2309,16 +2680,16 @@ fn render_bottom_dock(
         &dur_str,
         &factories.fmt_small,
         rect_f(seek_rail.right + 7.0, dock.top + 60.0, 44.0, 20.0),
-        rgba(140, 140, 155, 1.0),
+        rgba(146, 146, 162, 1.0),
         -1,
     );
 
-    let rail_h = if seek_hov { 6.0 } else { 4.2 };
+    let rail_h = if seek_hov { 6.2 } else { 4.2 };
     let rail_y = dock.top + 70.0 - rail_h * 0.5;
     c.fill_round(
         rect_f(seek_rail.left, rail_y, seek_w, rail_h),
         rail_h * 0.5,
-        rgba(255, 255, 255, 0.16),
+        rgba(255, 255, 255, 0.17),
     );
     let ratio = if vm.dur_secs > 0.5 {
         ((pos_secs / vm.dur_secs) as f32).clamp(0.0, 1.0)
@@ -2334,37 +2705,53 @@ fn render_bottom_dock(
         );
     }
     if seek_hov && vm.dur_secs > 0.5 {
-        c.fill_circle(seek_rail.left + fill_w, dock.top + 70.0, 6.2, rgba(255, 255, 255, 1.0));
+        c.fill_circle(
+            seek_rail.left + fill_w,
+            dock.top + 70.0,
+            6.4,
+            rgba(255, 255, 255, 1.0),
+        );
         let hover_ratio = ((mx - seek_rail.left) / seek_w).clamp(0.0, 1.0);
         let tip_secs = if dragging_seek {
             pos_secs
         } else {
             f64::from(hover_ratio) * vm.dur_secs
         };
-        let tip_x = (seek_rail.left + (if dragging_seek { ratio } else { hover_ratio }) * seek_w - 24.0)
+        let tip_x = (seek_rail.left
+            + (if dragging_seek { ratio } else { hover_ratio }) * seek_w
+            - 24.0)
             .clamp(seek_rail.left, seek_rail.right - 48.0);
         let tip_r = rect_f(tip_x, dock.top + 38.0, 48.0, 20.0);
         c.draw_glass_panel(
             tip_r,
-            6.0,
-            rgba(22, 22, 34, 0.92),
-            rgba(12, 12, 20, 0.96),
-            rgba(255, 255, 255, 0.22),
+            6.5,
+            rgba(20, 20, 32, 0.92),
+            0.06,
+            rgba(255, 255, 255, 0.24),
         );
-        c.draw_text(&format_time(tip_secs), &factories.fmt_tiny_bold, tip_r, rgba(255, 255, 255, 1.0), 0);
+        c.draw_text(
+            &format_time(tip_secs),
+            &factories.fmt_tiny_bold,
+            tip_r,
+            rgba(255, 255, 255, 1.0),
+            0,
+        );
     }
     hits.push((seek_hit, HitTarget::SeekBar(seek_rail)));
 
-    // 3. Правый блок: Скорость, Таймер сна, Мини-плеер, Громкость
     let mut rx = win_w - 18.0;
-    let eff_vol = if vm.muted { 0.0 } else { vm.volume.clamp(0.0, 1.0) };
+    let eff_vol = if vm.muted {
+        0.0
+    } else {
+        vm.volume.clamp(0.0, 1.0)
+    };
 
     let pct_r = rect_f(rx - 32.0, dock.top + 34.0, 32.0, 24.0);
     c.draw_text(
         &format!("{}%", (eff_vol * 100.0).round() as u32),
         &factories.fmt_small,
         pct_r,
-        rgba(148, 148, 162, 1.0),
+        rgba(154, 154, 170, 1.0),
         1,
     );
     rx -= 36.0;
@@ -2390,7 +2777,7 @@ fn render_bottom_dock(
         if eff_vol < 0.01 { "🔇" } else { "🔊" },
         &factories.fmt_small,
         mute_r,
-        rgba(165, 165, 180, 1.0),
+        rgba(170, 170, 186, 1.0),
         0,
     );
     hits.push((mute_r, HitTarget::Action(UiAction::ToggleMute)));
@@ -2400,7 +2787,7 @@ fn render_bottom_dock(
         let sleep_r = rect_f(rx - 30.0, dock.top + 33.0, 28.0, 26.0);
         let sleep_act = vm.sleep_minutes_left.is_some();
         if sleep_act {
-            c.fill_round(sleep_r, 7.0, rgba(168, 85, 247, 0.25));
+            c.fill_round(sleep_r, 7.0, rgba(168, 85, 247, 0.26));
         }
         let sleep_lbl = if let Some(m) = vm.sleep_minutes_left {
             format!("{m}м")
@@ -2414,7 +2801,7 @@ fn render_bottom_dock(
             if sleep_act {
                 rgba(233, 213, 255, 1.0)
             } else {
-                rgba(160, 160, 175, 1.0)
+                rgba(165, 165, 180, 1.0)
             },
             0,
         );
@@ -2423,16 +2810,17 @@ fn render_bottom_dock(
 
         let sp_r = rect_f(rx - 36.0, dock.top + 33.0, 34.0, 26.0);
         let sp_act = (vm.playback_rate - 1.0).abs() > 0.01;
-        c.fill_round(
+        c.draw_glass_panel(
             sp_r,
             7.5,
             if sp_act {
-                rgba(255, 255, 255, 1.0)
+                rgba(255, 255, 255, 0.96)
             } else {
                 rgba(255, 255, 255, 0.08)
             },
+            0.03,
+            rgba(255, 255, 255, 0.16),
         );
-        c.stroke_round(sp_r, 7.5, 1.0, rgba(255, 255, 255, 0.15));
         c.draw_text(
             &format!("{}x", vm.playback_rate),
             &factories.fmt_tiny_bold,
@@ -2440,7 +2828,7 @@ fn render_bottom_dock(
             if sp_act {
                 rgba(0, 0, 0, 1.0)
             } else {
-                rgba(230, 230, 240, 1.0)
+                rgba(232, 232, 242, 1.0)
             },
             0,
         );
@@ -2473,22 +2861,19 @@ fn render_mini_player_layout(
         c.draw_audio_waves(
             factories,
             rect_f(0.0, win_h - 86.0, win_w, 86.0),
-            pal[0],
-            pal[1],
-            pal[2],
+            pal,
             wave_phase,
             smooth_wave_amp,
             vibrancy_norm,
         );
     }
 
-    // Компактная шапка 32px
-    c.fill_rect(rect_f(0.0, 0.0, win_w, 32.0), rgba(6, 6, 10, 0.72));
-    c.draw_line(
-        pt2(0.0, 32.0),
-        pt2(win_w, 32.0),
-        1.0,
-        rgba(255, 255, 255, 0.08),
+    c.draw_glass_panel(
+        rect_f(0.0, 0.0, win_w, 32.0),
+        0.0,
+        rgba(8, 8, 14, 0.74),
+        0.04,
+        rgba(255, 255, 255, 0.09),
     );
     c.draw_brand_squircle(rect_f(10.0, 6.0, 20.0, 20.0), 6.0, None);
     c.draw_text(
@@ -2512,7 +2897,6 @@ fn render_mini_player_layout(
     hits.push((b_expand, HitTarget::Action(UiAction::ToggleMiniMode)));
     hits.push((b_close, HitTarget::Action(UiAction::HideToTray)));
 
-    // Обложка + метаданные + лайк
     let cov_r = rect_f(14.0, 42.0, 46.0, 46.0);
     c.fill_round(cov_r, 10.0, rgba(18, 18, 26, 1.0));
     draw_crossfaded_cover(c, cov_r, 10.0, cur_cover, prev_cover, cover_fade, cover_req_tx);
@@ -2536,7 +2920,7 @@ fn render_mini_player_layout(
         artist_str,
         &factories.fmt_small,
         rect_f(70.0, 65.0, win_w - 116.0, 18.0),
-        rgba(155, 155, 170, 1.0),
+        rgba(158, 158, 174, 1.0),
         -1,
     );
 
@@ -2556,7 +2940,6 @@ fn render_mini_player_layout(
     );
     hits.push((hr, HitTarget::Action(UiAction::ToggleCurrentLike)));
 
-    // Нижняя строка мини-плеера: Prev / Play / Next + Seek
     let prev_r = rect_f(12.0, 106.0, 28.0, 28.0);
     let play_r = rect_f(44.0, 103.0, 34.0, 34.0);
     let next_r = rect_f(82.0, 106.0, 28.0, 28.0);
@@ -2611,6 +2994,7 @@ fn render_mini_player_layout(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_settings_popover(
     c: &HwndCanvas,
     factories: &D2dSharedFactories,
@@ -2619,14 +3003,20 @@ fn render_settings_popover(
     my: f32,
     win_w: f32,
     vm: &PlayerViewModel<'_>,
+    anim_t: f32,
+    interactive: bool,
 ) {
-    let pop = rect_f(win_w - 342.0, 54.0, 328.0, 336.0);
+    let ease = ease_out_cubic(anim_t);
+    let drop_y = (1.0 - ease) * -10.0;
+    let pop = rect_f(win_w - 342.0, 54.0 + drop_y, 328.0, 336.0);
+
+    c.push_opacity_layer(0, pop, ease);
     c.draw_glass_panel(
         pop,
         18.0,
-        rgba(18, 18, 28, 0.95),
-        rgba(11, 11, 18, 0.98),
-        rgba(255, 255, 255, 0.20),
+        rgba(16, 16, 26, 0.92),
+        0.075,
+        rgba(255, 255, 255, 0.22),
     );
 
     c.draw_text(
@@ -2638,7 +3028,6 @@ fn render_settings_popover(
     );
     let cls = rect_f(pop.right - 36.0, pop.top + 11.0, 24.0, 24.0);
     c.draw_text("✕", &factories.fmt_small, cls, rgba(160, 160, 175, 1.0), 0);
-    hits.push((cls, HitTarget::CloseSettings));
     c.draw_line(
         pt2(pop.left + 16.0, pop.top + 42.0),
         pt2(pop.right - 16.0, pop.top + 42.0),
@@ -2646,7 +3035,6 @@ fn render_settings_popover(
         rgba(255, 255, 255, 0.08),
     );
 
-    // 1. Переключатель Аудио-волны
     let r_waves = rect_f(pop.left + 16.0, pop.top + 50.0, 296.0, 38.0);
     c.draw_text(
         "Аудио-волны в плеере",
@@ -2659,15 +3047,11 @@ fn render_settings_popover(
         "Плавные волны под цвет обложки",
         &factories.fmt_small,
         rect_f(r_waves.left, r_waves.top + 18.0, 230.0, 17.0),
-        rgba(130, 130, 146, 1.0),
+        rgba(136, 136, 152, 1.0),
         -1,
     );
     draw_toggle_switch(c, r_waves.right - 36.0, r_waves.top + 9.0, vm.fx.waves);
-    let mut fx_w = vm.fx.clone();
-    fx_w.waves = !fx_w.waves;
-    hits.push((r_waves, HitTarget::Action(UiAction::SetFx(fx_w))));
 
-    // 2. Переключатель Атмосферное свечение
     let r_aura = rect_f(pop.left + 16.0, pop.top + 96.0, 296.0, 38.0);
     c.draw_text(
         "Атмосферное свечение",
@@ -2677,18 +3061,14 @@ fn render_settings_popover(
         -1,
     );
     c.draw_text(
-        "Мягкий градиент от обложки снизу",
+        "Жидкий градиент обложки на фоне",
         &factories.fmt_small,
         rect_f(r_aura.left, r_aura.top + 18.0, 230.0, 17.0),
-        rgba(130, 130, 146, 1.0),
+        rgba(136, 136, 152, 1.0),
         -1,
     );
     draw_toggle_switch(c, r_aura.right - 36.0, r_aura.top + 9.0, vm.fx.aura);
-    let mut fx_a = vm.fx.clone();
-    fx_a.aura = !fx_a.aura;
-    hits.push((r_aura, HitTarget::Action(UiAction::SetFx(fx_a))));
 
-    // 3. Ползунок Сочность градиента (10..100%)
     c.draw_text(
         "Сочность градиента и волн",
         &factories.fmt_small,
@@ -2712,16 +3092,21 @@ fn render_settings_popover(
         2.2,
         rgba(192, 132, 252, 1.0),
     );
-    c.fill_circle(vib_rail.left + vib_fw, vib_rail.top + 2.2, 6.0, rgba(255, 255, 255, 1.0));
-    hits.push((
-        rect_f(vib_rail.left, vib_rail.top - 10.0, 296.0, 24.0),
-        HitTarget::VibrancyBar(vib_rail),
-    ));
+    c.fill_circle(
+        vib_rail.left + vib_fw,
+        vib_rail.top + 2.2,
+        6.0,
+        rgba(255, 255, 255, 1.0),
+    );
 
-    // 4. Блок TurboCache + Очистить
     let cache_box = rect_f(pop.left + 16.0, pop.top + 190.0, 296.0, 48.0);
-    c.fill_round(cache_box, 12.0, rgba(255, 255, 255, 0.055));
-    c.stroke_round(cache_box, 12.0, 1.0, rgba(255, 255, 255, 0.11));
+    c.draw_glass_panel(
+        cache_box,
+        12.0,
+        rgba(255, 255, 255, 0.055),
+        0.03,
+        rgba(255, 255, 255, 0.12),
+    );
     c.draw_text(
         &format!("Турбо-кэш: {}", vm.cache_size_label),
         &factories.fmt_small_bold,
@@ -2737,7 +3122,7 @@ fn render_settings_popover(
         -1,
     );
     let clr_btn = rect_f(cache_box.right - 88.0, cache_box.top + 10.0, 78.0, 28.0);
-    let clr_hov = pt_in_rect(&clr_btn, mx, my);
+    let clr_hov = interactive && pt_in_rect(&clr_btn, mx, my);
     c.fill_round(
         clr_btn,
         8.0,
@@ -2759,21 +3144,16 @@ fn render_settings_popover(
         },
         0,
     );
-    hits.push((clr_btn, HitTarget::Action(UiAction::ClearCache)));
 
-    // 5. Лог диагностики
     let log_btn = rect_f(pop.left + 16.0, pop.top + 248.0, 296.0, 30.0);
-    let log_hov = pt_in_rect(&log_btn, mx, my);
-    c.fill_round(
+    let log_hov = interactive && pt_in_rect(&log_btn, mx, my);
+    c.draw_glass_panel(
         log_btn,
         8.5,
-        if log_hov {
-            rgba(255, 255, 255, 0.14)
-        } else {
-            rgba(255, 255, 255, 0.065)
-        },
+        rgba(255, 255, 255, if log_hov { 0.15 } else { 0.065 }),
+        0.03,
+        rgba(255, 255, 255, 0.14),
     );
-    c.stroke_round(log_btn, 8.5, 1.0, rgba(255, 255, 255, 0.13));
     c.draw_text(
         "Открыть файл лога (vkm-player.log)",
         &factories.fmt_small_bold,
@@ -2781,9 +3161,7 @@ fn render_settings_popover(
         rgba(235, 235, 245, 1.0),
         0,
     );
-    hits.push((log_btn, HitTarget::Action(UiAction::OpenLogFile)));
 
-    // 6. Версия и проверка обновлений
     c.draw_text(
         &format!("Версия v{APP_VERSION}"),
         &factories.fmt_small,
@@ -2792,14 +3170,14 @@ fn render_settings_popover(
         -1,
     );
     let upd_btn = rect_f(pop.right - 156.0, pop.top + 292.0, 140.0, 28.0);
-    let upd_hov = pt_in_rect(&upd_btn, mx, my);
+    let upd_hov = interactive && pt_in_rect(&upd_btn, mx, my);
     c.fill_round(
         upd_btn,
         8.0,
         if upd_hov {
             rgba(255, 255, 255, 1.0)
         } else {
-            rgba(255, 255, 255, 0.08)
+            rgba(255, 255, 255, 0.09)
         },
     );
     c.draw_text(
@@ -2813,7 +3191,25 @@ fn render_settings_popover(
         },
         0,
     );
-    hits.push((upd_btn, HitTarget::Action(UiAction::CheckUpdates)));
+
+    c.pop_layer();
+
+    if interactive {
+        hits.push((cls, HitTarget::CloseSettings));
+        let mut fx_w = vm.fx.clone();
+        fx_w.waves = !fx_w.waves;
+        hits.push((r_waves, HitTarget::Action(UiAction::SetFx(fx_w))));
+        let mut fx_a = vm.fx.clone();
+        fx_a.aura = !fx_a.aura;
+        hits.push((r_aura, HitTarget::Action(UiAction::SetFx(fx_a))));
+        hits.push((
+            rect_f(vib_rail.left, vib_rail.top - 10.0, 296.0, 24.0),
+            HitTarget::VibrancyBar(vib_rail),
+        ));
+        hits.push((clr_btn, HitTarget::Action(UiAction::ClearCache)));
+        hits.push((log_btn, HitTarget::Action(UiAction::OpenLogFile)));
+        hits.push((upd_btn, HitTarget::Action(UiAction::CheckUpdates)));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2826,15 +3222,19 @@ fn render_offline_banner(
     side_w: f32,
     win_w: f32,
     reconnected: bool,
+    anim_t: f32,
 ) {
+    let ease = ease_out_cubic(anim_t);
     let bw = (win_w - side_w - 40.0).clamp(280.0, 540.0);
     let bx = side_w + ((win_w - side_w) - bw) * 0.5;
-    let br = rect_f(bx, 56.0, bw, 52.0);
+    let br = rect_f(bx, 56.0 - (1.0 - ease) * 14.0, bw, 52.0);
+
+    c.push_opacity_layer(0, br, ease);
     c.draw_glass_panel(
         br,
         14.0,
-        rgba(24, 16, 26, 0.92),
-        rgba(14, 14, 22, 0.96),
+        rgba(22, 16, 26, 0.90),
+        0.06,
         if reconnected {
             rgba(52, 211, 153, 0.55)
         } else {
@@ -2856,11 +3256,11 @@ fn render_offline_banner(
         if reconnected {
             "Медиатека синхронизируется..."
         } else {
-            "Доступны сохранённые треки и разделы из Турбо-кэша"
+            "Доступны сохранённые треки и разделы из памяти"
         },
         &factories.fmt_small,
         rect_f(br.left + 16.0, br.top + 26.0, bw - 120.0, 18.0),
-        rgba(170, 170, 186, 1.0),
+        rgba(174, 174, 190, 1.0),
         -1,
     );
     if !reconnected {
@@ -2869,13 +3269,17 @@ fn render_offline_banner(
             c.fill_round(rb, 8.0, rgba(255, 255, 255, 1.0));
             c.draw_text("Повторить", &factories.fmt_tiny_bold, rb, rgba(0, 0, 0, 1.0), 0);
         } else {
-            c.fill_round(rb, 8.0, rgba(255, 255, 255, 0.10));
+            c.fill_round(rb, 8.0, rgba(255, 255, 255, 0.11));
             c.draw_text("Повторить", &factories.fmt_tiny_bold, rb, rgba(255, 255, 255, 1.0), 0);
         }
-        hits.push((rb, HitTarget::Action(UiAction::ReloadSection)));
+        if anim_t > 0.5 {
+            hits.push((rb, HitTarget::Action(UiAction::ReloadSection)));
+        }
     }
+    c.pop_layer();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_update_banner(
     c: &HwndCanvas,
     factories: &D2dSharedFactories,
@@ -2884,16 +3288,19 @@ fn render_update_banner(
     my: f32,
     win_w: f32,
     upd: &UpdateStatePayload,
+    anim_t: f32,
 ) {
-    let ub = rect_f(win_w - 372.0, 56.0, 354.0, 146.0);
+    let ease = ease_out_cubic(anim_t);
+    let ub = rect_f(win_w - 372.0, 56.0 - (1.0 - ease) * 12.0, 354.0, 146.0);
+    c.push_opacity_layer(0, ub, ease);
     c.draw_glass_panel(
         ub,
-        17.0,
-        rgba(20, 18, 32, 0.94),
-        rgba(12, 12, 20, 0.98),
-        rgba(168, 115, 255, 0.50),
+        18.0,
+        rgba(18, 16, 30, 0.92),
+        0.07,
+        rgba(168, 115, 255, 0.52),
     );
-    let ver = upd.latest_version.as_deref().unwrap_or("2.1.0");
+    let ver = upd.latest_version.as_deref().unwrap_or("2.1.1");
     c.draw_text(
         &format!("Доступно обновление v{ver}"),
         &factories.fmt_nav_bold,
@@ -2903,7 +3310,6 @@ fn render_update_banner(
     );
     let cls = rect_f(ub.right - 34.0, ub.top + 10.0, 24.0, 24.0);
     c.draw_text("✕", &factories.fmt_small, cls, rgba(160, 160, 175, 1.0), 0);
-    hits.push((cls, HitTarget::DismissUpdateBanner));
 
     let sub = upd
         .notes
@@ -2922,11 +3328,7 @@ fn render_update_banner(
         let pct = f32::from(upd.percent.unwrap_or(1).clamp(1, 100));
         let rail = rect_f(ub.left + 15.0, ub.top + 72.0, 324.0, 6.0);
         c.fill_round(rail, 3.0, rgba(255, 255, 255, 0.14));
-        c.fill_round(
-            rect_f(rail.left, rail.top, 324.0 * (pct / 100.0), 6.0),
-            3.0,
-            rgba(168, 85, 247, 1.0),
-        );
+        c.fill_brand_round(rect_f(rail.left, rail.top, 324.0 * (pct / 100.0), 6.0), 3.0, 1.0);
         c.draw_text(
             &format!("Загрузка установщика... {}%", pct as u32),
             &factories.fmt_small_bold,
@@ -2938,17 +3340,7 @@ fn render_update_banner(
         let b_inst = rect_f(ub.left + 15.0, ub.bottom - 44.0, 234.0, 32.0);
         let b_lat = rect_f(ub.right - 96.0, ub.bottom - 44.0, 81.0, 32.0);
         let hov = pt_in_rect(&b_inst, mx, my);
-        c.fill_linear_grad_round(
-            b_inst,
-            9.0,
-            pt2(b_inst.left, b_inst.top),
-            pt2(b_inst.right, b_inst.bottom),
-            &[
-                (0.0, rgba(0, 119, 255, if hov { 1.0 } else { 0.92 })),
-                (0.55, rgba(143, 43, 255, if hov { 1.0 } else { 0.92 })),
-                (1.0, rgba(255, 42, 138, if hov { 1.0 } else { 0.92 })),
-            ],
-        );
+        c.fill_brand_round(b_inst, 9.5, if hov { 1.0 } else { 0.92 });
         c.draw_text(
             "Установить и перезапустить",
             &factories.fmt_small_bold,
@@ -2956,11 +3348,23 @@ fn render_update_banner(
             rgba(255, 255, 255, 1.0),
             0,
         );
-        c.fill_round(b_lat, 9.0, rgba(255, 255, 255, 0.08));
-        c.draw_text("Позже", &factories.fmt_small_bold, b_lat, rgba(200, 200, 214, 1.0), 0);
-        hits.push((b_inst, HitTarget::Action(UiAction::InstallUpdate)));
-        hits.push((b_lat, HitTarget::DismissUpdateBanner));
+        c.fill_round(b_lat, 9.5, rgba(255, 255, 255, 0.08));
+        c.draw_text(
+            "Позже",
+            &factories.fmt_small_bold,
+            b_lat,
+            rgba(200, 200, 214, 1.0),
+            0,
+        );
+        if anim_t > 0.5 {
+            hits.push((b_inst, HitTarget::Action(UiAction::InstallUpdate)));
+            hits.push((b_lat, HitTarget::DismissUpdateBanner));
+        }
     }
+    if anim_t > 0.5 {
+        hits.push((cls, HitTarget::DismissUpdateBanner));
+    }
+    c.pop_layer();
 }
 
 fn draw_toggle_switch(c: &HwndCanvas, x: f32, y: f32, on: bool) {
@@ -2998,14 +3402,14 @@ fn draw_crossfaded_cover(
 ) {
     if fade < 1.0 && !prev_url.is_empty() {
         let pkey = format!("144:{prev_url}");
-        if let Some(pbmp) = c.get_bitmap(&pkey) {
+        if let Some((pbmp, _)) = c.get_bitmap_with_fade(&pkey) {
             c.draw_bitmap(&pbmp, dst, 1.0);
         }
     }
     if !cur_url.is_empty() {
         let ckey = format!("144:{cur_url}");
-        if let Some(cbmp) = c.get_bitmap(&ckey) {
-            c.draw_bitmap(&cbmp, dst, fade);
+        if let Some((cbmp, bfade)) = c.get_bitmap_with_fade(&ckey) {
+            c.draw_bitmap(&cbmp, dst, fade.min(bfade));
             return;
         }
         if c.mark_url_pending(ckey) {
