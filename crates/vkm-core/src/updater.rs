@@ -10,9 +10,15 @@ pub const GITHUB_REPO: &str = "VKmusic";
 pub const LATEST_RELEASE_API: &str = "https://api.github.com/repos/ClearName666/VKmusic/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/ClearName666/VKmusic/releases/latest";
 
-pub fn normalize_version(raw: &str) -> String {
+pub fn clean_version_tag(raw: &str) -> String {
     raw.trim()
         .trim_start_matches(['v', 'V'])
+        .trim()
+        .to_string()
+}
+
+pub fn normalize_version(raw: &str) -> String {
+    clean_version_tag(raw)
         .split('-')
         .next()
         .unwrap_or_default()
@@ -20,8 +26,16 @@ pub fn normalize_version(raw: &str) -> String {
         .to_string()
 }
 
+fn prerelease_suffix(raw: &str) -> &str {
+    let cleaned = raw.trim().trim_start_matches(['v', 'V']).trim();
+    match cleaned.split_once('-') {
+        Some((_, suffix)) => suffix.trim(),
+        None => "",
+    }
+}
+
 pub fn has_prerelease_tag(raw: &str) -> bool {
-    raw.trim().trim_start_matches(['v', 'V']).contains('-')
+    !prerelease_suffix(raw).is_empty()
 }
 
 pub fn compare_semver(a: &str, b: &str) -> i32 {
@@ -47,7 +61,24 @@ pub fn compare_semver(a: &str, b: &str) -> i32 {
     match (has_prerelease_tag(a), has_prerelease_tag(b)) {
         (false, true) => 1,
         (true, false) => -1,
-        _ => 0,
+        (true, true) => match prerelease_suffix(a).cmp(prerelease_suffix(b)) {
+            std::cmp::Ordering::Greater => 1,
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+        },
+        (false, false) => 0,
+    }
+}
+
+pub fn is_remote_release_newer(raw_remote_tag: &str, current_version: &str) -> Option<String> {
+    let full_remote = clean_version_tag(raw_remote_tag);
+    if full_remote.is_empty() || normalize_version(&full_remote).is_empty() {
+        return None;
+    }
+    if compare_semver(&full_remote, current_version) > 0 {
+        Some(full_remote)
+    } else {
+        None
     }
 }
 
@@ -57,15 +88,26 @@ pub fn summarize_release_notes(body: &str) -> String {
     }
     let lines: Vec<String> = body
         .lines()
-        .map(|l| {
-            let trimmed = l.trim().trim_start_matches('#').trim();
-            if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+        .map(str::trim)
+        .filter(|raw| {
+            !raw.is_empty()
+                && !raw.starts_with('#')
+                && !raw.starts_with("![")
+                && !raw.starts_with("[!")
+                && !raw.starts_with('<')
+        })
+        .map(|trimmed| {
+            let clean = trimmed.replace("**", "").replace('`', "");
+            if let Some(rest) = clean
+                .strip_prefix("- ")
+                .or_else(|| clean.strip_prefix("* "))
+            {
                 format!("• {}", rest.trim())
             } else {
-                trimmed.to_string()
+                clean.trim().to_string()
             }
         })
-        .filter(|l| !l.is_empty() && !l.starts_with("![") && !l.starts_with("[!") && !l.starts_with('<'))
+        .filter(|l| !l.is_empty())
         .take(3)
         .collect();
 
@@ -153,10 +195,9 @@ pub fn check_github_latest_release(current_version: &str) -> Result<Option<Updat
         .as_deref()
         .or(rel.name.as_deref())
         .unwrap_or_default();
-    let latest_version = normalize_version(raw_tag);
-    if latest_version.is_empty() || compare_semver(&latest_version, current_version) <= 0 {
+    let Some(latest_version) = is_remote_release_newer(raw_tag, current_version) else {
         return Ok(None);
-    }
+    };
 
     let assets = rel.assets.unwrap_or_default();
     let setup_asset = assets
@@ -332,5 +373,16 @@ mod tests {
         assert_eq!(compare_semver("2.0.5", "2.0.5-beta"), 1);
         assert_eq!(compare_semver("2.0.5-beta", "v2.0.5-beta"), 0);
         assert_eq!(normalize_version("v2.0.3-beta"), "2.0.3");
+        // Регрессионная проверка: одинаковая beta-версия на GitHub НЕ должна предлагать обновление повторно!
+        assert_eq!(is_remote_release_newer("v2.1.2-beta", "2.1.2-beta"), None);
+        assert_eq!(is_remote_release_newer("v2.1.1-beta", "2.1.2-beta"), None);
+        assert_eq!(
+            is_remote_release_newer("v2.1.2-beta", "2.1.1-beta"),
+            Some("2.1.2-beta".to_string())
+        );
+        assert_eq!(
+            is_remote_release_newer("v2.1.2", "2.1.2-beta"),
+            Some("2.1.2".to_string())
+        );
     }
 }

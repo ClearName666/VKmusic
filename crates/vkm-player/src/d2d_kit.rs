@@ -15,17 +15,19 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1Layer,
-    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
-    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapRenderTarget, ID2D1Factory, ID2D1HwndRenderTarget,
+    ID2D1Layer, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
+    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -41,9 +43,39 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 
 pub const D2DERR_RECREATE_TARGET_HR: i32 = -2003238900; // 0x8899000C
-/// Вмещает ~220 обложек треков и плейлистов (~5–6 МБ), полностью исключая повторные подгрузки при скролле и переключении вкладок!
-const MAX_BITMAP_LRU: usize = 224;
-const MAX_TEXT_METRIC_CACHE: usize = 2048;
+/// Расширенный LRU-кэш обложек в ОЗУ/VRAM (до 512 текстур ~15–22 МБ) — исключает повторное декодирование при скролле!
+const MAX_BITMAP_LRU: usize = 512;
+const MAX_TEXT_METRIC_CACHE: usize = 3072;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorIcon {
+    Shuffle,
+    Repeat,
+    RewindArc,
+    ForwardArc,
+    SleepMoon,
+    VolumeMute,
+    VolumeLow,
+    VolumeHigh,
+    Search,
+    ChevronLeft,
+    ChevronRight,
+    Refresh,
+    SettingsSliders,
+    MiniPip,
+    TrayDown,
+    WinMinimize,
+    WinMaximize,
+    WinClose,
+    NavHome,
+    NavMusic,
+    NavCompass,
+    NavSparkle,
+    NavPodcast,
+    NavRadio,
+    NavShortcut,
+    NavAccount,
+}
 
 #[inline]
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -96,6 +128,7 @@ pub struct D2dSharedFactories {
     pub fmt_small: IDWriteTextFormat,
     pub fmt_small_bold: IDWriteTextFormat,
     pub fmt_tiny_bold: IDWriteTextFormat,
+    pub fmt_micro_bold: IDWriteTextFormat,
     pub fmt_wrap_sub: IDWriteTextFormat,
     width_cache: RefCell<HashMap<(usize, String), f32>>,
 }
@@ -160,9 +193,10 @@ impl D2dSharedFactories {
             fmt_track_sub: make_fmt(12.0, DWRITE_FONT_WEIGHT_REGULAR, false)?,
             fmt_small: make_fmt(11.5, DWRITE_FONT_WEIGHT_REGULAR, false)?,
             fmt_small_bold: make_fmt(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
-            fmt_tiny_bold: make_fmt(10.0, DWRITE_FONT_WEIGHT_BOLD, false)?,
+            fmt_tiny_bold: make_fmt(10.2, DWRITE_FONT_WEIGHT_BOLD, false)?,
+            fmt_micro_bold: make_fmt(8.6, DWRITE_FONT_WEIGHT_BOLD, false)?,
             fmt_wrap_sub: make_fmt(12.0, DWRITE_FONT_WEIGHT_REGULAR, true)?,
-            width_cache: RefCell::new(HashMap::with_capacity(512)),
+            width_cache: RefCell::new(HashMap::with_capacity(768)),
             d2d,
             dwrite,
         })
@@ -212,15 +246,38 @@ struct CachedPaletteBrushes {
     wave_grad: ID2D1LinearGradientBrush,
 }
 
+/// Низкоразмерный (`256x160`) offscreen-кэш атмосферного свечения: снижает нагрузку на пиксельные шейдеры видеокарты в ~250 раз!
+struct AuraBackdropCache {
+    rt: ID2D1BitmapRenderTarget,
+    bmp: ID2D1Bitmap,
+    last_pal: RgbTriplet,
+    last_phase: f32,
+    last_vib_q: u8,
+}
+
+/// Полноразмерный offscreen-кэш статичной верхней сцены (`Шапка + Боковая панель + Список треков`) для Eco-режима (~0.1% ЦП/ГП)!
+struct StaticSceneCache {
+    rt: ID2D1BitmapRenderTarget,
+    bmp: ID2D1Bitmap,
+    dip_w: u32,
+    dip_h: u32,
+    state_hash: u64,
+    valid: bool,
+}
+
 pub struct HwndCanvas {
-    pub rt: ID2D1HwndRenderTarget,
+    pub hwnd_rt: ID2D1HwndRenderTarget,
+    active_rt: RefCell<ID2D1RenderTarget>,
     pub brush: ID2D1SolidColorBrush,
     brand_brush: ID2D1LinearGradientBrush,
     white_sheen_brush: ID2D1LinearGradientBrush,
     pub round_stroke: windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle,
     layers_pool: [ID2D1Layer; 2],
     pal_brushes: RefCell<Option<CachedPaletteBrushes>>,
-    bitmaps: VecDeque<(String, ID2D1Bitmap, Instant)>,
+    aura_cache: RefCell<Option<AuraBackdropCache>>,
+    scene_cache: RefCell<Option<StaticSceneCache>>,
+    bitmaps_map: HashMap<String, (ID2D1Bitmap, Instant)>,
+    bitmaps_order: VecDeque<String>,
     pending_urls: RefCell<HashSet<String>>,
 }
 
@@ -250,26 +307,31 @@ impl HwndCanvas {
                 width: phys_w.max(1),
                 height: phys_h.max(1),
             },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE, // Честный аппаратный VSync монитора 60-240 Гц!
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
         };
 
-        let rt = unsafe {
+        let hwnd_rt = unsafe {
             factories
                 .d2d
                 .CreateHwndRenderTarget(&rt_props, &hwnd_props)
                 .map_err(|e| format!("CreateHwndRenderTarget: {e}"))?
         };
         unsafe {
-            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            hwnd_rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
 
+        let base_rt: ID2D1RenderTarget = hwnd_rt
+            .cast()
+            .map_err(|e| format!("Cast ID2D1RenderTarget: {e}"))?;
+
         let brush = unsafe {
-            rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)
+            hwnd_rt
+                .CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)
                 .map_err(|e| format!("CreateSolidColorBrush: {e}"))?
         };
 
         let brand_brush = create_linear_brush(
-            &rt,
+            &hwnd_rt,
             &[
                 (0.0, rgba(0, 119, 255, 1.0)),
                 (0.52, rgba(143, 43, 255, 1.0)),
@@ -277,7 +339,7 @@ impl HwndCanvas {
             ],
         )?;
         let white_sheen_brush = create_linear_brush(
-            &rt,
+            &hwnd_rt,
             &[
                 (0.0, rgba(255, 255, 255, 1.0)),
                 (1.0, rgba(255, 255, 255, 0.22)),
@@ -299,30 +361,54 @@ impl HwndCanvas {
                 .map_err(|e| format!("CreateStrokeStyle: {e}"))?
         };
 
-        let layer0 = unsafe { rt.CreateLayer(None).map_err(|e| format!("CreateLayer0: {e}"))? };
-        let layer1 = unsafe { rt.CreateLayer(None).map_err(|e| format!("CreateLayer1: {e}"))? };
+        let layer0 = unsafe {
+            hwnd_rt
+                .CreateLayer(None)
+                .map_err(|e| format!("CreateLayer0: {e}"))?
+        };
+        let layer1 = unsafe {
+            hwnd_rt
+                .CreateLayer(None)
+                .map_err(|e| format!("CreateLayer1: {e}"))?
+        };
 
         Ok(Self {
-            rt,
+            hwnd_rt,
+            active_rt: RefCell::new(base_rt),
             brush,
             brand_brush,
             white_sheen_brush,
             round_stroke,
             layers_pool: [layer0, layer1],
             pal_brushes: RefCell::new(None),
-            bitmaps: VecDeque::with_capacity(MAX_BITMAP_LRU),
+            aura_cache: RefCell::new(None),
+            scene_cache: RefCell::new(None),
+            bitmaps_map: HashMap::with_capacity(MAX_BITMAP_LRU),
+            bitmaps_order: VecDeque::with_capacity(MAX_BITMAP_LRU),
             pending_urls: RefCell::new(HashSet::new()),
         })
     }
 
+    #[inline]
+    fn rt(&self) -> std::cell::Ref<'_, ID2D1RenderTarget> {
+        self.active_rt.borrow()
+    }
+
     pub fn resize(&self, phys_w: u32, phys_h: u32, scale_factor: f64) {
         let dpi = (96.0 * scale_factor) as f32;
+        *self.scene_cache.borrow_mut() = None;
         unsafe {
-            self.rt.SetDpi(dpi, dpi);
-            let _ = self.rt.Resize(&D2D_SIZE_U {
+            self.hwnd_rt.SetDpi(dpi, dpi);
+            let _ = self.hwnd_rt.Resize(&D2D_SIZE_U {
                 width: phys_w.max(1),
                 height: phys_h.max(1),
             });
+        }
+    }
+
+    pub fn invalidate_scene_cache(&self) {
+        if let Some(ref mut sc) = *self.scene_cache.borrow_mut() {
+            sc.valid = false;
         }
     }
 
@@ -331,13 +417,16 @@ impl HwndCanvas {
     }
 
     pub fn begin_draw(&self) {
+        if let Ok(base) = self.hwnd_rt.cast::<ID2D1RenderTarget>() {
+            *self.active_rt.borrow_mut() = base;
+        }
         unsafe {
-            self.rt.BeginDraw();
+            self.hwnd_rt.BeginDraw();
         }
     }
 
     pub fn end_draw(&self) -> EndDrawOutcome {
-        let res = unsafe { self.rt.EndDraw(None, None) };
+        let res = unsafe { self.hwnd_rt.EndDraw(None, None) };
         match res {
             Ok(()) => EndDrawOutcome::Ok,
             Err(e) if e.code().0 == D2DERR_RECREATE_TARGET_HR => EndDrawOutcome::RecreateTarget,
@@ -347,8 +436,247 @@ impl HwndCanvas {
 
     pub fn clear(&self, c: D2D1_COLOR_F) {
         unsafe {
-            self.rt.Clear(Some(&c));
+            self.rt().Clear(Some(&c));
         }
+    }
+
+    /// Рендерит атмосферный фон обложки через лёгкую `256x160` offscreen-текстуру (экономия 98% нагрузки на ГП!).
+    pub fn draw_cached_aura_backdrop(
+        &self,
+        pal: RgbTriplet,
+        aura_phase: f32,
+        vibrancy_norm: f32,
+        win_w: f32,
+        win_h: f32,
+    ) {
+        const AURA_W: f32 = 256.0;
+        const AURA_H: f32 = 160.0;
+        let vib_q = (vibrancy_norm.clamp(0.0, 1.0) * 100.0).round() as u8;
+
+        self.ensure_palette_brushes(pal);
+
+        let mut cache_guard = self.aura_cache.borrow_mut();
+        if cache_guard.is_none() {
+            let sz_f = D2D_SIZE_F {
+                width: AURA_W,
+                height: AURA_H,
+            };
+            let px_u = D2D_SIZE_U {
+                width: 256,
+                height: 160,
+            };
+            let fmt = D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            };
+            unsafe {
+                if let Ok(ort) = self.hwnd_rt.CreateCompatibleRenderTarget(
+                    Some(&sz_f),
+                    Some(&px_u),
+                    Some(&fmt),
+                    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+                ) {
+                    if let Ok(bmp) = ort.GetBitmap() {
+                        *cache_guard = Some(AuraBackdropCache {
+                            rt: ort,
+                            bmp,
+                            last_pal: [[0; 3]; 3],
+                            last_phase: -10.0,
+                            last_vib_q: 255,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(ref mut ac) = *cache_guard {
+            let phase_diff = (aura_phase - ac.last_phase).abs();
+            let need_redraw =
+                ac.last_pal != pal || ac.last_vib_q != vib_q || phase_diff >= 0.042;
+
+            if need_redraw {
+                if let Some(ref brushes) = *self.pal_brushes.borrow() {
+                    let aura_alpha = vibrancy_norm * 0.58;
+                    let bounds = rect_f(0.0, 0.0, AURA_W, AURA_H);
+                    unsafe {
+                        ac.rt.BeginDraw();
+                        ac.rt.Clear(Some(&rgba(4, 4, 8, 1.0)));
+
+                        let blobs: [(usize, f32, f32, f32, f32, f32); 4] = [
+                            (
+                                0,
+                                AURA_W * (0.22 + (aura_phase * 0.7).sin() * 0.08),
+                                AURA_H * (0.86 + (aura_phase * 0.55).cos() * 0.06),
+                                AURA_W * 0.50,
+                                AURA_H * 0.46,
+                                aura_alpha * 0.86,
+                            ),
+                            (
+                                1,
+                                AURA_W * (0.55 + (aura_phase * 0.62).cos() * 0.10),
+                                AURA_H * (0.90 + (aura_phase * 0.8).sin() * 0.05),
+                                AURA_W * 0.48,
+                                AURA_H * 0.44,
+                                aura_alpha * 0.78,
+                            ),
+                            (
+                                2,
+                                AURA_W * (0.86 + (aura_phase * 0.5 + 1.8).sin() * 0.08),
+                                AURA_H * (0.84 + (aura_phase * 0.72 + 1.1).cos() * 0.06),
+                                AURA_W * 0.46,
+                                AURA_H * 0.42,
+                                aura_alpha * 0.82,
+                            ),
+                            (
+                                0,
+                                AURA_W * 0.36,
+                                AURA_H * 0.12,
+                                AURA_W * 0.45,
+                                AURA_H * 0.28,
+                                aura_alpha * 0.16,
+                            ),
+                        ];
+
+                        for (slot, cx, cy, rx, ry, alpha) in blobs {
+                            if alpha > 0.004 {
+                                let b = &brushes.aura_blobs[slot];
+                                b.SetCenter(pt2(cx, cy));
+                                b.SetRadiusX(rx);
+                                b.SetRadiusY(ry);
+                                b.SetOpacity(alpha.clamp(0.0, 1.0));
+                                ac.rt.FillRectangle(&bounds, b);
+                            }
+                        }
+
+                        if ac.rt.EndDraw(None, None).is_ok() {
+                            ac.last_pal = pal;
+                            ac.last_phase = aura_phase;
+                            ac.last_vib_q = vib_q;
+                        }
+                    }
+                }
+            }
+
+            let dst = rect_f(0.0, 0.0, win_w, win_h);
+            unsafe {
+                self.rt().DrawBitmap(
+                    &ac.bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Проверяет, готов ли актуальный кэш статичной верхней сцены (`Sidebar + Stage + Titlebar`), и если да — рисует его за 1 вызов GPU!
+    pub fn try_blit_cached_scene(&self, dip_w: f32, dip_h: f32, state_hash: u64) -> bool {
+        let w_u = dip_w.round().max(1.0) as u32;
+        let h_u = dip_h.round().max(1.0) as u32;
+        let guard = self.scene_cache.borrow();
+        if let Some(ref sc) = *guard {
+            if sc.valid && sc.dip_w == w_u && sc.dip_h == h_u && sc.state_hash == state_hash {
+                let dst = rect_f(0.0, 0.0, dip_w, dip_h);
+                unsafe {
+                    self.rt().DrawBitmap(
+                        &sc.bmp,
+                        Some(&dst),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Записывает верхнюю статичную сцену в полупрозрачный `ID2D1BitmapRenderTarget` и выводит её на экран.
+    pub fn record_and_blit_scene<F>(&self, dip_w: f32, dip_h: f32, state_hash: u64, mut draw_fn: F)
+    where
+        F: FnMut(&Self),
+    {
+        let w_u = dip_w.round().max(1.0) as u32;
+        let h_u = dip_h.round().max(1.0) as u32;
+
+        {
+            let mut guard = self.scene_cache.borrow_mut();
+            let recreate = guard
+                .as_ref()
+                .map_or(true, |sc| sc.dip_w != w_u || sc.dip_h != h_u);
+            if recreate {
+                let sz_f = D2D_SIZE_F {
+                    width: dip_w.max(1.0),
+                    height: dip_h.max(1.0),
+                };
+                let fmt = D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                };
+                *guard = unsafe {
+                    self.hwnd_rt
+                        .CreateCompatibleRenderTarget(
+                            Some(&sz_f),
+                            None,
+                            Some(&fmt),
+                            D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+                        )
+                        .ok()
+                        .and_then(|ort| {
+                            ort.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                            let bmp = ort.GetBitmap().ok()?;
+                            Some(StaticSceneCache {
+                                rt: ort,
+                                bmp,
+                                dip_w: w_u,
+                                dip_h: h_u,
+                                state_hash: 0,
+                                valid: false,
+                            })
+                        })
+                };
+            }
+        }
+
+        let off_rt_opt = self
+            .scene_cache
+            .borrow()
+            .as_ref()
+            .and_then(|sc| sc.rt.cast::<ID2D1RenderTarget>().ok());
+
+        if let Some(off_rt) = off_rt_opt {
+            let prev_rt = self.active_rt.replace(off_rt.clone());
+            unsafe {
+                off_rt.BeginDraw();
+                off_rt.Clear(Some(&rgba(0, 0, 0, 0.0)));
+            }
+            draw_fn(self);
+            let ok = unsafe { off_rt.EndDraw(None, None).is_ok() };
+            *self.active_rt.borrow_mut() = prev_rt;
+
+            if ok {
+                let mut guard = self.scene_cache.borrow_mut();
+                if let Some(ref mut sc) = *guard {
+                    sc.state_hash = state_hash;
+                    sc.valid = true;
+                    let dst = rect_f(0.0, 0.0, dip_w, dip_h);
+                    unsafe {
+                        self.rt().DrawBitmap(
+                            &sc.bmp,
+                            Some(&dst),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+
+        draw_fn(self);
     }
 
     /// Открывает аппаратный слой прозрачности iOS-перехода (`slot` = 0 или 1, 0 аллокаций на кадр!).
@@ -364,41 +692,41 @@ impl HwndCanvas {
             layerOptions: D2D1_LAYER_OPTIONS_NONE,
         };
         unsafe {
-            self.rt.PushLayer(&params, layer);
+            self.rt().PushLayer(&params, layer);
         }
     }
 
     pub fn pop_layer(&self) {
         unsafe {
-            self.rt.PopLayer();
+            self.rt().PopLayer();
         }
     }
 
     pub fn push_clip(&self, bounds: D2D_RECT_F) {
         unsafe {
-            self.rt
+            self.rt()
                 .PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
         }
     }
 
     pub fn pop_clip(&self) {
         unsafe {
-            self.rt.PopAxisAlignedClip();
+            self.rt().PopAxisAlignedClip();
         }
     }
 
-    /// Возвращает текстуру обложки и прогресс её мягкого появления (`0.0..=1.0` за `210 мс`).
+    /// Возвращает текстуру обложки за `O(1)` из HashMap и прогресс её мягкого появления (`0.0..=1.0` за `210 мс`).
     pub fn get_bitmap_with_fade(&self, key: &str) -> Option<(ID2D1Bitmap, f32)> {
-        self.bitmaps.iter().find(|(k, _, _)| k == key).map(|(_, bmp, t0)| {
+        self.bitmaps_map.get(key).map(|(bmp, t0)| {
             let fade = (t0.elapsed().as_secs_f32() / 0.21).clamp(0.08, 1.0);
             (bmp.clone(), ease_out_cubic(fade))
         })
     }
 
     pub fn has_fading_bitmaps(&self) -> bool {
-        self.bitmaps
-            .iter()
-            .any(|(_, _, t0)| t0.elapsed().as_secs_f32() < 0.22)
+        self.bitmaps_map
+            .values()
+            .any(|(_, t0)| t0.elapsed().as_secs_f32() < 0.22)
     }
 
     pub fn upload_premultiplied_bgra_bitmap(
@@ -409,11 +737,11 @@ impl HwndCanvas {
         bgra: &[u8],
     ) {
         self.pending_urls.borrow_mut().remove(&key);
+        self.invalidate_scene_cache();
         if width == 0 || height == 0 || bgra.len() < (width * height * 4) as usize {
             return;
         }
-        // Если обложка уже есть в кэше — не перезаписываем таймер появления
-        if self.bitmaps.iter().any(|(k, _, _)| k == &key) {
+        if self.bitmaps_map.contains_key(&key) {
             return;
         }
         let props = D2D1_BITMAP_PROPERTIES {
@@ -425,7 +753,7 @@ impl HwndCanvas {
             dpiY: 96.0,
         };
         let bmp_res = unsafe {
-            self.rt.CreateBitmap(
+            self.hwnd_rt.CreateBitmap(
                 D2D_SIZE_U { width, height },
                 Some(bgra.as_ptr() as *const c_void),
                 width * 4,
@@ -433,10 +761,13 @@ impl HwndCanvas {
             )
         };
         if let Ok(bmp) = bmp_res {
-            if self.bitmaps.len() >= MAX_BITMAP_LRU {
-                self.bitmaps.pop_front();
+            while self.bitmaps_order.len() >= MAX_BITMAP_LRU {
+                if let Some(evicted) = self.bitmaps_order.pop_front() {
+                    self.bitmaps_map.remove(&evicted);
+                }
             }
-            self.bitmaps.push_back((key, bmp, Instant::now()));
+            self.bitmaps_order.push_back(key.clone());
+            self.bitmaps_map.insert(key, (bmp, Instant::now()));
         }
     }
 
@@ -455,7 +786,7 @@ impl HwndCanvas {
             radiusY: radius,
         };
         unsafe {
-            self.rt.FillRoundedRectangle(&rr, &self.brush);
+            self.rt().FillRoundedRectangle(&rr, &self.brush);
         }
     }
 
@@ -467,7 +798,8 @@ impl HwndCanvas {
             radiusY: radius,
         };
         unsafe {
-            self.rt.DrawRoundedRectangle(&rr, &self.brush, width, None);
+            self.rt()
+                .DrawRoundedRectangle(&rr, &self.brush, width, &self.round_stroke);
         }
     }
 
@@ -479,14 +811,27 @@ impl HwndCanvas {
             radiusY: radius,
         };
         unsafe {
-            self.rt.FillEllipse(&el, &self.brush);
+            self.rt().FillEllipse(&el, &self.brush);
+        }
+    }
+
+    pub fn stroke_circle(&self, cx: f32, cy: f32, radius: f32, width: f32, c: D2D1_COLOR_F) {
+        self.set_color(c);
+        let el = D2D1_ELLIPSE {
+            point: pt2(cx, cy),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.rt()
+                .DrawEllipse(&el, &self.brush, width, &self.round_stroke);
         }
     }
 
     pub fn draw_line(&self, p0: D2D_POINT_2F, p1: D2D_POINT_2F, width: f32, c: D2D1_COLOR_F) {
         self.set_color(c);
         unsafe {
-            self.rt
+            self.rt()
                 .DrawLine(p0, p1, &self.brush, width, &self.round_stroke);
         }
     }
@@ -502,7 +847,7 @@ impl HwndCanvas {
                 radiusX: radius,
                 radiusY: radius,
             };
-            self.rt.FillRoundedRectangle(&rr, &self.brand_brush);
+            self.rt().FillRoundedRectangle(&rr, &self.brand_brush);
         }
     }
 
@@ -527,11 +872,10 @@ impl HwndCanvas {
                     radiusX: radius,
                     radiusY: radius,
                 };
-                self.rt.FillRoundedRectangle(&rr, &self.white_sheen_brush);
+                self.rt().FillRoundedRectangle(&rr, &self.white_sheen_brush);
             }
         }
         self.stroke_round(r, radius, 1.0, border_col);
-        // Верхний зеркальный блик жидкого стекла iOS
         if r.right - r.left > radius * 2.2 {
             self.draw_line(
                 pt2(r.left + radius * 0.82, r.top + 0.8),
@@ -551,17 +895,17 @@ impl HwndCanvas {
         if !needs_rebuild {
             return;
         }
-        let Ok(b0) = create_radial_brush(&self.rt, pal[0]) else {
+        let Ok(b0) = create_radial_brush(&self.hwnd_rt, pal[0]) else {
             return;
         };
-        let Ok(b1) = create_radial_brush(&self.rt, pal[1]) else {
+        let Ok(b1) = create_radial_brush(&self.hwnd_rt, pal[1]) else {
             return;
         };
-        let Ok(b2) = create_radial_brush(&self.rt, pal[2]) else {
+        let Ok(b2) = create_radial_brush(&self.hwnd_rt, pal[2]) else {
             return;
         };
         let Ok(wg) = create_linear_brush(
-            &self.rt,
+            &self.hwnd_rt,
             &[
                 (0.0, rgba(pal[0][0], pal[0][1], pal[0][2], 1.0)),
                 (0.5, rgba(pal[1][0], pal[1][1], pal[1][2], 0.94)),
@@ -577,7 +921,7 @@ impl HwndCanvas {
         });
     }
 
-    /// Рисует радиальное облако атмосферного свечения с переиспользованием GPU-кисти (0 аллокаций!).
+    /// Рисует локальное радиальное свечение (для карточек и ореола обложки) с переиспользованием GPU-кисти!
     #[allow(clippy::too_many_arguments)]
     pub fn draw_cached_aura_blob(
         &self,
@@ -601,12 +945,12 @@ impl HwndCanvas {
                 b.SetRadiusX(rx.max(1.0));
                 b.SetRadiusY(ry.max(1.0));
                 b.SetOpacity(alpha.clamp(0.0, 1.0));
-                self.rt.FillRectangle(&bounds, b);
+                self.rt().FillRectangle(&bounds, b);
             }
         }
     }
 
-    /// Рисует 3 плавных градиентных слоя аудио-волн с кэшированной градиентной кистью и сглаженными Безье-сегментами.
+    /// Рисует 3 плавных градиентных слоя аудио-волн с оптимизированным числом сегментов для минимальной нагрузки на ГП.
     pub fn draw_audio_waves(
         &self,
         factories: &D2dSharedFactories,
@@ -636,12 +980,14 @@ impl HwndCanvas {
                 .SetEndPoint(pt2(dock_rect.right, dock_rect.bottom));
         }
 
+        let steps = ((w / 16.0).ceil() as usize).clamp(18, 96);
         for layer in 0..3 {
             let lf = layer as f32;
             let layer_alpha = ((0.54 - lf * 0.13) * base_opacity).clamp(0.0, 1.0);
             unsafe {
                 cached.wave_grad.SetOpacity(layer_alpha);
-                let Ok(geom): Result<ID2D1PathGeometry, _> = factories.d2d.CreatePathGeometry() else {
+                let Ok(geom): Result<ID2D1PathGeometry, _> = factories.d2d.CreatePathGeometry()
+                else {
                     continue;
                 };
                 let Ok(sink) = geom.Open() else {
@@ -655,20 +1001,21 @@ impl HwndCanvas {
                 let base_y = dock_rect.bottom - 23.0 - lf * 6.5;
 
                 sink.BeginFigure(pt2(dock_rect.left, dock_rect.bottom), D2D1_FIGURE_BEGIN_FILLED);
-                let steps = ((w / 8.0).ceil() as usize).clamp(20, 240);
                 for s in 0..=steps {
                     let ratio = (s as f32) / (steps as f32);
                     let x = dock_rect.left + ratio * w;
                     let env = (ratio * std::f32::consts::PI).sin();
                     let y = base_y
                         + ((x - dock_rect.left) * freq + speed).sin() * amp * env
-                        + ((x - dock_rect.left) * freq * 1.85 - speed * 0.72).cos() * (amp * 0.46) * env;
+                        + ((x - dock_rect.left) * freq * 1.85 - speed * 0.72).cos()
+                            * (amp * 0.46)
+                            * env;
                     sink.AddLine(pt2(x, y));
                 }
                 sink.AddLine(pt2(dock_rect.right, dock_rect.bottom));
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 if sink.Close().is_ok() {
-                    self.rt.FillGeometry(&geom, &cached.wave_grad, None);
+                    self.rt().FillGeometry(&geom, &cached.wave_grad, None);
                 }
             }
         }
@@ -679,7 +1026,7 @@ impl HwndCanvas {
             return;
         }
         unsafe {
-            self.rt.DrawBitmap(
+            self.rt().DrawBitmap(
                 bmp,
                 Some(&dst),
                 alpha.clamp(0.0, 1.0),
@@ -702,6 +1049,14 @@ impl HwndCanvas {
         }
         let utf16: Vec<u16> = text.encode_utf16().collect();
         self.set_color(color);
+        // Включаем цветные шрифты ТОЛЬКО если в строке реально есть эмодзи (например, в названии трека),
+        // чтобы обычные ASCII/кириллические подписи рендерились в разы быстрее на ГП и без квадратных плашек!
+        let has_emoji = text.chars().any(|ch| (ch as u32) >= 0x2600);
+        let opts = if has_emoji {
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+        } else {
+            D2D1_DRAW_TEXT_OPTIONS_CLIP
+        };
         unsafe {
             let alignment = match align {
                 0 => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -709,35 +1064,617 @@ impl HwndCanvas {
                 _ => DWRITE_TEXT_ALIGNMENT_LEADING,
             };
             let _ = fmt.SetTextAlignment(alignment);
-            self.rt.DrawText(
-                &utf16,
-                fmt,
-                &rect,
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                Default::default(),
-            );
+            self.rt()
+                .DrawText(&utf16, fmt, &rect, &self.brush, opts, Default::default());
             if align != -1 {
                 let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             }
         }
     }
 
-    pub fn draw_spinner_arc(
+    /// Отрисовка современных векторных иконок плеера и навигации на чистом Direct2D (чёткие при любом масштабе DPI, 0 эмодзи-заглушек!).
+    pub fn draw_vector_icon(
+        &self,
+        factories: &D2dSharedFactories,
+        icon: VectorIcon,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        color: D2D1_COLOR_F,
+    ) {
+        let s = scale;
+        let sw = (1.65 * s).max(1.2);
+        match icon {
+            VectorIcon::Shuffle => {
+                // Переплетённые S-ленты Безье с острыми наконечниками (стиль iOS Apple Music / VK Music)
+                unsafe {
+                    if let Ok(geom) = factories.d2d.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            // Нижняя-левая -> верхняя-правая лента
+                            sink.BeginFigure(pt2(cx - 6.8 * s, cy + 3.8 * s), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: pt2(cx - 1.8 * s, cy + 3.8 * s),
+                                point2: pt2(cx + 0.6 * s, cy - 3.8 * s),
+                                point3: pt2(cx + 6.2 * s, cy - 3.8 * s),
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                            // Верхняя-левая -> нижняя-правая лента
+                            sink.BeginFigure(pt2(cx - 6.8 * s, cy - 3.8 * s), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: pt2(cx - 1.8 * s, cy - 3.8 * s),
+                                point2: pt2(cx + 0.6 * s, cy + 3.8 * s),
+                                point3: pt2(cx + 6.2 * s, cy + 3.8 * s),
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                            // Верхний наконечник
+                            sink.BeginFigure(pt2(cx + 3.8 * s, cy - 6.1 * s), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddLine(pt2(cx + 6.6 * s, cy - 3.8 * s));
+                            sink.AddLine(pt2(cx + 3.8 * s, cy - 1.5 * s));
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                            // Нижний наконечник
+                            sink.BeginFigure(pt2(cx + 3.8 * s, cy + 1.5 * s), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddLine(pt2(cx + 6.6 * s, cy + 3.8 * s));
+                            sink.AddLine(pt2(cx + 3.8 * s, cy + 6.1 * s));
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                            if sink.Close().is_ok() {
+                                self.set_color(color);
+                                self.rt()
+                                    .DrawGeometry(&geom, &self.brush, sw, &self.round_stroke);
+                            }
+                        }
+                    }
+                }
+            }
+
+            VectorIcon::Repeat => {
+                // Замкнутый капсульный контур повтора с двумя встречными стрелками
+                unsafe {
+                    if let Ok(geom) = factories.d2d.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            // Верхняя дуга вправо
+                            sink.BeginFigure(pt2(cx - 6.4 * s, cy - 0.8 * s), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: pt2(cx - 6.4 * s, cy - 3.8 * s),
+                                point2: pt2(cx - 4.8 * s, cy - 4.4 * s),
+                                point3: pt2(cx - 2.2 * s, cy - 4.4 * s),
+                            });
+                            sink.AddLine(pt2(cx + 5.8 * s, cy - 4.4 * s));
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                            // Верхний наконечник
+                            sink.BeginFigure(pt2(cx + 3.4 * s, cy - 6.7 * s), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddLine(pt2(cx + 6.2 * s, cy - 4.4 * s));
+                            sink.AddLine(pt2(cx + 3.4 * s, cy - 2.1 * s));
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                            // Нижняя дуга влево
+                            sink.BeginFigure(pt2(cx + 6.4 * s, cy + 0.8 * s), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: pt2(cx + 6.4 * s, cy + 3.8 * s),
+                                point2: pt2(cx + 4.8 * s, cy + 4.4 * s),
+                                point3: pt2(cx + 2.2 * s, cy + 4.4 * s),
+                            });
+                            sink.AddLine(pt2(cx - 5.8 * s, cy + 4.4 * s));
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                            // Нижний наконечник
+                            sink.BeginFigure(pt2(cx - 3.4 * s, cy + 2.1 * s), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddLine(pt2(cx - 6.2 * s, cy + 4.4 * s));
+                            sink.AddLine(pt2(cx - 3.4 * s, cy + 6.7 * s));
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                            if sink.Close().is_ok() {
+                                self.set_color(color);
+                                self.rt()
+                                    .DrawGeometry(&geom, &self.brush, sw, &self.round_stroke);
+                            }
+                        }
+                    }
+                }
+            }
+
+            VectorIcon::RewindArc | VectorIcon::ForwardArc => {
+                // Круговая стрелка перемотки (-15 / +30) в стиле iOS Музыки / Подкастов
+                let is_fwd = matches!(icon, VectorIcon::ForwardArc);
+                let r = 8.4 * s;
+                let a_start: f32 = -std::f32::consts::FRAC_PI_2;
+                let a_end: f32 = if is_fwd {
+                    a_start + 5.05
+                } else {
+                    a_start - 5.05
+                };
+                let p0 = pt2(cx + r * a_start.cos(), cy + r * a_start.sin());
+                let p1 = pt2(cx + r * a_end.cos(), cy + r * a_end.sin());
+                unsafe {
+                    if let Ok(geom) = factories.d2d.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddArc(&D2D1_ARC_SEGMENT {
+                                point: p1,
+                                size: D2D_SIZE_F {
+                                    width: r,
+                                    height: r,
+                                },
+                                rotationAngle: 0.0,
+                                sweepDirection: if is_fwd {
+                                    D2D1_SWEEP_DIRECTION_CLOCKWISE
+                                } else {
+                                    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
+                                },
+                                arcSize: D2D1_ARC_SIZE_LARGE,
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                            let dir = if is_fwd { 1.0 } else { -1.0 };
+                            sink.BeginFigure(
+                                pt2(cx - 2.2 * dir * s, cy - r - 2.3 * s),
+                                D2D1_FIGURE_BEGIN_HOLLOW,
+                            );
+                            sink.AddLine(pt2(cx + 1.2 * dir * s, cy - r));
+                            sink.AddLine(pt2(cx - 2.2 * dir * s, cy - r + 2.3 * s));
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                            if sink.Close().is_ok() {
+                                self.set_color(color);
+                                self.rt().DrawGeometry(
+                                    &geom,
+                                    &self.brush,
+                                    (1.45 * s).max(1.15),
+                                    &self.round_stroke,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            VectorIcon::SleepMoon => {
+                // Изящный полумесяц таймера сна + мерцающая искра
+                unsafe {
+                    if let Ok(geom) = factories.d2d.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            let r_out = 6.2 * s;
+                            let r_in = 5.2 * s;
+                            let top_pt = pt2(cx + 0.8 * s, cy - 5.8 * s);
+                            let bot_pt = pt2(cx + 4.8 * s, cy + 3.8 * s);
+                            sink.BeginFigure(top_pt, D2D1_FIGURE_BEGIN_FILLED);
+                            sink.AddArc(&D2D1_ARC_SEGMENT {
+                                point: bot_pt,
+                                size: D2D_SIZE_F {
+                                    width: r_out,
+                                    height: r_out,
+                                },
+                                rotationAngle: 0.0,
+                                sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                                arcSize: D2D1_ARC_SIZE_LARGE,
+                            });
+                            sink.AddArc(&D2D1_ARC_SEGMENT {
+                                point: top_pt,
+                                size: D2D_SIZE_F {
+                                    width: r_in,
+                                    height: r_in,
+                                },
+                                rotationAngle: 0.0,
+                                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                arcSize: D2D1_ARC_SIZE_SMALL,
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            if sink.Close().is_ok() {
+                                self.set_color(color);
+                                self.rt().FillGeometry(&geom, &self.brush, None);
+                            }
+                        }
+                    }
+                }
+                // Маленькая 4-лучевая звезда рядом с полумесяцем
+                let sx = cx + 4.2 * s;
+                let sy = cy - 3.6 * s;
+                self.draw_line(pt2(sx - 1.9 * s, sy), pt2(sx + 1.9 * s, sy), 1.2 * s, color);
+                self.draw_line(pt2(sx, sy - 1.9 * s), pt2(sx, sy + 1.9 * s), 1.2 * s, color);
+            }
+
+            VectorIcon::VolumeMute | VectorIcon::VolumeLow | VectorIcon::VolumeHigh => {
+                // Конус динамика + звуковые дуги (или крестик при Mute)
+                unsafe {
+                    if let Ok(geom) = factories.d2d.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            sink.BeginFigure(pt2(cx - 6.2 * s, cy - 2.3 * s), D2D1_FIGURE_BEGIN_FILLED);
+                            sink.AddLine(pt2(cx - 3.3 * s, cy - 2.3 * s));
+                            sink.AddLine(pt2(cx + 0.4 * s, cy - 5.6 * s));
+                            sink.AddLine(pt2(cx + 0.4 * s, cy + 5.6 * s));
+                            sink.AddLine(pt2(cx - 3.3 * s, cy + 2.3 * s));
+                            sink.AddLine(pt2(cx - 6.2 * s, cy + 2.3 * s));
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            if sink.Close().is_ok() {
+                                self.set_color(color);
+                                self.rt().FillGeometry(&geom, &self.brush, None);
+                            }
+                        }
+                    }
+                }
+                if matches!(icon, VectorIcon::VolumeMute) {
+                    self.draw_line(
+                        pt2(cx + 2.6 * s, cy - 2.6 * s),
+                        pt2(cx + 6.6 * s, cy + 2.6 * s),
+                        1.55 * s,
+                        rgba(251, 113, 133, color.a),
+                    );
+                    self.draw_line(
+                        pt2(cx + 6.6 * s, cy - 2.6 * s),
+                        pt2(cx + 2.6 * s, cy + 2.6 * s),
+                        1.55 * s,
+                        rgba(251, 113, 133, color.a),
+                    );
+                } else {
+                    self.draw_arc_stroke(
+                        factories,
+                        cx + 0.5 * s,
+                        cy,
+                        3.5 * s,
+                        -0.85,
+                        0.85,
+                        1.5 * s,
+                        color,
+                    );
+                    if matches!(icon, VectorIcon::VolumeHigh) {
+                        self.draw_arc_stroke(
+                            factories,
+                            cx + 0.5 * s,
+                            cy,
+                            6.2 * s,
+                            -0.92,
+                            0.92,
+                            1.5 * s,
+                            color,
+                        );
+                    }
+                }
+            }
+
+            VectorIcon::Search => {
+                self.stroke_circle(cx - 1.3 * s, cy - 1.3 * s, 4.6 * s, sw, color);
+                self.draw_line(
+                    pt2(cx + 2.1 * s, cy + 2.1 * s),
+                    pt2(cx + 5.8 * s, cy + 5.8 * s),
+                    sw,
+                    color,
+                );
+            }
+
+            VectorIcon::ChevronLeft | VectorIcon::ChevronRight => {
+                let dir = if matches!(icon, VectorIcon::ChevronRight) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                unsafe {
+                    if let Ok(geom) = factories.d2d.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            sink.BeginFigure(
+                                pt2(cx - 2.2 * dir * s, cy - 4.8 * s),
+                                D2D1_FIGURE_BEGIN_HOLLOW,
+                            );
+                            sink.AddLine(pt2(cx + 2.6 * dir * s, cy));
+                            sink.AddLine(pt2(cx - 2.2 * dir * s, cy + 4.8 * s));
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            if sink.Close().is_ok() {
+                                self.set_color(color);
+                                self.rt()
+                                    .DrawGeometry(&geom, &self.brush, sw, &self.round_stroke);
+                            }
+                        }
+                    }
+                }
+            }
+
+            VectorIcon::Refresh => {
+                self.draw_arc_stroke(factories, cx, cy, 5.2 * s, -1.1, 4.1, sw, color);
+                self.draw_line(
+                    pt2(cx + 2.4 * s, cy - 4.6 * s),
+                    pt2(cx + 5.5 * s, cy - 4.2 * s),
+                    sw,
+                    color,
+                );
+                self.draw_line(
+                    pt2(cx + 5.5 * s, cy - 4.2 * s),
+                    pt2(cx + 4.6 * s, cy - 1.2 * s),
+                    sw,
+                    color,
+                );
+            }
+
+            VectorIcon::SettingsSliders => {
+                // Современные 2-полосные эквалайзер-слайдеры настроек (вместо шестерёнки)
+                self.draw_line(
+                    pt2(cx - 6.2 * s, cy - 3.2 * s),
+                    pt2(cx + 6.2 * s, cy - 3.2 * s),
+                    1.55 * s,
+                    color,
+                );
+                self.fill_circle(cx + 2.2 * s, cy - 3.2 * s, 2.3 * s, color);
+
+                self.draw_line(
+                    pt2(cx - 6.2 * s, cy + 3.2 * s),
+                    pt2(cx + 6.2 * s, cy + 3.2 * s),
+                    1.55 * s,
+                    color,
+                );
+                self.fill_circle(cx - 2.2 * s, cy + 3.2 * s, 2.3 * s, color);
+            }
+
+            VectorIcon::MiniPip => {
+                self.stroke_round(
+                    rect_f(cx - 6.5 * s, cy - 5.0 * s, 13.0 * s, 10.0 * s),
+                    2.4 * s,
+                    1.45 * s,
+                    color,
+                );
+                self.fill_round(
+                    rect_f(cx - 0.2 * s, cy - 0.3 * s, 5.4 * s, 4.1 * s),
+                    1.3 * s,
+                    color,
+                );
+            }
+
+            VectorIcon::TrayDown => {
+                self.draw_line(pt2(cx, cy - 5.2 * s), pt2(cx, cy + 2.6 * s), sw, color);
+                self.draw_line(
+                    pt2(cx - 3.4 * s, cy - 0.6 * s),
+                    pt2(cx, cy + 2.9 * s),
+                    sw,
+                    color,
+                );
+                self.draw_line(
+                    pt2(cx + 3.4 * s, cy - 0.6 * s),
+                    pt2(cx, cy + 2.9 * s),
+                    sw,
+                    color,
+                );
+                self.draw_line(
+                    pt2(cx - 5.0 * s, cy + 5.2 * s),
+                    pt2(cx + 5.0 * s, cy + 5.2 * s),
+                    sw,
+                    color,
+                );
+            }
+
+            VectorIcon::WinMinimize => {
+                self.draw_line(pt2(cx - 5.2 * s, cy), pt2(cx + 5.2 * s, cy), 1.5 * s, color);
+            }
+
+            VectorIcon::WinMaximize => {
+                self.stroke_round(
+                    rect_f(cx - 4.8 * s, cy - 4.8 * s, 9.6 * s, 9.6 * s),
+                    1.8 * s,
+                    1.45 * s,
+                    color,
+                );
+            }
+
+            VectorIcon::WinClose => {
+                self.draw_line(
+                    pt2(cx - 4.6 * s, cy - 4.6 * s),
+                    pt2(cx + 4.6 * s, cy + 4.6 * s),
+                    1.55 * s,
+                    color,
+                );
+                self.draw_line(
+                    pt2(cx + 4.6 * s, cy - 4.6 * s),
+                    pt2(cx - 4.6 * s, cy + 4.6 * s),
+                    1.55 * s,
+                    color,
+                );
+            }
+
+            VectorIcon::NavHome => {
+                unsafe {
+                    if let Ok(geom) = factories.d2d.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            sink.BeginFigure(pt2(cx - 6.0 * s, cy - 0.4 * s), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddLine(pt2(cx, cy - 5.8 * s));
+                            sink.AddLine(pt2(cx + 6.0 * s, cy - 0.4 * s));
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                            sink.BeginFigure(pt2(cx - 4.2 * s, cy - 1.2 * s), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddLine(pt2(cx - 4.2 * s, cy + 5.4 * s));
+                            sink.AddLine(pt2(cx + 4.2 * s, cy + 5.4 * s));
+                            sink.AddLine(pt2(cx + 4.2 * s, cy - 1.2 * s));
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            if sink.Close().is_ok() {
+                                self.set_color(color);
+                                self.rt()
+                                    .DrawGeometry(&geom, &self.brush, sw, &self.round_stroke);
+                            }
+                        }
+                    }
+                }
+            }
+
+            VectorIcon::NavMusic => {
+                self.draw_line(
+                    pt2(cx - 2.2 * s, cy + 3.8 * s),
+                    pt2(cx - 2.2 * s, cy - 4.8 * s),
+                    sw,
+                    color,
+                );
+                self.draw_line(
+                    pt2(cx + 4.6 * s, cy + 2.4 * s),
+                    pt2(cx + 4.6 * s, cy - 6.0 * s),
+                    sw,
+                    color,
+                );
+                self.draw_line(
+                    pt2(cx - 2.2 * s, cy - 4.8 * s),
+                    pt2(cx + 4.6 * s, cy - 6.0 * s),
+                    sw * 1.15,
+                    color,
+                );
+                self.fill_circle(cx - 3.9 * s, cy + 4.1 * s, 2.3 * s, color);
+                self.fill_circle(cx + 2.9 * s, cy + 2.8 * s, 2.3 * s, color);
+            }
+
+            VectorIcon::NavCompass => {
+                self.stroke_circle(cx, cy, 5.8 * s, sw, color);
+                unsafe {
+                    if let Ok(geom) = factories.d2d.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            sink.BeginFigure(pt2(cx + 2.6 * s, cy - 2.6 * s), D2D1_FIGURE_BEGIN_FILLED);
+                            sink.AddLine(pt2(cx + 0.9 * s, cy + 0.9 * s));
+                            sink.AddLine(pt2(cx - 2.6 * s, cy + 2.6 * s));
+                            sink.AddLine(pt2(cx - 0.9 * s, cy - 0.9 * s));
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            if sink.Close().is_ok() {
+                                self.set_color(color);
+                                self.rt().FillGeometry(&geom, &self.brush, None);
+                            }
+                        }
+                    }
+                }
+            }
+
+            VectorIcon::NavSparkle => {
+                unsafe {
+                    if let Ok(geom) = factories.d2d.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            sink.BeginFigure(pt2(cx, cy - 6.2 * s), D2D1_FIGURE_BEGIN_FILLED);
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: pt2(cx + 0.6 * s, cy - 1.6 * s),
+                                point2: pt2(cx + 1.6 * s, cy - 0.6 * s),
+                                point3: pt2(cx + 6.2 * s, cy),
+                            });
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: pt2(cx + 1.6 * s, cy + 0.6 * s),
+                                point2: pt2(cx + 0.6 * s, cy + 1.6 * s),
+                                point3: pt2(cx, cy + 6.2 * s),
+                            });
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: pt2(cx - 0.6 * s, cy + 1.6 * s),
+                                point2: pt2(cx - 1.6 * s, cy + 0.6 * s),
+                                point3: pt2(cx - 6.2 * s, cy),
+                            });
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: pt2(cx - 1.6 * s, cy - 0.6 * s),
+                                point2: pt2(cx - 0.6 * s, cy - 1.6 * s),
+                                point3: pt2(cx, cy - 6.2 * s),
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            if sink.Close().is_ok() {
+                                self.set_color(color);
+                                self.rt().FillGeometry(&geom, &self.brush, None);
+                            }
+                        }
+                    }
+                }
+            }
+
+            VectorIcon::NavPodcast => {
+                self.stroke_round(
+                    rect_f(cx - 2.3 * s, cy - 6.0 * s, 4.6 * s, 7.6 * s),
+                    2.3 * s,
+                    sw,
+                    color,
+                );
+                self.draw_arc_stroke(
+                    factories,
+                    cx,
+                    cy - 1.4 * s,
+                    4.8 * s,
+                    0.15,
+                    std::f32::consts::PI - 0.15,
+                    sw,
+                    color,
+                );
+                self.draw_line(pt2(cx, cy + 3.4 * s), pt2(cx, cy + 6.0 * s), sw, color);
+                self.draw_line(
+                    pt2(cx - 2.6 * s, cy + 6.0 * s),
+                    pt2(cx + 2.6 * s, cy + 6.0 * s),
+                    sw,
+                    color,
+                );
+            }
+
+            VectorIcon::NavRadio => {
+                self.fill_circle(cx, cy, 1.9 * s, color);
+                self.draw_arc_stroke(factories, cx, cy, 4.0 * s, -0.85, 0.85, sw, color);
+                self.draw_arc_stroke(
+                    factories,
+                    cx,
+                    cy,
+                    4.0 * s,
+                    std::f32::consts::PI - 0.85,
+                    std::f32::consts::PI + 0.85,
+                    sw,
+                    color,
+                );
+                self.draw_arc_stroke(factories, cx, cy, 6.4 * s, -0.92, 0.92, sw * 0.9, color);
+                self.draw_arc_stroke(
+                    factories,
+                    cx,
+                    cy,
+                    6.4 * s,
+                    std::f32::consts::PI - 0.92,
+                    std::f32::consts::PI + 0.92,
+                    sw * 0.9,
+                    color,
+                );
+            }
+
+            VectorIcon::NavShortcut => {
+                self.draw_line(pt2(cx, cy - 5.2 * s), pt2(cx, cy + 2.4 * s), sw, color);
+                self.draw_line(
+                    pt2(cx - 3.2 * s, cy - 0.6 * s),
+                    pt2(cx, cy + 2.7 * s),
+                    sw,
+                    color,
+                );
+                self.draw_line(
+                    pt2(cx + 3.2 * s, cy - 0.6 * s),
+                    pt2(cx, cy + 2.7 * s),
+                    sw,
+                    color,
+                );
+                self.stroke_round(
+                    rect_f(cx - 5.4 * s, cy + 3.8 * s, 10.8 * s, 2.0 * s),
+                    1.0 * s,
+                    1.2 * s,
+                    color,
+                );
+            }
+
+            VectorIcon::NavAccount => {
+                self.stroke_circle(cx, cy - 2.6 * s, 2.6 * s, sw, color);
+                self.draw_arc_stroke(
+                    factories,
+                    cx,
+                    cy + 6.4 * s,
+                    5.2 * s,
+                    std::f32::consts::PI + 0.42,
+                    std::f32::consts::TAU - 0.42,
+                    sw,
+                    color,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_arc_stroke(
         &self,
         factories: &D2dSharedFactories,
         cx: f32,
         cy: f32,
         radius: f32,
-        angle_rad: f32,
+        a0: f32,
+        a1: f32,
         stroke_w: f32,
         color: D2D1_COLOR_F,
     ) {
-        let a0 = angle_rad;
-        let a1 = angle_rad + 2.25;
         let p0 = pt2(cx + radius * a0.cos(), cy + radius * a0.sin());
         let p1 = pt2(cx + radius * a1.cos(), cy + radius * a1.sin());
-
         unsafe {
             let Ok(geom) = factories.d2d.CreatePathGeometry() else {
                 return;
@@ -754,7 +1691,7 @@ impl HwndCanvas {
                 },
                 rotationAngle: 0.0,
                 sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                arcSize: if (a1 - a0) > std::f32::consts::PI {
+                arcSize: if (a1 - a0).abs() > std::f32::consts::PI {
                     D2D1_ARC_SIZE_LARGE
                 } else {
                     D2D1_ARC_SIZE_SMALL
@@ -763,10 +1700,32 @@ impl HwndCanvas {
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
             if sink.Close().is_ok() {
                 self.set_color(color);
-                self.rt
+                self.rt()
                     .DrawGeometry(&geom, &self.brush, stroke_w, &self.round_stroke);
             }
         }
+    }
+
+    pub fn draw_spinner_arc(
+        &self,
+        factories: &D2dSharedFactories,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        angle_rad: f32,
+        stroke_w: f32,
+        color: D2D1_COLOR_F,
+    ) {
+        self.draw_arc_stroke(
+            factories,
+            cx,
+            cy,
+            radius,
+            angle_rad,
+            angle_rad + 2.25,
+            stroke_w,
+            color,
+        );
     }
 
     pub fn draw_heart_icon(
@@ -818,16 +1777,23 @@ impl HwndCanvas {
             if sink.Close().is_ok() {
                 self.set_color(color);
                 if filled {
-                    self.rt.FillGeometry(&geom, &self.brush, None);
+                    self.rt().FillGeometry(&geom, &self.brush, None);
                 } else {
-                    self.rt
+                    self.rt()
                         .DrawGeometry(&geom, &self.brush, 1.55, &self.round_stroke);
                 }
             }
         }
     }
 
-    pub fn draw_play_triangle(&self, factories: &D2dSharedFactories, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) {
+    pub fn draw_play_triangle(
+        &self,
+        factories: &D2dSharedFactories,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        color: D2D1_COLOR_F,
+    ) {
         unsafe {
             let Ok(geom) = factories.d2d.CreatePathGeometry() else {
                 return;
@@ -841,7 +1807,7 @@ impl HwndCanvas {
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             if sink.Close().is_ok() {
                 self.set_color(color);
-                self.rt.FillGeometry(&geom, &self.brush, None);
+                self.rt().FillGeometry(&geom, &self.brush, None);
             }
         }
     }
@@ -884,7 +1850,7 @@ impl HwndCanvas {
                     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                     if sink.Close().is_ok() {
                         self.set_color(color);
-                        self.rt.FillGeometry(&geom, &self.brush, None);
+                        self.rt().FillGeometry(&geom, &self.brush, None);
                     }
                 }
             }

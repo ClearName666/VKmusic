@@ -9,7 +9,7 @@ use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetForegroundWindow};
 
 use crate::d2d_kit::{
-    pt2, pt_in_rect, rect_f, rgba, D2dSharedFactories, EndDrawOutcome, HwndCanvas,
+    pt2, pt_in_rect, rect_f, rgba, D2dSharedFactories, EndDrawOutcome, HwndCanvas, VectorIcon,
 };
 use crate::get_primary_work_area;
 
@@ -360,12 +360,20 @@ impl TrayMenuD2d {
         let vol_box = rect_f(13.0, 132.0, TRAY_LOGICAL_W - 26.0, 28.0);
         c.fill_round(vol_box, 8.0, rgba(255, 255, 255, 0.04));
         let eff_vol = if snap.muted { 0.0 } else { snap.volume.clamp(0.0, 1.0) };
-        c.draw_text(
-            if eff_vol < 0.01 { "🔇" } else { "🔊" },
-            &factories.fmt_small,
-            rect_f(19.0, 132.0, 20.0, 28.0),
-            rgba(160, 160, 175, 1.0),
-            0,
+        let vol_ico = if eff_vol < 0.01 {
+            VectorIcon::VolumeMute
+        } else if eff_vol < 0.50 {
+            VectorIcon::VolumeLow
+        } else {
+            VectorIcon::VolumeHigh
+        };
+        c.draw_vector_icon(
+            factories,
+            vol_ico,
+            28.0,
+            146.0,
+            0.90,
+            rgba(176, 176, 192, 1.0),
         );
         let rail = rect_f(42.0, 144.0, 176.0, 4.0);
         c.fill_round(rail, 2.0, rgba(255, 255, 255, 0.18));
@@ -390,8 +398,9 @@ impl TrayMenuD2d {
             rgba(255, 255, 255, 0.08),
         );
 
-        let rows: [(&str, Option<&str>, f32, bool); 4] = [
+        let rows: [(VectorIcon, &str, Option<&str>, f32, bool); 4] = [
             (
+                VectorIcon::WinMaximize,
                 if snap.window_visible {
                     "Свернуть окно в трей"
                 } else {
@@ -402,18 +411,20 @@ impl TrayMenuD2d {
                 false,
             ),
             (
+                VectorIcon::MiniPip,
                 "Мини-плеер поверх окон",
                 Some(if snap.is_mini_mode { "Вкл" } else { "Выкл" }),
                 210.0,
                 false,
             ),
             (
+                VectorIcon::NavSparkle,
                 "Анимации и градиенты",
                 Some(if snap.fx_enabled { "Вкл" } else { "Выкл" }),
                 246.0,
                 false,
             ),
-            ("Выйти из VK Музыки", None, 290.0, true),
+            (VectorIcon::WinClose, "Выйти из VK Музыки", None, 290.0, true),
         ];
 
         c.draw_line(
@@ -423,7 +434,7 @@ impl TrayMenuD2d {
             rgba(255, 255, 255, 0.08),
         );
 
-        for (label, pill, ry, is_quit) in rows {
+        for (ico, label, pill, ry, is_quit) in rows {
             let rr = rect_f(13.0, ry, TRAY_LOGICAL_W - 26.0, 32.0);
             let hov = pt_in_rect(&rr, self.cursor_x, self.cursor_y);
             if hov {
@@ -448,10 +459,11 @@ impl TrayMenuD2d {
             } else {
                 rgba(214, 214, 226, 1.0)
             };
+            c.draw_vector_icon(factories, ico, 29.0, ry + 16.0, 0.88, text_col);
             c.draw_text(
                 label,
                 &factories.fmt_nav,
-                rect_f(23.0, ry, TRAY_LOGICAL_W - 92.0, 32.0),
+                rect_f(44.0, ry, TRAY_LOGICAL_W - 112.0, 32.0),
                 text_col,
                 -1,
             );

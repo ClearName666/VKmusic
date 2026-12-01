@@ -79,7 +79,7 @@ static EMBEDDED_APP_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
 const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\VKMusicRustSingleInstanceMutex";
 const MAIN_WINDOW_TITLE: &str = "VK Музыка";
-const SECTION_RAM_TTL: Duration = Duration::from_secs(120);
+const SECTION_RAM_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug)]
 pub(crate) enum UserEvent {
@@ -557,15 +557,92 @@ impl AppController {
         });
     }
 
-    fn advance_track(&mut self, forward: bool, natural_end: bool, proxy: &EventLoopProxy<UserEvent>) {
-        if self.queue.is_empty() {
-            if let Some(ref sec) = self.active_section {
-                if !sec.tracks.is_empty() {
-                    self.queue = sec.tracks.clone();
-                    self.play_queue_at(0, proxy);
+    fn best_available_tracks(&self) -> Vec<VkTrack> {
+        if let Some(ref sec) = self.active_section {
+            if !sec.tracks.is_empty() {
+                return sec.tracks.clone();
+            }
+        }
+        for key in ["v4:my_music", "v4:general", "v4:explore"] {
+            if let Some(entry) = self.ram_sections.get(key) {
+                if !entry.view.tracks.is_empty() {
+                    return entry.view.tracks.clone();
                 }
             }
+        }
+        Vec::new()
+    }
+
+    fn start_or_toggle_playback(
+        &mut self,
+        force_play: Option<bool>,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) {
+        if self.current_track.is_none() {
+            if force_play != Some(false) {
+                self.advance_track(true, false, proxy);
+            }
             return;
+        }
+        if self.audio.current_seq() == 0 {
+            if force_play == Some(false) {
+                return;
+            }
+            let Some(tr) = self.current_track.clone() else {
+                return;
+            };
+            let pool = self.best_available_tracks();
+            self.is_vk_mix_queue = false;
+            if let Some(idx) = pool.iter().position(|t| t.audio_key() == tr.audio_key()) {
+                self.queue = pool;
+                self.play_queue_at(idx, proxy);
+            } else {
+                let mut q = Vec::with_capacity(1 + pool.len());
+                q.push(tr);
+                q.extend(pool);
+                self.queue = q;
+                self.play_queue_at(0, proxy);
+            }
+            return;
+        }
+        match force_play {
+            Some(true) => self.audio.set_playing(true),
+            Some(false) => self.audio.set_playing(false),
+            None => self.audio.toggle_play(),
+        }
+    }
+
+    fn advance_track(&mut self, forward: bool, natural_end: bool, proxy: &EventLoopProxy<UserEvent>) {
+        if self.queue.is_empty() {
+            let pool = self.best_available_tracks();
+            if !pool.is_empty() {
+                self.queue = pool;
+                self.play_queue_at(0, proxy);
+            }
+            return;
+        }
+
+        // Если при первом холодном старте очередь содержала только 1 сохранённый трек, автоматически расширяем её списком раздела!
+        if self.queue.len() <= 1 && !self.is_vk_mix_queue {
+            let pool = self.best_available_tracks();
+            if pool.len() > 1 {
+                if let Some(cur) = self.current_track.as_ref() {
+                    let cur_key = cur.audio_key();
+                    if let Some(idx) = pool.iter().position(|t| t.audio_key() == cur_key) {
+                        self.queue = pool;
+                        self.queue_idx = idx;
+                    } else {
+                        let mut q = Vec::with_capacity(1 + pool.len());
+                        q.push(cur.clone());
+                        q.extend(pool);
+                        self.queue = q;
+                        self.queue_idx = 0;
+                    }
+                } else {
+                    self.queue = pool;
+                    self.queue_idx = 0;
+                }
+            }
         }
 
         if natural_end && self.app_state.repeat {
@@ -1079,6 +1156,9 @@ fn main() {
     let main_win_id = main_window.id();
     let tray_win_id = tray_popup_window.id();
     let mut main_keep_animating = true;
+    let mut main_high_fps = true;
+    let mut window_focused = !is_self_test;
+    let mut interaction_boost_until = Instant::now() + Duration::from_millis(1200);
     let mut next_frame_at = Instant::now();
     let mut tray_keep_animating = false;
 
@@ -1097,6 +1177,8 @@ fn main() {
         if !ctrl.is_self_test && !ctrl.window_visible && is_hwnd_visible_and_restored(main_hwnd) {
             ctrl.window_visible = true;
             main_keep_animating = true;
+            main_high_fps = true;
+            interaction_boost_until = Instant::now() + Duration::from_millis(900);
             next_frame_at = Instant::now();
             ctrl.ui.on_restore_from_tray(&main_window);
         }
@@ -1120,6 +1202,15 @@ fn main() {
                             ctrl.enter_tray_mode(&main_window, &tray_popup_window);
                             main_keep_animating = false;
                         }
+                        WindowEvent::Focused(focused) => {
+                            window_focused = focused;
+                            if focused {
+                                interaction_boost_until = Instant::now() + Duration::from_millis(800);
+                                next_frame_at = Instant::now();
+                                main_keep_animating = true;
+                                main_window.request_redraw();
+                            }
+                        }
                         WindowEvent::Resized(phys_sz) => {
                             ctrl.ui.on_resize(&main_window);
                             if !ctrl.is_mini_mode
@@ -1134,6 +1225,8 @@ fn main() {
                                 ctrl.app_state.bounds.width = lw;
                                 ctrl.app_state.bounds.height = lh;
                             }
+                            interaction_boost_until = Instant::now() + Duration::from_millis(900);
+                            next_frame_at = Instant::now();
                             main_keep_animating = true;
                             main_window.request_redraw();
                         }
@@ -1152,6 +1245,8 @@ fn main() {
                         }
                         WindowEvent::ScaleFactorChanged { .. } => {
                             ctrl.ui.on_resize(&main_window);
+                            interaction_boost_until = Instant::now() + Duration::from_millis(900);
+                            next_frame_at = Instant::now();
                             main_keep_animating = true;
                             main_window.request_redraw();
                         }
@@ -1160,11 +1255,15 @@ fn main() {
                         }
                         WindowEvent::ReceivedImeText(ime_txt) => {
                             ctrl.ui.on_ime_text(&ime_txt);
+                            interaction_boost_until = Instant::now() + Duration::from_millis(900);
+                            next_frame_at = Instant::now();
                             main_keep_animating = true;
                             main_window.request_redraw();
                         }
                         WindowEvent::KeyboardInput { event: kev, .. } => {
                             let pressed = kev.state == ElementState::Pressed;
+                            interaction_boost_until = Instant::now() + Duration::from_millis(900);
+                            next_frame_at = Instant::now();
                             main_keep_animating = true;
                             if let Some(act) = ctrl.ui.on_key_event(
                                 &main_window,
@@ -1185,6 +1284,8 @@ fn main() {
                         }
                         WindowEvent::CursorMoved { position, .. } => {
                             let fx = ctrl.app_state.fx.clone();
+                            interaction_boost_until = Instant::now() + Duration::from_millis(750);
+                            next_frame_at = Instant::now();
                             main_keep_animating = true;
                             if let Some(act) =
                                 ctrl.ui
@@ -1201,7 +1302,7 @@ fn main() {
                             }
                         }
                         WindowEvent::CursorLeft { .. } => {
-                            // Сбрасываем ховер-подсветку, НЕ останавливая VSync-анимации волн и градиента!
+                            // При уходе курсора с окна мгновенно сбрасываем ховер и переводим рендер в бережный Eco-режим!
                             main_keep_animating = true;
                             ctrl.ui.on_cursor_left(&main_window);
                         }
@@ -1222,6 +1323,8 @@ fn main() {
                             if ctrl.ui.settings_open && pressed {
                                 ctrl.refresh_cache_label();
                             }
+                            interaction_boost_until = Instant::now() + Duration::from_millis(900);
+                            next_frame_at = Instant::now();
                             main_keep_animating = true;
                             if let Some(act) = ctrl
                                 .ui
@@ -1244,6 +1347,8 @@ fn main() {
                                 _ => 0.0,
                             };
                             if dy.abs() > 0.001 {
+                                interaction_boost_until = Instant::now() + Duration::from_millis(900);
+                                next_frame_at = Instant::now();
                                 main_keep_animating = true;
                                 let is_mini = ctrl.is_mini_mode;
                                 let vol = ctrl.app_state.volume;
@@ -1313,17 +1418,22 @@ fn main() {
                 }
             }
 
-            // КЛЮЧЕВАЯ ТОЧКА ПЛАВНОСТИ 60–240 FPS:
-            // Запрашиваем следующий кадр строго ВНЕ обработчика WM_PAINT (в MainEventsCleared),
-            // чтобы ValidateRect внутри tao НИКОГДА не проглатывал запрос анимации, когда мышь убрана с окна!
+            // АДАПТИВНАЯ ПЛАВНОСТЬ ProMotion VSync (60–240 FPS при действиях) + ECO-РЕЖИМ (20–26 FPS на 2-м мониторе / в покое):
             Event::MainEventsCleared => {
                 let main_active = ctrl.window_visible && !main_window.is_minimized();
                 let now = Instant::now();
 
                 if main_active && main_keep_animating {
+                    let in_boost = now < interaction_boost_until || main_high_fps;
                     if now >= next_frame_at {
                         main_window.request_redraw();
-                        *control_flow = ControlFlow::Poll;
+                        if in_boost {
+                            *control_flow = ControlFlow::Poll;
+                        } else {
+                            let eco_ms = if window_focused { 38 } else { 50 };
+                            next_frame_at = now + Duration::from_millis(eco_ms);
+                            *control_flow = ControlFlow::WaitUntil(next_frame_at);
+                        }
                     } else {
                         *control_flow = ControlFlow::WaitUntil(next_frame_at);
                     }
@@ -1331,7 +1441,6 @@ fn main() {
                     tray_popup_window.request_redraw();
                     *control_flow = ControlFlow::Poll;
                 } else if main_active && ctrl.audio.is_playing() {
-                    // Когда все визуальные эффекты отключены пользователем, обновляем цифры таймера раз в 200 мс
                     *control_flow = ControlFlow::WaitUntil(now + Duration::from_millis(200));
                 } else {
                     *control_flow = ControlFlow::Wait;
@@ -1391,15 +1500,23 @@ fn main() {
                     };
 
                     let frame_t0 = Instant::now();
-                    main_keep_animating =
+                    let (keep_anim, high_fps_ui) =
                         ctrl.ui.render(&factories, &main_window, &vm, &cover_req_tx);
                     let frame_t1 = Instant::now();
-                    let elapsed = frame_t1.duration_since(frame_t0);
-                    if elapsed < Duration::from_micros(3800) {
-                        // Защита на случай принудительно выключенного VSync в драйвере ГП (~144 FPS лимит)
-                        next_frame_at = frame_t0 + Duration::from_micros(6944);
+                    main_keep_animating = keep_anim;
+                    main_high_fps = high_fps_ui;
+
+                    let in_boost = frame_t1 < interaction_boost_until || high_fps_ui;
+                    if in_boost {
+                        let elapsed = frame_t1.duration_since(frame_t0);
+                        if elapsed < Duration::from_micros(3800) {
+                            next_frame_at = frame_t0 + Duration::from_micros(6944);
+                        } else {
+                            next_frame_at = frame_t1;
+                        }
                     } else {
-                        next_frame_at = frame_t1;
+                        let eco_ms = if window_focused { 38 } else { 50 };
+                        next_frame_at = frame_t0 + Duration::from_millis(eco_ms);
                     }
                     if ctrl.is_self_test {
                         ctrl.selftest_handsfree_frames =
@@ -1455,9 +1572,14 @@ fn main() {
                 }
 
                 UserEvent::StartupTrimMemory => {
-                    trim_process_memory();
+                    // В открытом окне сохраняем тёплый кэш разделов, 512 обложек и Direct2D-слоёв в ОЗУ (до ~120 МБ),
+                    // чтобы не нагружать ЦП повторной подкачкой страниц! Полный сброс ОЗУ делаем только в трее или свыше 135 МБ.
+                    let cur_bytes = measure_working_set_bytes();
+                    if !ctrl.window_visible || cur_bytes > 135 * 1024 * 1024 {
+                        trim_process_memory();
+                    }
                     let mb = (measure_working_set_bytes() as f64) / (1024.0 * 1024.0);
-                    log_info("MEMORY", format!("Post-warmup working set trimmed to {mb:.2} MB"));
+                    log_info("MEMORY", format!("Active RAM cache check: {mb:.2} MB"));
                 }
 
                 UserEvent::TrayClick(tev) => match tev {
@@ -1544,7 +1666,7 @@ fn main() {
                             ctrl.active_section = Some(arc_v);
                             ctrl.refresh_cache_label();
                             ctrl.maybe_warm_secondary_sections(&proxy);
-                            if measure_working_set_bytes() > 28 * 1024 * 1024 {
+                            if measure_working_set_bytes() > 135 * 1024 * 1024 {
                                 let p_trim = proxy.clone();
                                 thread::spawn(move || {
                                     thread::sleep(Duration::from_millis(900));
@@ -1733,8 +1855,8 @@ fn main() {
 
                 UserEvent::SmtcControl(cmd) => {
                     match cmd.as_str() {
-                        "play" => ctrl.audio.set_playing(true),
-                        "pause" => ctrl.audio.set_playing(false),
+                        "play" => ctrl.start_or_toggle_playback(Some(true), &proxy),
+                        "pause" => ctrl.start_or_toggle_playback(Some(false), &proxy),
                         "next" => ctrl.advance_track(true, false, &proxy),
                         "prev" => ctrl.advance_track(false, false, &proxy),
                         _ => {}
@@ -2067,16 +2189,7 @@ fn dispatch_ui_action(
             );
         }
         UiAction::TogglePlay => {
-            if ctrl.current_track.is_none() {
-                ctrl.advance_track(true, false, proxy);
-            } else if ctrl.audio.current_seq() == 0 {
-                if let Some(tr) = ctrl.current_track.clone() {
-                    ctrl.queue = vec![tr];
-                    ctrl.play_queue_at(0, proxy);
-                }
-            } else {
-                ctrl.audio.toggle_play();
-            }
+            ctrl.start_or_toggle_playback(None, proxy);
         }
         UiAction::PrevTrack => {
             ctrl.advance_track(false, false, proxy);
@@ -2313,11 +2426,7 @@ fn dispatch_tray_action(
     match action {
         TrayAction::Prev => ctrl.advance_track(false, false, proxy),
         TrayAction::TogglePlay => {
-            if ctrl.current_track.is_none() {
-                ctrl.advance_track(true, false, proxy);
-            } else {
-                ctrl.audio.toggle_play();
-            }
+            ctrl.start_or_toggle_playback(None, proxy);
         }
         TrayAction::Next => ctrl.advance_track(true, false, proxy),
         TrayAction::ToggleLike => {
@@ -2472,6 +2581,21 @@ fn run_pure_rust_self_test_step(
 
             ctrl.active_section = Some(general_view.clone());
             ctrl.current_track = Some(general_view.tracks[0].clone());
+            ctrl.queue.clear();
+            ctrl.app_state.shuffle = false;
+
+            // Регрессионная проверка первого запуска: старт с сохранённого трека + «Следующий трек» обязан переключить на Track #2!
+            ctrl.start_or_toggle_playback(Some(true), &proxy);
+            ctrl.advance_track(true, false, &proxy);
+            if ctrl.current_track.as_ref().map(|t| t.id) != Some(2) || ctrl.queue.len() != 30 {
+                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
+                    "Cold-start NextTrack bug: expected Track #2 in 30-track queue, got id={:?}, len={}",
+                    ctrl.current_track.as_ref().map(|t| t.id),
+                    ctrl.queue.len()
+                ))));
+                return;
+            }
+
             ctrl.ui.settings_open = true;
             ctrl.ui.search_focused = true;
             ctrl.ui.on_ime_text("Привет ВК Музыка");
