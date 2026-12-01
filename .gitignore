@@ -24,6 +24,8 @@ app-state.json
 installed.json
 
 # Временные файлы и логи ОС
+logs/
+**/logs/
 *.log
 npm-debug.log*
 *.tmp

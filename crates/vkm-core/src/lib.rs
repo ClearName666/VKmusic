@@ -1,3 +1,4 @@
+pub mod logger;
 pub mod nav_guard;
 pub mod palette;
 pub mod state;

@@ -63,6 +63,7 @@
 
   const vkHandlers = new Map();
   const trackedMedia = new WeakSet();
+  const knownMediaSet = new Set();
   let activeMedia = null;
   let userUiVolume = 0.8;
   let desiredMuted = false;
@@ -76,9 +77,14 @@
 
   let lastTimeEmitMs = 0;
   let lastAutoShuffleMs = 0;
+  let lastManualSeekAt = 0;
+  let lastKnownDuration = 0;
+  let optimisticSeekTime = -1;
+  let optimisticSeekUntil = 0;
+  let seekVerifySeq = 0;
+  let lastLoggedWinnerSig = '';
   let lastPrevRewindAt = 0;
   let lastTrayEmitSig = '';
-  let lastSmtcSignature = '';
   let inSmtcSync = false;
 
   // Точное отслеживание загрузки / буферизации аудиопотока
@@ -157,6 +163,159 @@
 
   function emit(type, detail) {
     window.postMessage({ __vkm_hook: true, type, detail }, '*');
+  }
+
+  function hookLog(level, stage, message) {
+    emit('hook-log', { level, stage, message: String(message || '') });
+  }
+
+  function getEffectiveDuration(el) {
+    if (el && Number.isFinite(el.duration) && el.duration > 0) {
+      return el.duration;
+    }
+    if (el && el.seekable && el.seekable.length > 0) {
+      try {
+        const end = el.seekable.end(el.seekable.length - 1);
+        if (Number.isFinite(end) && end > 0) return end;
+      } catch (_) {}
+    }
+    if (apMetaState && Number(apMetaState.duration) > 0) {
+      return Number(apMetaState.duration);
+    }
+    if (lastKnownDuration > 0) {
+      return lastKnownDuration;
+    }
+    try {
+      const spa = document.getElementById('spa_layout_content');
+      if (spa) {
+        const sliders = spa.querySelectorAll('[role="slider"][aria-valuemax]');
+        for (const sl of sliders) {
+          if (sl.closest('[class*="volume" i]')) continue;
+          const maxV = Number(sl.getAttribute('aria-valuemax'));
+          if (Number.isFinite(maxV) && maxV > 1 && maxV !== 100 && maxV !== 1) {
+            return maxV;
+          }
+        }
+      }
+    } catch (_) {}
+    return 0;
+  }
+
+  function isTimeInsideBufferedRange(el, sec) {
+    if (!el || !el.buffered) return false;
+    try {
+      for (let i = 0; i < el.buffered.length; i++) {
+        const s = el.buffered.start(i);
+        const e = el.buffered.end(i);
+        if (sec >= s - 0.5 && sec <= e + 0.5) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function reconcileActiveMedia(shouldBroadcast) {
+    try {
+      const domAudios = document.querySelectorAll('audio');
+      for (const a of domAudios) {
+        attachMediaElement(a);
+      }
+      if (knownMediaSet.size > 24) {
+        for (const el of Array.from(knownMediaSet)) {
+          if (!el.isConnected && el.paused && el !== activeMedia) {
+            knownMediaSet.delete(el);
+          }
+        }
+      }
+      const curPlaying = activeMedia && !activeMedia.paused && !activeMedia.ended;
+      if (!curPlaying) {
+        for (const el of knownMediaSet) {
+          const tag = (el.tagName || '').toUpperCase();
+          if (tag === 'VIDEO' && nativeGetMuted.call(el) && el.loop) continue;
+          if (!el.paused && !el.ended) {
+            if (activeMedia !== el) {
+              activeMedia = el;
+              playbackSessionStarted = true;
+              applySettingsToElement(el);
+              hookLog('INFO', 'AUDIO_RECONCILE', `Promoted playing <${tag.toLowerCase()}> t=${(el.currentTime || 0).toFixed(1)}s`);
+            }
+            break;
+          }
+        }
+      }
+      if (!activeMedia && domAudios.length > 0) {
+        activeMedia = domAudios[domAudios.length - 1];
+      }
+    } catch (_) {}
+    if (shouldBroadcast) {
+      lastTrayEmitSig = '';
+      broadcastMediaState(true);
+    }
+  }
+
+  /**
+   * Безопасная одноканальная перемотка без двойного вызова SourceBuffer (исправляет зависание HLS/MSE и поломку очереди ВК!).
+   */
+  function performSafeSeek(rawTargetSec, reason) {
+    reconcileActiveMedia(false);
+    const dur = getEffectiveDuration(activeMedia);
+    const raw = Math.max(0, Number(rawTargetSec) || 0);
+    const safeTime = dur > 1.0 ? clamp(raw, 0, Math.max(0, dur - 0.35)) : raw;
+
+    lastManualSeekAt = performance.now();
+    optimisticSeekTime = safeTime;
+    optimisticSeekUntil = lastManualSeekAt + 1400;
+    const seq = ++seekVerifySeq;
+
+    const hSeek = vkHandlers.get('seekto');
+    if (typeof hSeek === 'function') {
+      try {
+        hSeek({ seekTime: safeTime, fastSeek: false });
+        hookLog('INFO', 'SEEK', `method=vkHandlers.seekto reason=${reason} target=${safeTime.toFixed(2)}s dur=${dur.toFixed(2)}s`);
+      } catch (err) {
+        hookLog('ERROR', 'SEEK', `vkHandlers.seekto threw (${reason}): ${err && err.message ? err.message : err}`);
+        if (activeMedia) {
+          try { activeMedia.currentTime = safeTime; } catch (_) {}
+        }
+      }
+      // Мягкая подстраховка через 260 мс ТОЛЬКО для прогрессивных (не blob: MSE) потоков или уже буферизованного отрезка
+      setTimeout(() => {
+        if (seq !== seekVerifySeq || !activeMedia) return;
+        const cur = Number.isFinite(activeMedia.currentTime) ? activeMedia.currentTime : 0;
+        if (Math.abs(cur - safeTime) > 3.5) {
+          const src = String(activeMedia.currentSrc || activeMedia.src || '');
+          const isMseBlob = src.startsWith('blob:');
+          if (!isMseBlob || isTimeInsideBufferedRange(activeMedia, safeTime)) {
+            try {
+              activeMedia.currentTime = safeTime;
+              hookLog('WARN', 'SEEK', `Applied safe fallback currentTime=${safeTime.toFixed(2)}s (was ${cur.toFixed(2)}s)`);
+            } catch (_) {}
+          }
+        }
+      }, 260);
+      return safeTime;
+    }
+
+    const ap = getVkAp();
+    if (ap && typeof ap.seekCurrentAudio === 'function') {
+      try {
+        ap.seekCurrentAudio(safeTime);
+        hookLog('INFO', 'SEEK', `method=ap.seekCurrentAudio reason=${reason} target=${safeTime.toFixed(2)}s`);
+        return safeTime;
+      } catch (_) {}
+    }
+
+    if (activeMedia) {
+      try {
+        activeMedia.currentTime = safeTime;
+        optimisticSeekUntil = 0;
+        hookLog('INFO', 'SEEK', `method=audio.currentTime reason=${reason} target=${safeTime.toFixed(2)}s dur=${dur.toFixed(2)}s`);
+      } catch (err) {
+        hookLog('ERROR', 'SEEK', `audio.currentTime failed (${reason}): ${err && err.message ? err.message : err}`);
+      }
+    } else {
+      hookLog('WARN', 'SEEK', `No activeMedia found during seek (${reason}) target=${safeTime.toFixed(2)}s`);
+    }
+    return safeTime;
   }
 
   function decodeEntities(str) {
@@ -490,15 +649,12 @@
         const doublePressPrev = now - lastPrevRewindAt < 1800;
         if (activeMedia && activeMedia.currentTime > 4 && !doublePressPrev) {
           lastPrevRewindAt = now;
-          activeMedia.currentTime = 0;
-          const hSeek = vkHandlers.get('seekto');
-          if (hSeek) {
-            try { hSeek({ seekTime: 0, fastSeek: false }); } catch (_) {}
-          }
+          performSafeSeek(0, 'prev-rewind');
           broadcastMediaState(true);
           return;
         }
         lastPrevRewindAt = 0;
+        optimisticSeekUntil = 0;
         clearPendingClickHint();
         markBufferingStart(true);
         const h = vkHandlers.get('previoustrack');
@@ -511,29 +667,22 @@
 
       case 'seek': {
         const targetTime = Math.max(0, Number(cmd.time) || 0);
-        const h = vkHandlers.get('seekto');
-        if (h) {
-          try { h({ seekTime: targetTime, fastSeek: false }); } catch (_) {}
-        }
-        if (activeMedia && Number.isFinite(activeMedia.duration)) {
-          activeMedia.currentTime = Math.min(activeMedia.duration, targetTime);
-        }
+        performSafeSeek(targetTime, 'timeline-scrub');
         broadcastMediaState(true);
         break;
       }
 
       case 'seek-relative': {
         const delta = Number(cmd.delta) || 0;
-        if (activeMedia) {
-          const dur = Number.isFinite(activeMedia.duration) ? activeMedia.duration : 999999;
-          const nextT = Math.max(0, Math.min(dur, activeMedia.currentTime + delta));
-          activeMedia.currentTime = nextT;
-          const h = vkHandlers.get('seekto');
-          if (h) {
-            try { h({ seekTime: nextT, fastSeek: false }); } catch (_) {}
-          }
-          broadcastMediaState(true);
-        }
+        reconcileActiveMedia(false);
+        const baseNow =
+          optimisticSeekUntil > performance.now() && optimisticSeekTime >= 0
+            ? optimisticSeekTime
+            : activeMedia && Number.isFinite(activeMedia.currentTime)
+            ? activeMedia.currentTime
+            : 0;
+        performSafeSeek(baseNow + delta, `relative(${delta})`);
+        broadcastMediaState(true);
         break;
       }
 
@@ -581,8 +730,7 @@
       }
 
       case 'request-sync': {
-        lastTrayEmitSig = '';
-        broadcastMediaState(true);
+        reconcileActiveMedia(true);
         break;
       }
     }
@@ -971,57 +1119,12 @@
     return apMetaState;
   }
 
-  function inferArtworkMime(url) {
-    if (!url || !url.startsWith('data:image/')) return undefined;
-    const m = url.match(/^data:(image\/[a-zA-Z0-9.+-]+);/i);
-    return m ? m[1].toLowerCase() : undefined;
-  }
-
-  function syncWindowsSmtcMetadata(title, artist, cover, isPlaying, duration, currentTime) {
-    if (!hasMediaSession || typeof MediaMetadata === 'undefined') return;
+  function syncWindowsSmtcMetadata(_title, _artist, _cover, isPlaying, duration, currentTime) {
+    // Нативный Rust-модуль smtc.rs в VK Music.exe управляет карточкой Windows SMTC напрямую через HWND и AUMID (0 пропаданий и «VK Музыка» вместо «Неизвестное приложение»!).
+    // Здесь мы НЕ перезаписываем navigator.mediaSession.metadata, чтобы оригинальный объект MediaMetadata ВК оставался нетронутым.
+    if (!hasMediaSession) return;
     try {
       navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-
-      const finalTitle = title || 'VK Музыка';
-      const finalArtist = artist || 'Аудиопоток ВКонтакте';
-      const sig = `${finalTitle}|${finalArtist}|${cover}`;
-      const curMd = navigator.mediaSession.metadata;
-
-      // Если сам ВК уже установил валидный объект MediaMetadata для текущего трека — НЕ перезаписываем его,
-      // чтобы нативные in-place мутации ВК и оригинальная обложка шли напрямую в Windows SMTC!
-      const vkNativeValid =
-        curMd &&
-        !curMd.__vkmFallbackMeta &&
-        normStr(curMd.title) === normStr(finalTitle) &&
-        ((Array.isArray(curMd.artwork) && curMd.artwork.length > 0) || !cover);
-
-      if (!vkNativeValid && (!curMd || !curMd.__vkmFallbackMeta || sig !== lastSmtcSignature)) {
-        lastSmtcSignature = sig;
-        const mime = inferArtworkMime(cover);
-        const mkArt = (sizes) => {
-          const item = { src: cover, sizes };
-          if (mime) item.type = mime;
-          return item;
-        };
-        const artwork = cover ? [mkArt('96x96'), mkArt('256x256'), mkArt('512x512')] : [];
-        inSmtcSync = true;
-        try {
-          const md = new MediaMetadata({
-            title: finalTitle,
-            artist: finalArtist,
-            album: 'VK Музыка',
-            artwork
-          });
-          md.__vkmFallbackMeta = true;
-          md.__vkmFallbackCover = cover || '';
-          md.__vkmFallbackArtist = finalArtist;
-          navigator.mediaSession.metadata = md;
-        } finally {
-          inSmtcSync = false;
-        }
-        installPersistentWindowsSMTC();
-      }
-
       if (duration > 0 && Number.isFinite(duration) && typeof navigator.mediaSession.setPositionState === 'function') {
         navigator.mediaSession.setPositionState({
           duration: Math.max(duration, currentTime),
@@ -1029,9 +1132,7 @@
           position: Math.max(0, Math.min(duration, currentTime))
         });
       }
-    } catch (_) {
-      inSmtcSync = false;
-    }
+    } catch (_) {}
   }
 
   function broadcastMediaState(forceImmediate) {
@@ -1058,8 +1159,18 @@
 
     if (activeMedia) {
       isPlaying = !activeMedia.paused && !activeMedia.ended;
-      currentTime = Number.isFinite(activeMedia.currentTime) ? activeMedia.currentTime : 0;
-      duration = Number.isFinite(activeMedia.duration) ? activeMedia.duration : 0;
+      const rawCur = Number.isFinite(activeMedia.currentTime) ? activeMedia.currentTime : 0;
+      if (optimisticSeekUntil > now && optimisticSeekTime >= 0) {
+        if (Math.abs(rawCur - optimisticSeekTime) < 1.8) {
+          optimisticSeekUntil = 0;
+          currentTime = rawCur;
+        } else {
+          currentTime = optimisticSeekTime;
+        }
+      } else {
+        currentTime = rawCur;
+      }
+      duration = getEffectiveDuration(activeMedia);
     }
 
     const candidates = [
@@ -1103,6 +1214,19 @@
 
     if (!duration && fallbackDur > 0) {
       duration = fallbackDur;
+    }
+    if (duration > 0) {
+      lastKnownDuration = duration;
+    }
+    if (title) {
+      const winSig = `${audioId}|${title}|${artist}`;
+      if (winSig !== lastLoggedWinnerSig) {
+        if (lastLoggedWinnerSig) {
+          optimisticSeekUntil = 0;
+        }
+        lastLoggedWinnerSig = winSig;
+        hookLog('INFO', 'TRACK', `Track resolved: "${artist} — ${title}" (id=${audioId || '-'}, mix=${isVkMixActive}, dur=${Math.round(duration)}s)`);
+      }
     }
 
     const isBuffering = computeIsBufferingNow();
@@ -1204,6 +1328,7 @@
     const tag = (el.tagName || '').toUpperCase();
     if (tag !== 'AUDIO' && tag !== 'VIDEO') return;
     trackedMedia.add(el);
+    knownMediaSet.add(el);
     if (!activeMedia && tag === 'AUDIO') {
       activeMedia = el;
     }
@@ -1261,8 +1386,12 @@
     });
 
     el.addEventListener('seeked', () => {
-      if (activeMedia === el && (el.paused || el.readyState >= 3)) {
-        clearBufferingState();
+      if (activeMedia === el) {
+        optimisticSeekUntil = 0;
+        if (el.paused || el.readyState >= 3) {
+          clearBufferingState();
+        }
+        broadcastMediaState(true);
       }
     });
 
@@ -1289,6 +1418,8 @@
       if (activeMedia === el) {
         clearBufferingState();
         const code = el.error ? el.error.code : 0;
+        const msg = el.error && el.error.message ? el.error.message : '';
+        hookLog('ERROR', 'AUDIO_ERROR', `MediaElement error code=${code} msg="${msg}" src=${el.currentSrc || ''}`);
         if (code !== 1 && hasRecentPlayIntent() && el.currentSrc) {
           emit('media-error', { code });
         }
@@ -1311,11 +1442,7 @@
     el.addEventListener('ended', () => {
       if (activeMedia === el) {
         if (repeatEnabled) {
-          el.currentTime = 0;
-          const hSeek = vkHandlers.get('seekto');
-          if (hSeek) {
-            try { hSeek({ seekTime: 0, fastSeek: false }); } catch (_) {}
-          }
+          performSafeSeek(0, 'repeat-ended');
           el.play().catch(() => {});
         } else {
           // Сбрасываем старый клик только если авто-шаффл не кликнул следующий трек за ~0.5 сек до конца!
@@ -1351,6 +1478,14 @@
     });
 
     el.addEventListener('timeupdate', () => {
+      if (!el.paused && !el.ended && activeMedia !== el) {
+        const tagUp = (el.tagName || '').toUpperCase();
+        if (tagUp === 'AUDIO' || !(nativeGetMuted.call(el) && el.loop)) {
+          activeMedia = el;
+          playbackSessionStarted = true;
+          applySettingsToElement(el);
+        }
+      }
       if (activeMedia === el) {
         if (!el.paused && Number.isFinite(el.currentTime)) {
           if (lastProgressMediaTime >= 0 && Math.abs(el.currentTime - lastProgressMediaTime) > 0.04) {
@@ -1359,19 +1494,16 @@
           lastProgressMediaTime = el.currentTime;
         }
 
+        const effDur = getEffectiveDuration(el);
         const endMargin = Math.max(0.55, 0.42 * (el.playbackRate || 1));
 
         if (
           repeatEnabled &&
-          Number.isFinite(el.duration) &&
-          el.duration > 3 &&
-          el.currentTime >= el.duration - endMargin
+          effDur > 3 &&
+          el.currentTime >= effDur - endMargin &&
+          performance.now() - lastManualSeekAt > 1200
         ) {
-          el.currentTime = 0;
-          const hSeek = vkHandlers.get('seekto');
-          if (hSeek) {
-            try { hSeek({ seekTime: 0, fastSeek: false }); } catch (_) {}
-          }
+          performSafeSeek(0, 'repeat-near-end');
           if (el.paused) el.play().catch(() => {});
           broadcastMediaState(true);
           return;
@@ -1382,9 +1514,9 @@
           !isVkMixActive &&
           shuffleEnabled &&
           !nativeVkShuffleSynced &&
-          Number.isFinite(el.duration) &&
-          el.duration > 5 &&
-          el.currentTime >= el.duration - endMargin &&
+          effDur > 5 &&
+          el.currentTime >= effDur - endMargin &&
+          performance.now() - lastManualSeekAt > 1800 &&
           performance.now() - lastAutoShuffleMs > 3000
         ) {
           lastAutoShuffleMs = performance.now();
@@ -1425,6 +1557,53 @@
     window.Audio.prototype = OrigAudio.prototype;
   }
 
+  // Перехватываем создание <audio>/<video> через React/DOM (document.createElement) и глобальные capture-события,
+  // чтобы даже после многих часов работы в фоне трея новый <audio>-элемент ВК мгновенно становился activeMedia!
+  const origCreateElement = Document.prototype.createElement;
+  if (origCreateElement) {
+    Document.prototype.createElement = function (tagName, options) {
+      const el = origCreateElement.call(this, tagName, options);
+      if (typeof tagName === 'string') {
+        const lower = tagName.toLowerCase();
+        if (lower === 'audio' || lower === 'video') {
+          attachMediaElement(el);
+        }
+      }
+      return el;
+    };
+  }
+
+  for (const evName of ['play', 'playing', 'timeupdate', 'loadedmetadata', 'durationchange', 'seeked']) {
+    window.addEventListener(
+      evName,
+      (ev) => {
+        const t = ev && ev.target;
+        if (t && typeof HTMLMediaElement !== 'undefined' && t instanceof HTMLMediaElement) {
+          attachMediaElement(t);
+          if ((evName === 'playing' || (evName === 'timeupdate' && !t.paused)) && activeMedia !== t) {
+            const tag = (t.tagName || '').toUpperCase();
+            if (tag === 'AUDIO' || !(nativeGetMuted.call(t) && t.loop)) {
+              activeMedia = t;
+              playbackSessionStarted = true;
+              applySettingsToElement(t);
+              broadcastMediaState(evName === 'playing');
+            }
+          }
+        }
+      },
+      true
+    );
+  }
+
+  // Легкий видимый пульс (1 раз в секунду ТОЛЬКО когда окно открыто), гарантирующий живой таймлайн после возврата из долгого сна в трее
+  setInterval(() => {
+    if (windowHidden) return;
+    reconcileActiveMedia(false);
+    if (activeMedia && !activeMedia.paused && !activeMedia.ended) {
+      broadcastMediaState(false);
+    }
+  }, 1000);
+
   window.addEventListener('__vkm_exec_cmd', (event) => {
     const cmd = event.detail || {};
     if (cmd.type === 'track-hint') {
@@ -1432,6 +1611,7 @@
       const now = performance.now();
       playbackSessionStarted = true;
       isVkMixActive = false;
+      optimisticSeekUntil = 0;
       pendingClickHint = {
         title: h.title || '',
         artist: h.artist || '',
@@ -1452,8 +1632,8 @@
     if (cmd.type === 'visibility') {
       windowHidden = !!cmd.hidden;
       if (!windowHidden) {
-        lastTrayEmitSig = '';
-        broadcastMediaState(true);
+        hookLog('INFO', 'TRAY_WAKE', 'Media hook resumed from background tray mode');
+        reconcileActiveMedia(true);
       }
       return;
     }

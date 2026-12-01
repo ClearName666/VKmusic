@@ -20,6 +20,10 @@ pub fn normalize_version(raw: &str) -> String {
         .to_string()
 }
 
+pub fn has_prerelease_tag(raw: &str) -> bool {
+    raw.trim().trim_start_matches(['v', 'V']).contains('-')
+}
+
 pub fn compare_semver(a: &str, b: &str) -> i32 {
     let parse_parts = |s: &str| -> Vec<u64> {
         normalize_version(s)
@@ -40,7 +44,11 @@ pub fn compare_semver(a: &str, b: &str) -> i32 {
             return -1;
         }
     }
-    0
+    match (has_prerelease_tag(a), has_prerelease_tag(b)) {
+        (false, true) => 1,
+        (true, false) => -1,
+        _ => 0,
+    }
 }
 
 pub fn summarize_release_notes(body: &str) -> String {
@@ -320,6 +328,9 @@ mod tests {
         assert_eq!(compare_semver("1.1.0", "1.0.0"), 1);
         assert_eq!(compare_semver("2.0.0", "1.1.0"), 1);
         assert_eq!(compare_semver("v1.0.0", "1.0.0"), 0);
+        assert_eq!(compare_semver("v2.0.5-beta", "2.0.4"), 1);
+        assert_eq!(compare_semver("2.0.5", "2.0.5-beta"), 1);
+        assert_eq!(compare_semver("2.0.5-beta", "v2.0.5-beta"), 0);
         assert_eq!(normalize_version("v2.0.3-beta"), "2.0.3");
     }
 }

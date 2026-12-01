@@ -32,15 +32,18 @@ svg {
   flex-shrink: 0;
 }
 
-/* ================= ВЕРХНЯЯ ШАПКА (46px) ================= */
+/* ================= ВЕРХНЯЯ ШАПКА (46px — iOS Liquid Glass) ================= */
 .titlebar {
   position: fixed;
   top: 0;
   left: 0;
   right: 0;
   height: 46px;
-  background: rgba(0, 0, 0, 0.92);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(12, 12, 19, 0.64);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  backdrop-filter: blur(26px) saturate(185%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 8px 28px rgba(0, 0, 0, 0.42);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -95,6 +98,19 @@ svg {
   white-space: nowrap;
 }
 
+.beta-pill {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.65px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.25) 0%, rgba(56, 189, 248, 0.22) 100%);
+  border: 1px solid rgba(216, 180, 254, 0.38);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  color: #f3e8ff;
+  white-space: nowrap;
+}
+
 .nav-arrows {
   display: flex;
   gap: 2px;
@@ -133,16 +149,19 @@ svg {
   display: flex;
   align-items: center;
   height: 32px;
-  background: #0d0d11;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.065);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  border-radius: 11px;
   padding: 0 4px 0 10px;
   gap: 6px;
+  transition: background-color 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
 }
 
 .search-form:focus-within {
-  background: #121217;
-  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.10);
+  border-color: rgba(255, 255, 255, 0.30);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 0 0 3px rgba(168, 85, 247, 0.16);
 }
 
 .search-form svg {
@@ -178,18 +197,21 @@ svg {
 .search-go {
   height: 24px;
   padding: 0 10px;
-  border: none;
-  border-radius: 7px;
-  background: #1f1f27;
-  color: #e4e4e7;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.10);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  color: #f4f4f6;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
   flex-shrink: 0;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .search-go:hover {
   background: #ffffff;
+  border-color: #ffffff;
   color: #000000;
 }
 
@@ -231,15 +253,18 @@ svg {
   color: #ffffff;
 }
 
-/* ================= ЛЕВАЯ БОКОВАЯ ПАНЕЛЬ (Полупрозрачная для единства с градиентом снизу!) ================= */
+/* ================= ЛЕВАЯ БОКОВАЯ ПАНЕЛЬ (Матовое стекло в стиле iOS + единство с градиентом!) ================= */
 .sidebar {
   position: fixed;
   top: 46px;
   left: 0;
   bottom: 92px;
   width: 220px;
-  background: rgba(5, 5, 8, 0.42);
-  border-right: 1px solid rgba(255, 255, 255, 0.065);
+  background: linear-gradient(180deg, rgba(14, 14, 22, 0.56) 0%, rgba(8, 8, 14, 0.44) 100%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+  border-right: 1px solid rgba(255, 255, 255, 0.095);
+  box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.04);
   padding: 14px 10px;
   display: flex;
   flex-direction: column;
@@ -254,21 +279,23 @@ svg {
 .mix-btn {
   width: 100%;
   padding: 10px 12px;
-  background: rgba(20, 20, 27, 0.85);
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.115) 0%, rgba(255, 255, 255, 0.04) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 10px 24px rgba(0, 0, 0, 0.35);
+  border-radius: 15px;
   color: #ffffff;
   display: flex;
   align-items: center;
   gap: 11px;
   cursor: pointer;
   text-align: left;
-  transition: border-color 0.18s ease, background-color 0.18s ease;
+  transition: border-color 0.18s ease, background-color 0.18s ease, transform 0.16s ease;
 }
 
 .mix-btn:hover {
-  background: rgba(30, 30, 40, 0.92);
-  border-color: rgba(255, 255, 255, 0.24);
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.07) 100%);
+  border-color: rgba(255, 255, 255, 0.30);
+  transform: translateY(-1px);
 }
 
 .mix-btn .mix-play {
@@ -322,10 +349,10 @@ svg {
   width: 100%;
   height: 38px;
   padding: 0 11px;
-  border: none;
-  border-radius: 10px;
+  border: 1px solid transparent;
+  border-radius: 11px;
   background: transparent;
-  color: #9898a3;
+  color: #9e9eab;
   font-size: 13.5px;
   font-weight: 500;
   display: flex;
@@ -333,15 +360,18 @@ svg {
   gap: 10px;
   cursor: pointer;
   white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .nav-btn:hover {
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(255, 255, 255, 0.065);
   color: #ffffff;
 }
 
 .nav-btn.active {
-  background: rgba(255, 255, 255, 0.1);
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.065) 100%);
+  border-color: rgba(255, 255, 255, 0.15);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 4px 14px rgba(0, 0, 0, 0.24);
   color: #ffffff;
   font-weight: 600;
 }
@@ -391,8 +421,10 @@ svg {
   top: 46px;
   left: 220px;
   right: 0;
-  background: rgba(0, 0, 0, 0.92);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(12, 12, 19, 0.66);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: blur(22px) saturate(180%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
   padding: 9px 20px;
   display: flex;
   align-items: center;
@@ -405,16 +437,17 @@ svg {
 .chip {
   padding: 5px 12px;
   border-radius: 99px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: #0b0b0f;
-  color: #c4c4ce;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  color: #d0d0da;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
 }
 
 .chip:hover {
-  background: #16161d;
+  background: rgba(255, 255, 255, 0.12);
   color: #ffffff;
 }
 
@@ -425,21 +458,23 @@ svg {
   font-weight: 600;
 }
 
-/* ================= ОКНО НАСТРОЕК ЭФФЕКТОВ И АНИМАЦИЙ ================= */
+/* ================= ОКНО НАСТРОЕК ЭФФЕКТОВ И АНИМАЦИЙ (iOS Glass Sheet) ================= */
 .settings-popover {
   position: fixed;
   top: 54px;
   right: 14px;
-  width: 316px;
-  background: #0b0b10;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 16px;
+  width: 326px;
+  background: rgba(16, 16, 25, 0.72);
+  -webkit-backdrop-filter: blur(30px) saturate(195%);
+  backdrop-filter: blur(30px) saturate(195%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 18px;
   padding: 15px 16px;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.88);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 24px 56px rgba(0, 0, 0, 0.82);
   z-index: 2147483647;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 11px;
 }
 
 .sp-head {
@@ -582,9 +617,22 @@ svg {
   justify-content: space-between;
   gap: 10px;
   padding: 9px 11px;
-  border-radius: 11px;
-  background: rgba(255, 255, 255, 0.035);
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.sp-beta-tag {
+  font-size: 9px;
+  font-weight: 800;
+  padding: 1px 5px;
+  margin-left: 4px;
+  border-radius: 99px;
+  background: rgba(168, 85, 247, 0.22);
+  border: 1px solid rgba(192, 132, 252, 0.35);
+  color: #e9d5ff;
+  vertical-align: middle;
 }
 
 .sp-cache-info {
@@ -915,10 +963,12 @@ svg {
   align-items: center;
   gap: 12px;
   padding: 9px 14px 9px 12px;
-  border-radius: 14px;
-  background: linear-gradient(135deg, rgba(20, 14, 22, 0.96) 0%, rgba(12, 12, 18, 0.96) 100%);
-  border: 1px solid rgba(251, 113, 133, 0.42);
-  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.85), 0 0 26px rgba(244, 63, 94, 0.18);
+  border-radius: 15px;
+  background: linear-gradient(135deg, rgba(24, 15, 26, 0.76) 0%, rgba(14, 14, 22, 0.80) 100%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  backdrop-filter: blur(26px) saturate(185%);
+  border: 1px solid rgba(251, 113, 133, 0.44);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 16px 42px rgba(0, 0, 0, 0.80), 0 0 26px rgba(244, 63, 94, 0.18);
   max-width: min(640px, calc(100vw - 250px));
   opacity: 1;
   overflow: hidden;
@@ -1032,38 +1082,163 @@ svg {
   color: #000000;
 }
 
-.sk-hero {
-  height: 186px;
-  border-radius: 16px;
-  background: linear-gradient(110deg, #0b0b10 25%, #13131d 50%, #0b0b10 75%);
-  background-size: 200% 100%;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  animation: sk-shimmer 1.3s ease-in-out infinite;
-}
-
-.sk-list {
+/* ================= АНИМИРОВАННЫЙ ЦЕНТРАЛЬНЫЙ ЛОГОТИП ЗАГРУЗКИ И ДИАГНОСТИКА ОШИБОК ================= */
+.vkm-center-loader {
   flex: 1;
+  min-height: calc(100vh - 180px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  text-align: center;
+  padding: 24px;
+}
+
+.vkm-logo-orb {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 4px;
+}
+
+.vkm-logo-orb::before {
+  content: "";
+  position: absolute;
+  inset: -14px;
+  border-radius: 34px;
+  background: radial-gradient(circle, rgba(143, 43, 255, 0.36) 0%, rgba(0, 175, 255, 0.16) 54%, transparent 76%);
+  animation: vkmOrbPulse 2.1s ease-in-out infinite alternate;
+  pointer-events: none;
+}
+
+.vkm-logo-orb.error::before {
+  background: radial-gradient(circle, rgba(244, 63, 94, 0.36) 0%, rgba(168, 85, 247, 0.14) 55%, transparent 76%);
+}
+
+.vkm-logo-squircle {
+  position: relative;
+  width: 82px;
+  height: 82px;
+  border-radius: 25px;
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0.04) 100%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(20px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 18px 46px rgba(0, 0, 0, 0.65);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+.vkm-logo-squircle i {
+  display: block;
+  width: 5.2px;
+  border-radius: 99px;
+  background: linear-gradient(180deg, #ffffff 0%, #c4b5fd 55%, #38bdf8 100%);
+  box-shadow: 0 0 10px rgba(168, 85, 247, 0.45);
+  animation: vkmEqBounce 0.9s ease-in-out infinite alternate;
+}
+
+.vkm-logo-squircle i:nth-child(1) { height: 18px; animation-delay: 0.00s; }
+.vkm-logo-squircle i:nth-child(2) { height: 32px; animation-delay: 0.14s; }
+.vkm-logo-squircle i:nth-child(3) { height: 42px; animation-delay: 0.28s; }
+.vkm-logo-squircle i:nth-child(4) { height: 28px; animation-delay: 0.18s; }
+.vkm-logo-squircle i:nth-child(5) { height: 16px; animation-delay: 0.06s; }
+
+.vkm-logo-orb.error .vkm-logo-squircle {
+  border-color: rgba(251, 113, 133, 0.42);
+}
+
+.vkm-logo-orb.error .vkm-logo-squircle i {
+  animation-play-state: paused;
+  transform: scaleY(0.55);
+  background: linear-gradient(180deg, #fda4af 0%, #fb7185 100%);
+  box-shadow: none;
+}
+
+@keyframes vkmEqBounce {
+  0% { transform: scaleY(0.40); opacity: 0.72; }
+  100% { transform: scaleY(1.08); opacity: 1; }
+}
+
+@keyframes vkmOrbPulse {
+  0% { transform: scale(0.92); opacity: 0.65; }
+  100% { transform: scale(1.08); opacity: 1; }
+}
+
+.vkm-loader-title {
+  font-size: 16.5px;
+  font-weight: 700;
+  color: #ffffff;
+  letter-spacing: -0.15px;
+}
+
+.vkm-loader-sub {
+  font-size: 12.5px;
+  color: #9898a8;
+  max-width: 440px;
+  line-height: 1.45;
+}
+
+.vkm-loader-err-box {
+  margin-top: 6px;
+  padding: 15px 18px;
+  max-width: 500px;
   border-radius: 16px;
-  background: #09090d;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  padding: 18px;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px 20px;
-  align-content: start;
+  background: linear-gradient(145deg, rgba(32, 16, 26, 0.76) 0%, rgba(16, 14, 22, 0.82) 100%);
+  border: 1px solid rgba(251, 113, 133, 0.38);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 18px 44px rgba(0, 0, 0, 0.72);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
 }
 
-.sk-row {
-  height: 52px;
+.vkm-err-reason {
+  font-size: 12.5px;
+  color: #fecdd3;
+  line-height: 1.45;
+  user-select: text;
+}
+
+.vkm-err-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+
+.vkm-err-btn {
+  height: 33px;
+  padding: 0 14px;
   border-radius: 10px;
-  background: linear-gradient(110deg, #0f0f16 25%, #171722 50%, #0f0f16 75%);
-  background-size: 200% 100%;
-  animation: sk-shimmer 1.3s ease-in-out infinite;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, transform 0.14s ease;
 }
 
-@keyframes sk-shimmer {
-  0% { background-position: 200% 0; }
-  100% { background-position: -200% 0; }
+.vkm-err-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.vkm-err-btn.primary {
+  background: #ffffff;
+  border-color: #ffffff;
+  color: #000000;
+}
+
+.vkm-err-btn.primary:hover {
+  opacity: 0.92;
+  transform: translateY(-1px);
 }
 
 @media (max-width: 1020px) {
@@ -1081,7 +1256,7 @@ svg {
   display: none !important;
 }
 
-/* Специальная оптимизация для Windows 10 (четкая рамка безрамочного окна + отключение тяжелого D3D11 blur-readback) */
+/* Специальная оптимизация для Windows 10 (четкая рамка безрамочного окна + облегченное стекло без просадок D3D11) */
 .shell.win10::after {
   content: "";
   position: fixed;
@@ -1089,6 +1264,22 @@ svg {
   border: 1px solid rgba(255, 255, 255, 0.12);
   pointer-events: none;
   z-index: 2147483647;
+}
+
+.shell.win10 .sidebar {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  background: rgba(8, 8, 13, 0.76);
+}
+
+.shell.win10 .titlebar,
+.shell.win10 .subbar,
+.shell.win10 .player,
+.shell.win10 .settings-popover,
+.shell.win10 .update-banner,
+.shell.win10 .offline-banner {
+  -webkit-backdrop-filter: blur(10px) saturate(150%);
+  backdrop-filter: blur(10px) saturate(150%);
 }
 
 .shell.win10 .challenge-backdrop {
@@ -1120,17 +1311,19 @@ svg {
   color: #000000;
 }
 
-/* ================= ВСПЛЫВАЮЩАЯ ПЛАШКА АВТООБНОВЛЕНИЯ ================= */
+/* ================= ВСПЛЫВАЮЩАЯ ПЛАШКА АВТООБНОВЛЕНИЯ (iOS Glass) ================= */
 .update-banner {
   position: fixed;
   top: 56px;
   right: 18px;
   width: 356px;
-  background: rgba(14, 14, 20, 0.96);
-  border: 1px solid rgba(138, 80, 255, 0.45);
-  border-radius: 16px;
+  background: rgba(16, 16, 26, 0.74);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  backdrop-filter: blur(28px) saturate(190%);
+  border: 1px solid rgba(168, 115, 255, 0.45);
+  border-radius: 18px;
   padding: 14px 15px;
-  box-shadow: 0 20px 52px rgba(0, 0, 0, 0.88), 0 0 28px rgba(120, 58, 255, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 22px 54px rgba(0, 0, 0, 0.85), 0 0 28px rgba(120, 58, 255, 0.18);
   z-index: 2147483646;
   display: flex;
   flex-direction: column;
@@ -1261,15 +1454,18 @@ svg {
   color: #ffffff;
 }
 
-/* ================= НИЖНИЙ ПЛЕЕР (92px) + ГРАДИЕНТНЫЕ АУДИО-ВОЛНЫ ================= */
+/* ================= НИЖНИЙ ПЛЕЕР (92px — iOS Frosted Glass Dock + АУДИО-ВОЛНЫ) ================= */
 .player {
   position: fixed;
   left: 0;
   right: 0;
   bottom: 0;
   height: 92px;
-  background: rgba(4, 4, 7, 0.82);
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: linear-gradient(180deg, rgba(20, 20, 30, 0.64) 0%, rgba(8, 8, 14, 0.80) 100%);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  backdrop-filter: blur(28px) saturate(190%);
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 -12px 36px rgba(0, 0, 0, 0.55);
   padding: 0 18px;
   display: grid;
   grid-template-columns: minmax(180px, 1fr) minmax(280px, 1.5fr) minmax(190px, 1fr);
@@ -1610,13 +1806,16 @@ svg {
 
 .seek-tooltip {
   position: absolute;
-  bottom: calc(100% + 4px);
+  bottom: calc(100% + 5px);
   left: 50%;
   transform: translateX(-50%);
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: rgba(14, 14, 22, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  padding: 2.5px 8px;
+  border-radius: 7px;
+  background: rgba(18, 18, 28, 0.78);
+  -webkit-backdrop-filter: blur(14px) saturate(180%);
+  backdrop-filter: blur(14px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.20);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 6px 16px rgba(0, 0, 0, 0.55);
   color: #ffffff;
   font-size: 10.5px;
   font-weight: 600;
@@ -1636,10 +1835,11 @@ svg {
 .speed-pill {
   height: 25px;
   padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(15, 15, 20, 0.85);
-  color: #d4d4dc;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.075);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  color: #e2e2ec;
   font-size: 11px;
   font-weight: 700;
   cursor: pointer;
@@ -1701,11 +1901,14 @@ svg {
   position: fixed;
   bottom: 104px;
   right: 20px;
-  background: #14141b;
-  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: rgba(20, 20, 30, 0.74);
+  -webkit-backdrop-filter: blur(22px) saturate(185%);
+  backdrop-filter: blur(22px) saturate(185%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 14px 36px rgba(0, 0, 0, 0.65);
   color: #ffffff;
   padding: 9px 15px;
-  border-radius: 11px;
+  border-radius: 12px;
   font-size: 12.5px;
   font-weight: 500;
   z-index: 2147483647;

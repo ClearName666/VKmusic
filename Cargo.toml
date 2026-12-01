@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.4"
+version = "2.0.5-beta"
 edition = "2021"
 authors = ["VK Music Desktop"]
 license = "MIT"
@@ -37,6 +37,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_HiDpi",
     "Win32_Security",
     "Win32_UI_Input_KeyboardAndMouse",

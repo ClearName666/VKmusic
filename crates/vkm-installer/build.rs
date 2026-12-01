@@ -6,12 +6,13 @@ use std::process::Command;
 use zip::write::SimpleFileOptions;
 
 fn compile_utf16_rc(icon_path: &Path, out_dir: &Path, file_desc: &str, orig_name: &str) {
-    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.0.2".to_string());
-    let parts: Vec<u32> = ver.split('.').map(|s| s.parse().unwrap_or(0)).collect();
+    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.0.5-beta".to_string());
+    let base_ver = ver.split('-').next().unwrap_or(&ver);
+    let parts: Vec<u32> = base_ver.split('.').map(|s| s.parse().unwrap_or(0)).collect();
     let (maj, min, pat) = (
         *parts.first().unwrap_or(&2),
         *parts.get(1).unwrap_or(&0),
-        *parts.get(2).unwrap_or(&2),
+        *parts.get(2).unwrap_or(&5),
     );
     let ico_escaped = icon_path.to_string_lossy().replace('\\', "\\\\");
     let rc_text = format!(
@@ -31,7 +32,7 @@ fn compile_utf16_rc(icon_path: &Path, out_dir: &Path, file_desc: &str, orig_name
                VALUE \"InternalName\", \"{orig_name}\\0\"\r\n\
                VALUE \"OriginalFilename\", \"{orig_name}\\0\"\r\n\
                VALUE \"ProductName\", \"VK Музыка\\0\"\r\n\
-               VALUE \"ProductVersion\", \"{maj}.{min}.{pat}.0\\0\"\r\n\
+               VALUE \"ProductVersion\", \"{ver}\\0\"\r\n\
              END\r\n\
            END\r\n\
            BLOCK \"VarFileInfo\"\r\n\

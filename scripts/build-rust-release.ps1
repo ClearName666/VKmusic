@@ -53,9 +53,24 @@ $verMatch = [regex]::Match($cargoToml, 'version\s*=\s*"([^"]+)"')
 $appVer = if ($verMatch.Success) { $verMatch.Groups[1].Value } else { "2.0.1" }
 
 Write-Host "=== [3/5] Упаковка полезной нагрузки и сборка единого установщика VK-Music-Setup-$appVer.exe ==="
+Get-ChildItem -Path $stageDir -Recurse | ForEach-Object {
+    if ($_.LastWriteTime.Year -lt 1980 -or $_.LastWriteTime.Year -gt 2107) {
+        $_.LastWriteTime = [datetime]::new(2025, 1, 1, 12, 0, 0)
+    }
+}
 $payloadZip = Join-Path $cacheDir "rust-payload.zip"
 Remove-Item -Force -ErrorAction SilentlyContinue $payloadZip
-Compress-Archive -Path "$stageDir\*" -DestinationPath $payloadZip -CompressionLevel Optimal
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+for ($zipTry = 1; $zipTry -le 5; $zipTry++) {
+    try {
+        Remove-Item -Force -ErrorAction SilentlyContinue $payloadZip
+        [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $payloadZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+        break
+    } catch {
+        if ($zipTry -eq 5) { throw $_ }
+        Start-Sleep -Milliseconds 400
+    }
+}
 
 $env:VKM_PAYLOAD_ZIP = $payloadZip
 cargo build --release -p vkm-installer

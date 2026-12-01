@@ -74,6 +74,48 @@ const ipcRenderer = {
   }
 };
 
+let __vkmErrLogCount = 0;
+function vkmLog(level, stage, message) {
+  try {
+    ipcRenderer.send('vkm:log', {
+      level: String(level || 'INFO'),
+      stage: String(stage || 'PRELOAD'),
+      message: String(message || '')
+    });
+  } catch (_) {}
+}
+
+window.addEventListener(
+  'error',
+  (ev) => {
+    if (__vkmErrLogCount > 60) return;
+    const target = ev && ev.target;
+    if (target && target !== window && target.tagName) {
+      const tag = String(target.tagName).toUpperCase();
+      if (tag === 'SCRIPT' || tag === 'LINK') {
+        __vkmErrLogCount++;
+        vkmLog('WARN', 'RESOURCE_ERR', `Failed to load <${tag.toLowerCase()}> url=${target.src || target.href || ''}`);
+      }
+      return;
+    }
+    if (ev && ev.message) {
+      __vkmErrLogCount++;
+      vkmLog('ERROR', 'WINDOW_ERR', `${ev.message} (${ev.filename || ''}:${ev.lineno || 0})`);
+    }
+  },
+  true
+);
+
+window.addEventListener('unhandledrejection', (ev) => {
+  if (__vkmErrLogCount > 60) return;
+  const r = ev && ev.reason;
+  const txt = r && r.message ? r.message : String(r || 'Unhandled rejection');
+  if (txt && !txt.includes('AbortError') && !txt.includes('play() request was interrupted')) {
+    __vkmErrLogCount++;
+    vkmLog('WARN', 'PROMISE_ERR', txt.slice(0, 320));
+  }
+});
+
 function __injectCssCspSafe(cssText) {
   if (!cssText) return;
   const apply = () => {
@@ -472,11 +514,21 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     </div>
 
     <div class="content-curtain" id="content-curtain">
-      <div class="sk-hero"></div>
-      <div class="sk-list">
-        <div class="sk-row"></div><div class="sk-row"></div>
-        <div class="sk-row"></div><div class="sk-row"></div>
-        <div class="sk-row"></div><div class="sk-row"></div>
+      <div class="vkm-center-loader" id="cc-loader">
+        <div class="vkm-logo-orb" id="cc-logo-orb">
+          <div class="vkm-logo-squircle">
+            <i></i><i></i><i></i><i></i><i></i>
+          </div>
+        </div>
+        <div class="vkm-loader-title" id="cc-loader-title">Загружаем медиатеку VK Музыки</div>
+        <div class="vkm-loader-sub" id="cc-loader-sub">Подключаемся к серверам и синхронизируем плейлисты...</div>
+        <div class="vkm-loader-err-box hidden" id="cc-err-box">
+          <div class="vkm-err-reason" id="cc-err-reason"></div>
+          <div class="vkm-err-actions">
+            <button type="button" class="vkm-err-btn primary" id="cc-err-retry">Повторить попытку</button>
+            <button type="button" class="vkm-err-btn" id="cc-err-log">Открыть лог</button>
+          </div>
+        </div>
       </div>
     </div>
     <header class="titlebar">
@@ -484,6 +536,7 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
         <div class="brand">
           <div class="brand-icon"><i></i><i></i><i></i><i></i><i></i></div>
           <span class="brand-name">VK Музыка</span>
+          <span class="beta-pill" id="tb-beta-pill">BETA</span>
         </div>
         <div class="nav-arrows">
           <button class="icon-btn" id="n-back" title="Назад"><svg viewBox="0 0 24 24"><path d="M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg></button>
@@ -547,6 +600,14 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
           <span class="sp-cache-sub">Треки, обложки, баннеры и ускорение ВК</span>
         </div>
         <button class="sp-clear-btn" id="sp-clear-cache" type="button">Очистить</button>
+      </div>
+
+      <div class="sp-cache-box sp-log-box">
+        <div class="sp-cache-info">
+          <span class="sp-cache-title">Журнал диагностики <span class="sp-beta-tag">BETA</span></span>
+          <span class="sp-cache-sub">Запись этапов работы в файл vkm-player.log</span>
+        </div>
+        <button class="sp-upd-btn" id="sp-open-log" type="button">Открыть лог</button>
       </div>
 
       <div class="sp-note">
@@ -707,8 +768,17 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     obSvgOn: $('ob-svg-on'),
     spCacheVal: $('sp-cache-val'),
     spClearCache: $('sp-clear-cache'),
+    spOpenLog: $('sp-open-log'),
     spVerLabel: $('sp-ver-label'),
     spCheckUpd: $('sp-check-upd'),
+    ccLoader: $('cc-loader'),
+    ccLogoOrb: $('cc-logo-orb'),
+    ccLoaderTitle: $('cc-loader-title'),
+    ccLoaderSub: $('cc-loader-sub'),
+    ccErrBox: $('cc-err-box'),
+    ccErrReason: $('cc-err-reason'),
+    ccErrRetry: $('cc-err-retry'),
+    ccErrLog: $('cc-err-log'),
     updBanner: $('update-banner'),
     ubBadge: $('ub-badge'),
     ubTitle: $('ub-title'),
@@ -855,6 +925,7 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
   let wavePhase = 0;
   let auraPhase = 0;
   let lastFrameMs = 0;
+  let lastVisualTickPerfMs = 0;
   let smoothWaveAmp = 0.22;
   let cachedPlayerWidth = 800;
 
@@ -985,6 +1056,7 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
       lastFrameMs = 0;
       return;
     }
+    lastVisualTickPerfMs = performance.now();
 
     // Честная частота обновления монитора (60/120/144/165 FPS) на основе точного delta-time (0 рывков и микрофризов!)
     const rawDt = lastFrameMs > 0 ? (ts - lastFrameMs) / 1000 : 1 / 60;
@@ -1061,6 +1133,33 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
       lastFrameMs = 0;
     }
   }
+
+  function forceRestartVisualLoop() {
+    if (animRaf !== null) {
+      cancelAnimationFrame(animRaf);
+      animRaf = null;
+    }
+    lastFrameMs = 0;
+    refreshVisualState();
+  }
+
+  window.addEventListener('focus', () => {
+    if (!isBgHidden) forceRestartVisualLoop();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !isBgHidden) forceRestartVisualLoop();
+  });
+  setInterval(() => {
+    if (
+      !isBgHidden &&
+      !document.hidden &&
+      animActive &&
+      (fx.audioWaves || fx.ambientAura) &&
+      performance.now() - lastVisualTickPerfMs > 1100
+    ) {
+      forceRestartVisualLoop();
+    }
+  }, 1200);
 
   function syncSettingsControls() {
     els.swWaves.classList.toggle('on', !!fx.audioWaves);
@@ -1177,6 +1276,24 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
       els.spClearCache.textContent = 'Очистить';
     }
   });
+
+  if (els.spOpenLog) {
+    els.spOpenLog.addEventListener('click', () => {
+      if (bridge.openLogFile) bridge.openLogFile();
+      toast('Открываем файл лога vkm-player.log...');
+    });
+  }
+  if (els.ccErrRetry) {
+    els.ccErrRetry.addEventListener('click', () => {
+      if (bridge.retryConnection) bridge.retryConnection();
+      bridge.history('reload');
+    });
+  }
+  if (els.ccErrLog) {
+    els.ccErrLog.addEventListener('click', () => {
+      if (bridge.openLogFile) bridge.openLogFile();
+    });
+  }
 
   $('opt-waves').addEventListener('click', () => {
     fx.audioWaves = !fx.audioWaves;
@@ -1391,11 +1508,43 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     return ratio;
   }
 
+  let activeSeekPointerId = null;
+
   function abortSeekDrag() {
     if (!isDraggingSeek) return;
     isDraggingSeek = false;
+    activeSeekPointerId = null;
     els.seekBar.classList.remove('dragging');
     if (els.seekTip) els.seekTip.classList.add('hidden');
+  }
+
+  function finishSeekDrag(e) {
+    if (!isDraggingSeek) return;
+    if (e && typeof e.pointerId === 'number' && activeSeekPointerId !== null && e.pointerId !== activeSeekPointerId) {
+      return;
+    }
+    isDraggingSeek = false;
+    const pid = activeSeekPointerId;
+    activeSeekPointerId = null;
+    els.seekBar.classList.remove('dragging');
+    if (pid !== null) {
+      try {
+        els.seekBar.releasePointerCapture(pid);
+      } catch (_) {}
+    }
+    const rect = els.seekBar.getBoundingClientRect();
+    if (e && rect.width > 0 && Number.isFinite(e.clientX)) {
+      dragSeekRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    }
+    if (els.seekTip) els.seekTip.classList.add('hidden');
+    if (curDuration > 0) {
+      const rawTarget = dragSeekRatio * curDuration;
+      seekCommittedTime = curDuration > 1 ? Math.min(Math.max(0, curDuration - 0.35), rawTarget) : rawTarget;
+      seekCommitGuardUntil = performance.now() + 1450;
+      const clampedRatio = curDuration > 0 ? seekCommittedTime / curDuration : dragSeekRatio;
+      setSeekVisualRatio(clampedRatio, seekCommittedTime);
+      bridge.cmd({ type: 'seek', time: seekCommittedTime });
+    }
   }
 
   els.seekBar.addEventListener('pointermove', (e) => {
@@ -1413,42 +1562,30 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     if (e.button !== 0 || curDuration <= 0) return;
     e.preventDefault();
     isDraggingSeek = true;
+    activeSeekPointerId = typeof e.pointerId === 'number' ? e.pointerId : null;
     els.seekBar.classList.add('dragging');
-    try {
-      els.seekBar.setPointerCapture(e.pointerId);
-    } catch (_) {}
+    if (activeSeekPointerId !== null) {
+      try {
+        els.seekBar.setPointerCapture(activeSeekPointerId);
+      } catch (_) {}
+    }
     dragSeekRatio = updateSeekHoverTooltip(e.clientX);
     setSeekVisualRatio(dragSeekRatio, dragSeekRatio * curDuration);
   });
 
-  window.addEventListener('pointermove', (e) => {
+  const onWindowSeekPointerMove = (e) => {
     if (!isDraggingSeek || curDuration <= 0) return;
+    if (typeof e.pointerId === 'number' && activeSeekPointerId !== null && e.pointerId !== activeSeekPointerId) {
+      return;
+    }
     dragSeekRatio = updateSeekHoverTooltip(e.clientX);
     setSeekVisualRatio(dragSeekRatio, dragSeekRatio * curDuration);
-  });
+  };
 
-  window.addEventListener('pointerup', (e) => {
-    if (!isDraggingSeek) return;
-    isDraggingSeek = false;
-    els.seekBar.classList.remove('dragging');
-    try {
-      els.seekBar.releasePointerCapture(e.pointerId);
-    } catch (_) {}
-    const rect = els.seekBar.getBoundingClientRect();
-    if (rect.width > 0 && Number.isFinite(e.clientX)) {
-      dragSeekRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    }
-    if (els.seekTip) els.seekTip.classList.add('hidden');
-    if (curDuration > 0) {
-      seekCommittedTime = dragSeekRatio * curDuration;
-      seekCommitGuardUntil = performance.now() + 800;
-      setSeekVisualRatio(dragSeekRatio, seekCommittedTime);
-      bridge.cmd({ type: 'seek', time: seekCommittedTime });
-    }
-  });
-
-  window.addEventListener('pointercancel', abortSeekDrag);
-  els.seekBar.addEventListener('lostpointercapture', abortSeekDrag);
+  window.addEventListener('pointermove', onWindowSeekPointerMove, true);
+  window.addEventListener('pointerup', finishSeekDrag, true);
+  els.seekBar.addEventListener('pointerup', finishSeekDrag);
+  window.addEventListener('pointercancel', abortSeekDrag, true);
   window.addEventListener('blur', abortSeekDrag);
 
   const endVolDrag = () => {
@@ -1799,7 +1936,11 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     setBackgroundHidden(hidden) {
       isBgHidden = !!hidden;
       root.classList.toggle('tray-hidden', !!hidden);
-      refreshVisualState();
+      if (!hidden) {
+        forceRestartVisualLoop();
+      } else {
+        refreshVisualState();
+      }
     },
     toggleAllFxFromTray() {
       const anyOn = !!(fx.audioWaves || fx.ambientAura);
@@ -1869,11 +2010,43 @@ function mountCleanShell(shadowRoot, ambientCanvas, shellCss, bridge) {
     setChallengeModalOpen(isOpen) {
       els.chBackdrop.classList.toggle('hidden', !isOpen);
     },
+    showCurtainLoaderState(titleText, subText) {
+      if (!els.curtain || !els.ccLoader) return;
+      els.curtain.classList.remove('settled', 'error-mode');
+      if (els.ccLogoOrb) els.ccLogoOrb.classList.remove('error');
+      if (els.ccLoaderTitle && titleText) els.ccLoaderTitle.textContent = titleText;
+      if (els.ccLoaderSub && subText) els.ccLoaderSub.textContent = subText;
+      if (els.ccErrBox) els.ccErrBox.classList.add('hidden');
+    },
+    showCurtainDiagnosticError(titleText, reasonText) {
+      if (!els.curtain || !els.ccLoader) return;
+      els.curtain.classList.remove('settled');
+      els.curtain.classList.add('error-mode');
+      if (els.ccLogoOrb) els.ccLogoOrb.classList.add('error');
+      if (els.ccLoaderTitle) {
+        els.ccLoaderTitle.textContent = titleText || 'Не удалось загрузить интерфейс медиатеки';
+      }
+      if (els.ccLoaderSub) {
+        els.ccLoaderSub.textContent = 'Приложение сохранило оболочку и записало подробности в лог-файл:';
+      }
+      if (els.ccErrReason) {
+        els.ccErrReason.textContent =
+          reasonText || 'Сервер ВКонтакте не ответил вовремя или соединение было прервано.';
+      }
+      if (els.ccErrBox) {
+        els.ccErrBox.classList.remove('hidden');
+      }
+    },
+    isVisualLoopRunning() {
+      return animRaf !== null;
+    },
     setCurtainSettled(isSettled) {
       if (!els.curtain) return;
       if (!isSettled) {
         els.curtain.style.transition = 'none';
-        els.curtain.classList.remove('settled');
+        els.curtain.classList.remove('settled', 'error-mode');
+        if (els.ccLogoOrb) els.ccLogoOrb.classList.remove('error');
+        if (els.ccErrBox) els.ccErrBox.classList.add('hidden');
         void els.curtain.offsetWidth;
         els.curtain.style.transition = '';
       } else {
@@ -1931,7 +2104,11 @@ function mountUnifiedStandaloneFrame(subtitleText, showTransitLoader = false) {
     * { box-sizing: border-box; margin: 0; padding: 0; }
     .bar {
       position: fixed; top: 0; left: 0; right: 0; height: 46px;
-      background: #000000; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      background: rgba(12, 12, 18, 0.72);
+      -webkit-backdrop-filter: blur(24px) saturate(180%);
+      backdrop-filter: blur(24px) saturate(180%);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
       display: flex; align-items: center; justify-content: space-between;
       padding: 0 6px 0 14px; z-index: 2147483647; -webkit-app-region: drag;
       font-family: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif; color: #fff; user-select: none;
@@ -1941,6 +2118,7 @@ function mountUnifiedStandaloneFrame(subtitleText, showTransitLoader = false) {
       width: 27px; height: 27px; border-radius: 8px;
       background: linear-gradient(135deg, #0077ff 0%, #8f2bff 52%, #ff2a8a 100%);
       display: flex; align-items: center; justify-content: center; gap: 2px;
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.35), 0 4px 14px rgba(143, 43, 255, 0.35);
     }
     .brand-icon i { display: block; width: 2.3px; border-radius: 99px; background: #fff; }
     .brand-icon i:nth-child(1) { height: 6px; }
@@ -1949,37 +2127,83 @@ function mountUnifiedStandaloneFrame(subtitleText, showTransitLoader = false) {
     .brand-icon i:nth-child(4) { height: 11px; }
     .brand-icon i:nth-child(5) { height: 6px; }
     .name { font-size: 14px; font-weight: 700; color: #ffffff; }
+    .beta {
+      font-size: 9.5px; font-weight: 800; letter-spacing: 0.6px; color: #e9d5ff;
+      padding: 2px 6px; border-radius: 99px;
+      background: rgba(168, 85, 247, 0.22); border: 1px solid rgba(192, 132, 252, 0.38);
+    }
     .sub {
-      font-size: 11.5px; font-weight: 600; color: #a498ff;
-      padding: 2px 9px; border-radius: 99px;
-      background: rgba(143, 43, 255, 0.14); border: 1px solid rgba(143, 43, 255, 0.3);
+      font-size: 11.5px; font-weight: 600; color: #c4b5fd;
+      padding: 2px 10px; border-radius: 99px;
+      background: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.14);
     }
     .btns { display: flex; gap: 2px; -webkit-app-region: no-drag; }
     button {
       width: 36px; height: 30px; border: none; border-radius: 7px;
       background: transparent; color: #9a9aa6; cursor: pointer; font-size: 13px;
     }
-    button:hover { color: #ffffff; background: #181820; }
+    button:hover { color: #ffffff; background: rgba(255,255,255,0.1); }
     button.cl:hover { background: #e11d48; color: #fff; }
     .ambient {
       position: fixed; left: 0; right: 0; bottom: 0; height: 48vh; pointer-events: none; z-index: 0;
-      background: radial-gradient(ellipse at 50% 100%, rgba(138, 45, 255, 0.22) 0%, rgba(0, 119, 255, 0.08) 45%, transparent 75%);
+      background: radial-gradient(ellipse at 50% 100%, rgba(138, 45, 255, 0.24) 0%, rgba(0, 119, 255, 0.10) 45%, transparent 75%);
     }
     .loader-wrap {
       position: fixed; inset: 46px 0 0 0; background: #000000;
-      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
-      z-index: 2147483640; font-family: 'Segoe UI', system-ui, sans-serif; color: #f4f4f6;
-      opacity: 1; transition: opacity 0.16s ease;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px;
+      z-index: 2147483640; font-family: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif; color: #f4f4f6;
+      opacity: 1; transition: opacity 0.2s ease; padding: 24px; text-align: center;
     }
     .loader-wrap.settled {
       opacity: 0; pointer-events: none;
     }
-    .spin {
-      width: 38px; height: 38px; border-radius: 50%;
-      border: 3px solid rgba(255,255,255,0.12); border-top-color: #8f2bff;
-      animation: sp 0.75s linear infinite;
+    .music-orb {
+      width: 78px; height: 78px; border-radius: 24px;
+      background: linear-gradient(145deg, rgba(255,255,255,0.14) 0%, rgba(255,255,255,0.04) 100%);
+      border: 1px solid rgba(255,255,255,0.22);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.32), 0 18px 46px rgba(138, 56, 255, 0.34);
+      display: flex; align-items: center; justify-content: center; gap: 4.5px;
+      position: relative;
     }
-    @keyframes sp { to { transform: rotate(360deg); } }
+    .music-orb::before {
+      content: ""; position: absolute; inset: -10px; border-radius: 30px;
+      background: radial-gradient(circle, rgba(143,43,255,0.36) 0%, rgba(0,119,255,0.16) 55%, transparent 75%);
+      z-index: -1; animation: orbGlow 2.1s ease-in-out infinite alternate;
+    }
+    .music-orb i {
+      display: block; width: 5px; border-radius: 99px;
+      background: linear-gradient(180deg, #ffffff 0%, #c4b5fd 55%, #38bdf8 100%);
+      animation: eqBounce 0.92s ease-in-out infinite alternate;
+    }
+    .music-orb i:nth-child(1) { height: 16px; animation-delay: 0.00s; }
+    .music-orb i:nth-child(2) { height: 30px; animation-delay: 0.14s; }
+    .music-orb i:nth-child(3) { height: 38px; animation-delay: 0.28s; }
+    .music-orb i:nth-child(4) { height: 26px; animation-delay: 0.18s; }
+    .music-orb i:nth-child(5) { height: 15px; animation-delay: 0.06s; }
+    @keyframes eqBounce {
+      0% { transform: scaleY(0.42); opacity: 0.72; }
+      100% { transform: scaleY(1.08); opacity: 1; }
+    }
+    @keyframes orbGlow {
+      0% { transform: scale(0.92); opacity: 0.65; }
+      100% { transform: scale(1.08); opacity: 1; }
+    }
+    .lw-title { font-size: 16px; font-weight: 700; color: #ffffff; }
+    .lw-sub { font-size: 12.5px; color: #9a9aa8; max-width: 420px; line-height: 1.45; }
+    .lw-err {
+      margin-top: 6px; padding: 14px 18px; border-radius: 16px; max-width: 460px;
+      background: rgba(24, 16, 28, 0.78); border: 1px solid rgba(251, 113, 133, 0.36);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.12), 0 16px 40px rgba(0,0,0,0.75);
+      display: none; flex-direction: column; gap: 11px; align-items: center;
+    }
+    .lw-err.vis { display: flex; }
+    .lw-err-txt { font-size: 12px; color: #fda4af; line-height: 1.4; }
+    .lw-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+    .lw-btn {
+      width: auto; height: 32px; padding: 0 14px; border-radius: 9px; font-size: 12px; font-weight: 600;
+      background: rgba(255,255,255,0.09); border: 1px solid rgba(255,255,255,0.16); color: #fff;
+    }
+    .lw-btn.pri { background: #ffffff; color: #000000; border-color: #ffffff; }
     .rz { position: fixed; z-index: 2147483648; -webkit-app-region: no-drag; }
     .rz.n { top: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
     .rz.s { bottom: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
@@ -2015,6 +2239,7 @@ function mountUnifiedStandaloneFrame(subtitleText, showTransitLoader = false) {
       <div class="left">
         <div class="brand-icon"><i></i><i></i><i></i><i></i><i></i></div>
         <span class="name">VK Музыка</span>
+        <span class="beta">BETA</span>
         <span class="sub">${subtitleText}</span>
       </div>
       <div class="btns">
@@ -2023,7 +2248,19 @@ function mountUnifiedStandaloneFrame(subtitleText, showTransitLoader = false) {
         <button id="a-cl" class="cl" title="Свернуть в трей">✕</button>
       </div>
     </div>
-    ${showTransitLoader ? '<div class="loader-wrap" id="a-curtain"><div class="spin"></div><div style="font-size:14px;font-weight:600;">Загружаем вашу медиатеку...</div></div>' : '<div class="loader-wrap" id="a-curtain"><div class="spin"></div></div>'}
+    <div class="loader-wrap" id="a-curtain">
+      <div class="music-orb"><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="lw-title" id="a-lw-title">${showTransitLoader ? 'Загружаем вашу медиатеку VK Музыки' : 'Подготовка защищённого окна'}</div>
+      <div class="lw-sub" id="a-lw-sub">${showTransitLoader ? 'Синхронизируем профиль и переходим к вашим плейлистам...' : 'Подождите секунду...'}</div>
+      <div class="lw-err" id="a-lw-err">
+        <div class="lw-err-txt" id="a-lw-err-txt"></div>
+        <div class="lw-actions">
+          <button type="button" class="lw-btn pri" id="a-go-music">Открыть Музыку</button>
+          <button type="button" class="lw-btn" id="a-relogin">Войти заново</button>
+          <button type="button" class="lw-btn" id="a-open-log">Открыть лог</button>
+        </div>
+      </div>
+    </div>
   `;
   sr.appendChild(wrap);
   document.documentElement.appendChild(host);
@@ -2063,8 +2300,29 @@ function mountUnifiedStandaloneFrame(subtitleText, showTransitLoader = false) {
   sr.getElementById('a-min').addEventListener('click', () => ipcRenderer.send('window-control', 'minimize'));
   sr.getElementById('a-max').addEventListener('click', () => ipcRenderer.send('window-control', 'maximize'));
   sr.getElementById('a-cl').addEventListener('click', () => ipcRenderer.send('window-control', 'hide-to-tray'));
+  const aGoMusic = sr.getElementById('a-go-music');
+  if (aGoMusic) aGoMusic.addEventListener('click', () => window.location.replace('https://vk.ru/audio'));
+  const aRelogin = sr.getElementById('a-relogin');
+  if (aRelogin) aRelogin.addEventListener('click', () => window.location.replace('https://vk.ru/login'));
+  const aOpenLog = sr.getElementById('a-open-log');
+  if (aOpenLog) aOpenLog.addEventListener('click', () => ipcRenderer.send('vkm:open-log-file'));
 
-  if (!showTransitLoader) {
+  if (showTransitLoader) {
+    setTimeout(() => {
+      const errEl = sr.getElementById('a-lw-err');
+      const errTxt = sr.getElementById('a-lw-err-txt');
+      const titleEl = sr.getElementById('a-lw-title');
+      if (errEl && errTxt) {
+        const reason = navigator.onLine === false
+          ? 'Отсутствует подключение к интернету во время перехода в медиатеку.'
+          : `Превышено время ожидания перенаправления с промежуточной страницы (${window.location.pathname || '/'}).`;
+        vkmLog('ERROR', 'TRANSIT_TIMEOUT', `${reason} url=${window.location.href}`);
+        if (titleEl) titleEl.textContent = 'Задержка перехода в медиатеку';
+        errTxt.textContent = `Причина: ${reason}`;
+        errEl.classList.add('vis');
+      }
+    }, 9500);
+  } else {
     const aCurtain = sr.getElementById('a-curtain');
     const liftAuthCurtain = () => {
       if (aCurtain) aCurtain.classList.add('settled');
@@ -2089,6 +2347,7 @@ function mountUnifiedStandaloneFrame(subtitleText, showTransitLoader = false) {
 }
 
 const initialHref = window.location.href;
+vkmLog('INFO', 'ROUTE_INIT', `Preload started on href=${initialHref}`);
 
 if (isChallengeUrl(initialHref)) {
   webFrame.insertCSS(UNIFIED_CHALLENGE_DARK_CSS);
@@ -3096,12 +3355,19 @@ if (isChallengeUrl(initialHref)) {
         ipcRenderer
           .invoke('get-latest-mirror-bundle')
           .then((bundle) => {
-            if (bundle && bundle.snapshots) {
+            if (bundle && bundle.snapshots && Object.keys(bundle.snapshots).length > 0) {
               Object.assign(bootSnapshots, bundle.snapshots);
               if (bundle.cachedVkCss) cachedVkCssText = bundle.cachedVkCss;
-              if (!contentRevealDone && Object.keys(bootSnapshots).length > 0) {
+              if (!contentRevealDone) {
                 mountDomMirrorStage(secKey);
               }
+            } else if (shellController) {
+              const isNetErr = window.location.search.includes('error=network_failed');
+              const cause = isNetErr
+                ? 'Сбой сетевого соединения при обращении к vk.ru (ошибка сети / DNS / прокси), а локальный Турбо-кэш разделов ещё пуст.'
+                : 'Отсутствует подключение к интернету, а сохранённых плейлистов в локальном Турбо-кэше пока нет.';
+              vkmLog('WARN', 'OFFLINE_EMPTY', cause);
+              shellController.showCurtainDiagnosticError('Нет соединения с ВКонтакте', cause);
             }
           })
           .catch(() => {});
@@ -3573,7 +3839,11 @@ if (isChallengeUrl(initialHref)) {
         lastPersistedTrackKey = trackIdentityKey;
         schedulePersistLastTrack();
       }
+    } else if (msg.type === 'hook-log') {
+      const hd = msg.detail || {};
+      vkmLog(hd.level || 'INFO', hd.stage || 'HOOK', hd.message || '');
     } else if (msg.type === 'media-error') {
+      vkmLog('ERROR', 'MEDIA_STREAM', `Audio stream playback error code=${msg.detail && msg.detail.code}`);
       if (shellController) {
         shellController.toast('Не удалось загрузить аудиопоток — проверьте сеть или переключите трек');
       }
@@ -3644,6 +3914,7 @@ if (isChallengeUrl(initialHref)) {
     window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'visibility', hidden: !!hidden } }));
   });
   ipcRenderer.on('vkm:request-sync', () => {
+    window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'request-sync' } }));
     if (!sessionPlaybackStarted && coldStartSeed) {
       ipcRenderer.send('sync-media-main', {
         title: coldStartSeed.title || 'VK Музыка',
@@ -3656,10 +3927,6 @@ if (isChallengeUrl(initialHref)) {
         auraIntensity: currentAuraIntensity,
         palette: lastPalette
       });
-      return;
-    }
-    if (sessionPlaybackStarted) {
-      window.dispatchEvent(new CustomEvent('__vkm_exec_cmd', { detail: { type: 'request-sync' } }));
     }
   });
 
@@ -3913,6 +4180,35 @@ if (isChallengeUrl(initialHref)) {
     return true;
   }
 
+  function isLiveVkMusicUiReady(spa) {
+    if (!spa) return false;
+    if (
+      spa.querySelector(
+        '[data-testentitytag="audio"], [role="tablist"], a[href*="/music/playlist/"], a[href*="/music/album/"], a[href*="/artist/"], input.vkuiSearch__nativeInput'
+      )
+    ) {
+      return true;
+    }
+    return spa.children.length > 0 && (spa.textContent || '').trim().length > 48;
+  }
+
+  function diagnoseLivePageFailure(spa) {
+    if (!navigator.onLine || !networkOnline) {
+      return 'Отсутствует подключение к интернету во время загрузки раздела VK Музыки.';
+    }
+    const bodyTxt = (document.body && document.body.innerText ? document.body.innerText : '').trim();
+    if (/429|too many requests|слишком много запросов/i.test(bodyTxt)) {
+      return 'Сервер ВКонтакте временно ограничил частоту запросов (HTTP 429 Too Many Requests).';
+    }
+    if (/500|502|503|504|bad gateway|service unavailable|временно недоступен/i.test(bodyTxt)) {
+      return 'Серверы ВКонтакте временно вернули ошибку шлюза (HTTP 5xx).';
+    }
+    if (!spa) {
+      return `Контейнер медиатеки (#spa_layout_content) не был создан на странице ${window.location.pathname} (возможна блокировка скриптов CDN ВК или сбой прокси/VPN).`;
+    }
+    return 'Интерфейс ВКонтакте не завершил отрисовку списка треков за отведённое время (таймаут загрузки скриптов ВК).';
+  }
+
   function scheduleSafeContentReveal() {
     if (isOfflineShellPage) {
       mountDomMirrorStage(getActiveSection());
@@ -3924,27 +4220,59 @@ if (isChallengeUrl(initialHref)) {
     }
 
     const hasCachedStage = !!(bootSnapshots[getActiveSection()] && bootSnapshots[getActiveSection()].domHtml);
+    if (!hasCachedStage && shellController) {
+      shellController.showCurtainLoaderState(
+        'Загружаем медиатеку VK Музыки',
+        'Подключаемся к серверам и синхронизируем ваши треки и плейлисты...'
+      );
+    }
+
     const startedAt = performance.now();
+    const maxWait = hasCachedStage ? 6500 : 9000;
+
     const pollSettled = () => {
-      if (contentRevealDone || !networkOnline) return;
+      if (contentRevealDone) return;
+      if (!networkOnline) {
+        if (!hasCachedStage && shellController) {
+          shellController.showCurtainDiagnosticError(
+            'Потеряно соединение с интернетом',
+            'Сеть недоступна во время загрузки медиатеки. Проверьте подключение и нажмите «Повторить попытку».'
+          );
+        }
+        return;
+      }
+      if (checkGuestOnMusicPage()) return;
+
       const elapsed = performance.now() - startedAt;
       const spa = document.getElementById('spa_layout_content');
-      const liveItemsReady =
-        !!spa &&
-        spa.querySelectorAll('[data-testentitytag="audio"], a[href*="/music/playlist/"], a[href*="/music/album/"]')
-          .length > 0;
-      const imgsReady = !hasCachedStage || areVisibleLiveImagesReady(spa) || elapsed >= 2100;
-      const maxWait = hasCachedStage ? 3100 : 880;
-      if (
-        (document.readyState !== 'loading' &&
-          arePageStylesheetsLoaded() &&
-          ((liveItemsReady && imgsReady) || (!hasCachedStage && !!spa))) ||
-        elapsed >= maxWait
-      ) {
+      const liveUiReady = isLiveVkMusicUiReady(spa);
+      const imgsReady = !hasCachedStage || areVisibleLiveImagesReady(spa) || elapsed >= 2200;
+
+      if (document.readyState !== 'loading' && arePageStylesheetsLoaded() && liveUiReady && imgsReady) {
+        vkmLog('INFO', 'CONTENT_REVEAL', `Live music UI revealed cleanly in ${Math.round(elapsed)}ms (cachedStage=${hasCachedStage})`);
         requestAnimationFrame(revealSettledMusicContent);
-      } else {
-        setTimeout(pollSettled, 45);
+        return;
       }
+
+      if (elapsed >= maxWait) {
+        if (liveUiReady) {
+          vkmLog('WARN', 'CONTENT_REVEAL', `Revealing live UI after stylesheet/image timeout (${Math.round(elapsed)}ms)`);
+          requestAnimationFrame(revealSettledMusicContent);
+        } else {
+          const reason = diagnoseLivePageFailure(spa);
+          vkmLog('ERROR', 'CONTENT_REVEAL', `Prevented blank/gray screen (${Math.round(elapsed)}ms): ${reason}`);
+          if (hasCachedStage && document.getElementById('vkm-dom-mirror')) {
+            if (shellController) {
+              shellController.toast(`Не удалось обновить страницу ВК: ${reason}`);
+            }
+          } else if (shellController) {
+            shellController.showCurtainDiagnosticError('Не удалось загрузить страницу медиатеки', reason);
+          }
+        }
+        return;
+      }
+
+      setTimeout(pollSettled, 50);
     };
     pollSettled();
   }
@@ -3985,10 +4313,11 @@ if (isChallengeUrl(initialHref)) {
       document.documentElement.appendChild(host);
 
       shellController = mountCleanShell(sr, ambientCanvas, assets.shellCss || '', {
-        appVersion: assets.appVersion || '2.0.4',
+        appVersion: assets.appVersion || '2.0.5-beta',
         isWin10: !!assets.isWin10,
         onCoverElementLoaded: handleCoverElementLoaded,
         retryConnection: () => ipcRenderer.send('vkm:probe-network'),
+        openLogFile: () => ipcRenderer.send('vkm:open-log-file'),
         cmd: (c) => dispatchCommand(c),
         win: (action) => ipcRenderer.send('window-control', action),
         history: (act) => ipcRenderer.send('nav-history-action', act),
@@ -4017,6 +4346,7 @@ if (isChallengeUrl(initialHref)) {
         }
       });
       window.__vkmDebugPalette = () => (shellController ? shellController.getPaletteSnapshot() : null);
+      window.__vkmShellRef = shellController;
 
       // 1. Изолированная витрина последнего трека (coldStartSeed): НЕ попадает в currentTrackInfo и мгновенно уходит при первом воспроизведении!
       if (assets && assets.lastTrack && assets.lastTrack.title) {
@@ -4124,9 +4454,12 @@ if (isChallengeUrl(initialHref)) {
 
   window.addEventListener('load', () => {
     cacheVkStylesheetsViaRust();
-    const hasMirror = !!(bootSnapshots[getActiveSection()] && bootSnapshots[getActiveSection()].domHtml);
-    if (!hasMirror) {
-      revealSettledMusicContent();
+    const spa = document.getElementById('spa_layout_content');
+    if (!contentRevealDone && isLiveVkMusicUiReady(spa)) {
+      const hasMirror = !!(bootSnapshots[getActiveSection()] && bootSnapshots[getActiveSection()].domHtml);
+      if (!hasMirror) {
+        revealSettledMusicContent();
+      }
     }
   });
 

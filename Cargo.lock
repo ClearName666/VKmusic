@@ -3009,7 +3009,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vkm-core"
-version = "2.0.4"
+version = "2.0.5-beta"
 dependencies = [
  "hex",
  "image",
@@ -3023,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "vkm-installer"
-version = "2.0.4"
+version = "2.0.5-beta"
 dependencies = [
  "image",
  "vkm-core",
@@ -3033,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "vkm-player"
-version = "2.0.4"
+version = "2.0.5-beta"
 dependencies = [
  "image",
  "serde",
@@ -3042,13 +3042,14 @@ dependencies = [
  "tray-icon",
  "url",
  "vkm-core",
+ "windows",
  "windows-sys 0.59.0",
  "wry",
 ]
 
 [[package]]
 name = "vkm-uninstaller"
-version = "2.0.4"
+version = "2.0.5-beta"
 dependencies = [
  "image",
  "vkm-core",

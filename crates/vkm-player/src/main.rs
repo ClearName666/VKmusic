@@ -1,5 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod smtc;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::env;
@@ -25,6 +27,9 @@ use tray_icon::{
     Icon as TrayIconImg, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 use url::Url;
+use vkm_core::logger::{
+    global_log_path, init_global_logger, log_error, log_info, log_warn, reveal_log_file_in_os,
+};
 use vkm_core::nav_guard::{
     is_auth_host, is_challenge_url, NavAction, NavigationGuard, ALLOWED_MUSIC_PREFIXES,
     VK_SOCIAL_HOSTS,
@@ -72,7 +77,7 @@ static EMBEDDED_APP_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
 const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
-const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --enable-features=msWebView2EnableDraggableRegions,HardwareMediaKeyHandling,MediaSessionService,SystemMediaTransportControls,BackForwardCache --autoplay-policy=no-user-gesture-required --disk-cache-size=1073741824 --media-cache-size=536870912 --enable-gpu-rasterization --enable-zero-copy";
+const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,HardwareMediaKeyHandling,SystemMediaTransportControls --enable-features=msWebView2EnableDraggableRegions,MediaSessionService,BackForwardCache --autoplay-policy=no-user-gesture-required --disk-cache-size=1073741824 --media-cache-size=536870912 --enable-gpu-rasterization --enable-zero-copy";
 
 const SELFTEST_MOCK_VK_HTML: &str = r#"<!DOCTYPE html>
 <html><head><meta charset="utf-8"></head><body>
@@ -163,7 +168,7 @@ const OFFLINE_SHELL_HTML: &str = r##"<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>VK Музыка</title></head><body style="background:#000;margin:0;"></body></html>"##;
 
 #[derive(Debug)]
-enum UserEvent {
+pub(crate) enum UserEvent {
     MainIpc(String),
     TrayIpc(String),
     TrayClick(TrayIconEvent),
@@ -174,6 +179,11 @@ enum UserEvent {
     CloseChallengeModal { completed: bool },
     RpcReply { req_id: u64, result: Value },
     PaletteSynced(RgbTriplet),
+    SmtcControl(String),
+    SmtcThumbnailReady {
+        seq: u64,
+        stream_ref: windows::Storage::Streams::RandomAccessStreamReference,
+    },
     UpdateState(UpdateStatePayload),
     UpdateLatestInfo(Option<UpdateInfo>),
     LaunchDownloadedUpdate { exe_path: PathBuf, latest_version: String },
@@ -183,7 +193,7 @@ enum UserEvent {
     SelfTestCompleted(Result<(), String>),
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
@@ -325,8 +335,13 @@ fn build_full_init_script(
         VK_PRELOAD_JS.contains("/* __VKM_MEDIA_HOOK_SPLICE__ */"),
         "VK_PRELOAD_JS must contain __VKM_MEDIA_HOOK_SPLICE__ placeholder"
     );
+    let log_file_str = global_log_path()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
     let boot_assets = json!({
         "appVersion": APP_VERSION,
+        "isBeta": APP_VERSION.contains("beta"),
+        "logFilePath": log_file_str,
         "isWin10": is_win10,
         "isWin11": is_win11,
         "vkCleanCss": VK_CLEAN_CSS,
@@ -441,6 +456,7 @@ struct PlayerRuntime {
     queued_action: Value,
     tray_popup_open_flag: Arc<AtomicBool>,
     tray_state_json: Value,
+    smtc: Option<smtc::SmtcManager>,
 }
 
 fn acquire_single_instance_mutex(after_update: bool) -> Option<HWND> {
@@ -526,7 +542,8 @@ fn register_aumid_for_windows_smtc(paths: &AppPaths) {
         }
     }
 
-    // Если приложение установлено (или уже есть ярлык в меню «Пуск»), обновляем на нем PKEY_AppUserModel_ID
+    // Всегда создаем/обновляем ярлык в меню «Пуск» с PKEY_AppUserModel_ID, чтобы системный плеер Windows 10/11
+    // отображал название «VK Музыка» и фирменную иконку вместо «Неизвестное приложение» (и для установленной, и для портативной сборки).
     if let (Ok(exe), Some(appdata)) = (env::current_exe(), env::var_os("APPDATA").map(PathBuf::from)) {
         let start_lnk = appdata
             .join("Microsoft")
@@ -534,10 +551,12 @@ fn register_aumid_for_windows_smtc(paths: &AppPaths) {
             .join("Start Menu")
             .join("Programs")
             .join("VK Музыка.lnk");
-        if paths.is_installed_build || start_lnk.exists() {
-            let work = exe.parent().unwrap_or(exe.as_path());
-            let _ = create_windows_shortcut(&start_lnk, &exe, work, "VK Музыка — Десктопный плеер");
-        }
+        let work = exe.parent().unwrap_or(exe.as_path());
+        let ok = create_windows_shortcut(&start_lnk, &exe, work, "VK Музыка");
+        log_info(
+            "AUMID",
+            format!("Start Menu shortcut synced ok={ok} path={}", start_lnk.display()),
+        );
     }
 }
 
@@ -569,6 +588,17 @@ fn main() {
 
     let os_profile = detect_windows_os_profile();
     let paths = AppPaths::resolve(custom_test_dir.clone());
+    let logger = init_global_logger(&paths.portable_data_dir);
+    log_info(
+        "BOOT",
+        format!(
+            "=== VK Music v{APP_VERSION} starting (win_build={}, is_win11={}, installed={}, self_test={is_self_test}, log={}) ===",
+            os_profile.build_number,
+            os_profile.is_win11,
+            paths.is_installed_build,
+            logger.log_path().display()
+        ),
+    );
     if !is_self_test {
         cleanup_stale_old_binaries(&paths.app_root_dir);
         register_aumid_for_windows_smtc(&paths);
@@ -892,6 +922,27 @@ fn main() {
         None
     };
 
+    let mut smtc_manager = match smtc::SmtcManager::new(
+        main_window.hwnd(),
+        proxy.clone(),
+        EMBEDDED_APP_PNG,
+    ) {
+        Ok(mgr) => Some(mgr),
+        Err(err) => {
+            log_warn("SMTC", format!("Native SMTC init fallback: {err}"));
+            None
+        }
+    };
+    if let (Some(ref mut mgr), Some(ref lt)) = (&mut smtc_manager, &app_state.last_track) {
+        let mut init_map = serde_json::Map::new();
+        init_map.insert("title".to_string(), json!(lt.title));
+        init_map.insert("artist".to_string(), json!(lt.artist));
+        init_map.insert("cover".to_string(), json!(lt.cover));
+        init_map.insert("isPlaying".to_string(), json!(false));
+        init_map.insert("isBuffering".to_string(), json!(false));
+        mgr.sync_from_media_payload(&init_map, &turbo_cache, &proxy);
+    }
+
     let rt = Rc::new(RefCell::new(PlayerRuntime {
         paths,
         app_state: app_state.clone(),
@@ -921,6 +972,7 @@ fn main() {
             "auraIntensity": app_state.fx.vibrancy,
             "palette": app_state.last_track.as_ref().and_then(|t| t.palette).unwrap_or([[138, 56, 255], [0, 185, 255], [255, 42, 138]]),
         }),
+        smtc: smtc_manager,
     }));
 
     if !is_self_test {
@@ -1052,6 +1104,7 @@ fn main() {
                 }
 
                 UserEvent::NetworkStatusChanged(now_online) => {
+                    log_info("NETWORK", format!("Network reachability changed: online={now_online}"));
                     rt.borrow().is_online.store(now_online, Ordering::SeqCst);
                     emit_to_preload(&main_webview, "vkm:network-status", &json!({ "online": now_online }));
                     if now_online {
@@ -1063,21 +1116,24 @@ fn main() {
                                 .lock()
                                 .map(|g| g.get_music_home_url())
                                 .unwrap_or_else(|_| "https://vk.ru/audio".to_string());
+                            log_info("NETWORK", format!("Reconnecting from offline-shell -> {target}"));
                             let _ = main_webview.load_url(&target);
                         }
                     }
                 }
 
                 UserEvent::MainPageLoaded(url) => {
+                    log_info("NAV_LOADED", format!("MainPageLoaded url={url}"));
                     if is_self_test {
                         return;
                     }
                     if url.starts_with("chrome-error://") {
-                        let in_music = rt.borrow().in_music_session.lock().map(|b| *b).unwrap_or(false);
-                        if in_music {
-                            rt.borrow().is_online.store(false, Ordering::SeqCst);
-                            let _ = main_webview.load_url("http://vkm.localhost/offline-shell");
-                        }
+                        log_error(
+                            "NAV_ERROR",
+                            format!("Chromium error page intercepted ({url}), redirecting to /offline-shell?error=network_failed"),
+                        );
+                        rt.borrow().is_online.store(false, Ordering::SeqCst);
+                        let _ = main_webview.load_url("http://vkm.localhost/offline-shell?error=network_failed");
                         return;
                     }
 
@@ -1332,6 +1388,24 @@ fn main() {
                                     }
                                 }
                             }
+                            "vkm:log" => {
+                                let lvl = payload.get("level").and_then(|v| v.as_str()).unwrap_or("INFO");
+                                let stg = payload.get("stage").and_then(|v| v.as_str()).unwrap_or("JS");
+                                let msg_txt = payload.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                                if !msg_txt.is_empty() {
+                                    let full_stage = format!("JS:{stg}");
+                                    match lvl.to_ascii_uppercase().as_str() {
+                                        "ERROR" => log_error(&full_stage, msg_txt),
+                                        "WARN" => log_warn(&full_stage, msg_txt),
+                                        _ => log_info(&full_stage, msg_txt),
+                                    }
+                                }
+                            }
+                            "vkm:open-log-file" => {
+                                if let Some(p) = global_log_path() {
+                                    let _ = reveal_log_file_in_os(p);
+                                }
+                            }
                             "sync-media-main" => {
                                 if let Some(obj) = payload.as_object() {
                                     let mut r = rt.borrow_mut();
@@ -1343,6 +1417,10 @@ fn main() {
                                     }
                                     if let Some(ai) = obj.get("auraIntensity").and_then(|v| v.as_f64()) {
                                         r.app_state.fx.vibrancy = (ai.round() as u8).clamp(10, 100);
+                                    }
+                                    let tc_clone = r.turbo_cache.clone();
+                                    if let Some(ref mut smtc) = r.smtc {
+                                        smtc.sync_from_media_payload(obj, &tc_clone, &proxy);
                                     }
                                     if let Some(ref tray) = tray_icon_handle {
                                         let t = r.tray_state_json["title"].as_str().unwrap_or("");
@@ -1735,6 +1813,16 @@ fn main() {
                     }
                 }
 
+                UserEvent::SmtcControl(cmd) => {
+                    emit_to_preload(&main_webview, "vkm:command", &json!({ "type": cmd }));
+                }
+
+                UserEvent::SmtcThumbnailReady { seq, stream_ref } => {
+                    if let Some(ref smtc) = rt.borrow().smtc {
+                        smtc.apply_thumbnail(seq, stream_ref);
+                    }
+                }
+
                 UserEvent::UpdateState(payload) => {
                     emit_to_preload(&main_webview, "vkm:update-state", &json!(payload));
                 }
@@ -1834,6 +1922,7 @@ fn close_tray_popup(tray_popup_window: &Window, r: &PlayerRuntime) {
 fn enter_tray_mode(main_window: &Window, main_webview: &WebView, r: &mut PlayerRuntime) {
     // Скрываем нативное окно ОС, НО оставляем дочерний WebView активным внутри скрытого окна,
     // чтобы React/MediaSession ВК мгновенно обновляли треки и обложки в трее (наши 2D-холсты и CSS засыпают через vkm:visibility -> 0% ЦП/ГП!).
+    log_info("TRAY", "Entering background tray sleep mode");
     main_window.set_visible(false);
     emit_to_preload(main_webview, "vkm:visibility", &json!({ "hidden": true, "traySleep": true }));
     r.tray_state_json["windowVisible"] = json!(false);
@@ -1841,11 +1930,20 @@ fn enter_tray_mode(main_window: &Window, main_webview: &WebView, r: &mut PlayerR
 }
 
 fn restore_from_tray_mode(main_window: &Window, main_webview: &WebView, r: &mut PlayerRuntime) {
+    log_info("TRAY", "Restoring player window from background tray mode");
     let _ = main_webview.set_visible(true);
     main_window.set_visible(true);
     main_window.set_minimized(false);
+    let phys = main_window.inner_size();
+    if phys.width > 0 && phys.height > 0 {
+        let _ = main_webview.set_bounds(WryRect {
+            position: PhysicalPosition::new(0, 0).into(),
+            size: PhysicalSize::new(phys.width, phys.height).into(),
+        });
+    }
     main_window.set_focus();
     emit_to_preload(main_webview, "vkm:visibility", &json!({ "hidden": false, "traySleep": false }));
+    emit_to_preload(main_webview, "vkm:request-sync", &json!(true));
     r.tray_state_json["windowVisible"] = json!(true);
 }
 
@@ -2236,7 +2334,138 @@ fn run_e2e_self_test_step(
                 ))));
                 return;
             }
-            let _ = proxy.send_event(UserEvent::RunSelfTestStep(5));
+            if rt.smtc.is_none() {
+                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(
+                    "Native WinRT SmtcManager failed to initialize in self-test!".into(),
+                )));
+                return;
+            }
+            // Уводим плеер в фоновый режим системного трея для проверки отсутствия зависания rAF и таймлайна
+            enter_tray_mode(main_window, main_webview, rt);
+            let p = proxy.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(120));
+                let _ = p.send_event(UserEvent::RunSelfTestStep(12));
+            });
+        }
+        12 => {
+            // Имитируем подмену <audio> через document.createElement('audio') во время долгой работы в трее, затем пробуждаем окно
+            let _ = main_webview.evaluate_script(
+                r#"
+                (() => {
+                    const swapped = document.createElement('audio');
+                    let internalTime = 42;
+                    let syncMutated = false;
+                    Object.defineProperty(swapped, 'duration', { configurable: true, get: () => 240 });
+                    Object.defineProperty(swapped, 'paused', { configurable: true, get: () => false });
+                    Object.defineProperty(swapped, 'ended', { configurable: true, get: () => false });
+                    Object.defineProperty(swapped, 'readyState', { configurable: true, get: () => 4 });
+                    Object.defineProperty(swapped, 'currentSrc', { configurable: true, get: () => 'blob:https://vk.ru/mse-test' });
+                    Object.defineProperty(swapped, 'currentTime', {
+                        configurable: true,
+                        get: () => internalTime,
+                        set: (v) => { syncMutated = true; internalTime = v; }
+                    });
+                    window.__swappedTrayAudio = swapped;
+                    window.__getMseSyncMutated = () => syncMutated;
+                    window.__resetMseSyncMutated = () => { syncMutated = false; };
+                    window.__lastSeekToArg = -1;
+                    navigator.mediaSession.setActionHandler('seekto', (d) => {
+                        window.__lastSeekToArg = d && typeof d.seekTime === 'number' ? d.seekTime : -2;
+                    });
+                    document.body.appendChild(swapped);
+                    swapped.dispatchEvent(new Event('playing', { bubbles: false }));
+                    swapped.dispatchEvent(new Event('timeupdate', { bubbles: false }));
+                })();
+                "#,
+            );
+            restore_from_tray_mode(main_window, main_webview, rt);
+            let p = proxy.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(180));
+                let _ = p.send_event(UserEvent::RunSelfTestStep(13));
+            });
+        }
+        13 => {
+            let p = proxy.clone();
+            main_webview
+                .evaluate_script_with_callback(
+                    r#"
+                    (() => {
+                        const sr = document.getElementById('vkm-neon-shell').shadowRoot;
+                        const rafAlive = !!(window.__vkmShellRef && window.__vkmShellRef.isVisualLoopRunning());
+                        const timeAfterTrayWake = sr.getElementById('t-cur').textContent;
+
+                        // Проверяем перемотку на потоке MSE (blob:) при наличии vkHandlers.seekto:
+                        // должен вызываться ТОЛЬКО seekto без синхронной записи в audio.currentTime!
+                        window.__resetMseSyncMutated();
+                        const bar = sr.getElementById('seek-bar');
+                        const rect = bar.getBoundingClientRect();
+                        const xTarget = rect.left + rect.width * 0.50;
+                        const yMid = rect.top + rect.height * 0.50;
+                        bar.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 2, clientX: xTarget, clientY: yMid }));
+                        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 2, clientX: xTarget, clientY: yMid }));
+                        const seekHandlerTime = window.__lastSeekToArg;
+                        const syncMutatedDuringMseSeek = window.__getMseSyncMutated();
+                        const uiTimeOptimistic = sr.getElementById('t-cur').textContent;
+
+                        // Проверяем бета-маркировку, стеклянный стиль и экран диагностики ошибок с анимированным логотипом
+                        const betaBadge = sr.getElementById('tb-beta-pill') ? sr.getElementById('tb-beta-pill').textContent : '';
+                        const verLabel = sr.getElementById('sp-ver-label') ? sr.getElementById('sp-ver-label').textContent : '';
+                        const hasOpenLogBtn = !!sr.getElementById('sp-open-log');
+                        const titlebarBlur = getComputedStyle(sr.querySelector('.titlebar')).backdropFilter || getComputedStyle(sr.querySelector('.titlebar')).webkitBackdropFilter || '';
+
+                        window.__vkmShellRef.showCurtainDiagnosticError('Сбой теста', 'Тестовая причина ошибки');
+                        const errVisible = !sr.getElementById('cc-err-box').classList.contains('hidden');
+                        const errReasonTxt = sr.getElementById('cc-err-reason').textContent;
+                        const hasLogoBars = sr.querySelectorAll('#cc-logo-orb .vkm-logo-squircle i').length === 5;
+                        window.__vkmShellRef.setCurtainSettled(true);
+
+                        return JSON.stringify({
+                            rafAlive,
+                            timeAfterTrayWake,
+                            seekHandlerTime,
+                            syncMutatedDuringMseSeek,
+                            uiTimeOptimistic,
+                            betaBadge,
+                            verLabel,
+                            hasOpenLogBtn,
+                            hasGlassBlur: titlebarBlur.includes('blur'),
+                            errVisible,
+                            errReasonTxt,
+                            hasLogoBars
+                        });
+                    })()
+                    "#,
+                    move |res| {
+                        let unq: String = serde_json::from_str(&res).unwrap_or(res);
+                        let Ok(v) = serde_json::from_str::<Value>(&unq) else {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Step 13 JSON: {unq}"))));
+                            return;
+                        };
+                        let st = v["seekHandlerTime"].as_f64().unwrap_or(-1.0);
+                        if v["rafAlive"] != json!(true)
+                            || v["timeAfterTrayWake"] != json!("0:42")
+                            || (st - 120.0).abs() > 2.5
+                            || v["syncMutatedDuringMseSeek"] != json!(false)
+                            || v["uiTimeOptimistic"] != json!("2:00")
+                            || v["betaBadge"] != json!("BETA")
+                            || !v["verLabel"].as_str().unwrap_or("").contains("beta")
+                            || v["hasOpenLogBtn"] != json!(true)
+                            || v["hasGlassBlur"] != json!(true)
+                            || v["errVisible"] != json!(true)
+                            || v["errReasonTxt"] != json!("Тестовая причина ошибки")
+                            || v["hasLogoBars"] != json!(true)
+                        {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!(
+                                "Step 13 v2.0.5-beta verification failed: {v}"
+                            ))));
+                            return;
+                        }
+                        let _ = p.send_event(UserEvent::RunSelfTestStep(5));
+                    },
+                )
+                .unwrap();
         }
         5 => {
             // Тест 5: Внутренняя модальная плашка «Подтвердите, что вы не робот» строго внутри интерфейса плеера (без вылета из аккаунта!)
@@ -2392,6 +2621,21 @@ fn run_e2e_self_test_step(
                         }
                         if v["hasCleanAuthBar"] != json!(true) || v["qrVisible"] != json!(true) {
                             let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!("Login screen check failed: {v}"))));
+                            return;
+                        }
+                        let Some(log_path) = global_log_path() else {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err("global_log_path missing".into())));
+                            return;
+                        };
+                        let log_txt = fs::read_to_string(log_path).unwrap_or_default();
+                        if !log_txt.contains("[BOOT]")
+                            || !log_txt.contains("[SMTC]")
+                            || !log_txt.contains("[TRAY]")
+                            || !log_txt.contains("[JS:SEEK]")
+                        {
+                            let _ = p.send_event(UserEvent::SelfTestCompleted(Err(format!(
+                                "Diagnostic log missing expected stage entries! Log content:\n{log_txt}"
+                            ))));
                             return;
                         }
                         let _ = p.send_event(UserEvent::SelfTestCompleted(Ok(())));

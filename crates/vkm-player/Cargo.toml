@@ -19,3 +19,10 @@ tao.workspace = true
 wry.workspace = true
 tray-icon.workspace = true
 windows-sys.workspace = true
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Media",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_System_WinRT",
+] }
