@@ -139,27 +139,59 @@ pub fn reveal_log_file_in_os(log_path: &Path) -> bool {
     false
 }
 
-/// Скрывает чувствительные токены и куки ВК, чтобы лог можно было безопасно изучать и отправлять.
+/// Скрывает чувствительные токены и куки ВК во всех вхождениях строки, чтобы лог можно было безопасно изучать и отправлять.
 pub fn redact_sensitive(raw: &str) -> String {
     let mut out = raw.to_string();
     for key in [
         "remixsid=",
         "remixnsid=",
         "remixstlid=",
+        "remixdsid=",
+        "remixdmgr=",
+        "remixat=",
+        "httoken=",
         "access_token=",
         "refresh_token=",
         "password=",
         "pass=",
     ] {
-        let lower = out.to_ascii_lowercase();
-        if let Some(pos) = lower.find(key) {
-            let val_start = pos + key.len();
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let lower = out[search_from..].to_ascii_lowercase();
+            let Some(rel_pos) = lower.find(key) else {
+                break;
+            };
+            let val_start = search_from + rel_pos + key.len();
             let val_len = out[val_start..]
                 .bytes()
-                .take_while(|b| !matches!(b, b'&' | b';' | b' ' | b'"' | b'\''))
+                .take_while(|b| !matches!(b, b'&' | b';' | b' ' | b'"' | b'\'' | b',' | b'}'))
                 .count();
             if val_len > 0 {
                 out.replace_range(val_start..val_start + val_len, "<REDACTED>");
+                search_from = val_start + "<REDACTED>".len();
+            } else {
+                search_from = val_start;
+            }
+        }
+    }
+    // Также маскируем JSON-поля вида "access_token":"..."
+    for json_key in ["\"access_token\":\"", "\"logout_hash\":\""] {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let lower = out[search_from..].to_ascii_lowercase();
+            let Some(rel_pos) = lower.find(json_key) else {
+                break;
+            };
+            let val_start = search_from + rel_pos + json_key.len();
+            let val_len = out[val_start..]
+                .bytes()
+                .take_while(|&b| b != b'"')
+                .count();
+            if val_len > 0 {
+                out.replace_range(val_start..val_start + val_len, "<REDACTED>");
+                search_from = val_start + "<REDACTED>".len();
+            } else {
+                search_from = val_start;
             }
         }
     }

@@ -14,3 +14,4 @@ hex.workspace = true
 image.workspace = true
 ureq.workspace = true
 native-tls.workspace = true
+windows-sys.workspace = true

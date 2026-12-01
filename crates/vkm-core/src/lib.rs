@@ -1,9 +1,11 @@
 pub mod logger;
 pub mod nav_guard;
 pub mod palette;
+pub mod session_vault;
 pub mod state;
 pub mod turbo_cache;
 pub mod updater;
+pub mod vk_api;
 
 use std::sync::{Arc, OnceLock};
 

@@ -62,6 +62,8 @@ pub struct AppPaths {
     pub is_installed_build: bool,
     pub portable_data_dir: PathBuf,
     pub webview_data_dir: PathBuf,
+    pub session_vault_file: PathBuf,
+    pub migration_marker_file: PathBuf,
     pub state_file: PathBuf,
     pub icon_ico_path: PathBuf,
     pub tray_png_path: PathBuf,
@@ -97,9 +99,10 @@ impl AppPaths {
             app_root_dir.join("user-data")
         };
 
+        let _ = fs::create_dir_all(&portable_data_dir);
         let webview_data_dir = portable_data_dir.join("webview2-profile");
-        let _ = fs::create_dir_all(&webview_data_dir);
-
+        let session_vault_file = portable_data_dir.join("vk-session.dpapi");
+        let migration_marker_file = portable_data_dir.join(".migrated-v21");
         let state_file = portable_data_dir.join("app-state.json");
         let icon_ico_path = app_root_dir.join("assets").join("icon.ico");
         let tray_png_path = app_root_dir.join("assets").join("tray.png");
@@ -109,10 +112,27 @@ impl AppPaths {
             is_installed_build,
             portable_data_dir,
             webview_data_dir,
+            session_vault_file,
+            migration_marker_file,
             state_file,
             icon_ico_path,
             tray_png_path,
         }
+    }
+
+    /// Проверяет, нужно ли выполнить однократную бесшовную миграцию кук из прежнего `webview2-profile`.
+    /// Никогда не срабатывает в `--self-test`, на чистых установках или после создания `vk-session.dpapi`.
+    pub fn should_migrate_legacy_webview_cookies(&self, is_self_test: bool) -> bool {
+        if is_self_test || self.session_vault_file.exists() || self.migration_marker_file.exists() {
+            return false;
+        }
+        let cookies_db = self
+            .webview_data_dir
+            .join("EBWebView")
+            .join("Default")
+            .join("Network")
+            .join("Cookies");
+        cookies_db.metadata().map(|m| m.len() > 0).unwrap_or(false)
     }
 }
 
@@ -158,6 +178,14 @@ impl Default for FxSettings {
 #[serde(rename_all = "camelCase")]
 pub struct LastTrackSnapshot {
     pub audio_id: String,
+    #[serde(default)]
+    pub owner_id: i64,
+    #[serde(default)]
+    pub track_id: i64,
+    #[serde(default)]
+    pub access_key: String,
+    #[serde(default)]
+    pub stream_url: String,
     pub title: String,
     pub artist: String,
     pub cover: String,

@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::io::Cursor;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 
 use image::ImageFormat;
@@ -10,6 +10,7 @@ use tao::event_loop::EventLoopProxy;
 use vkm_core::logger::{log_info, log_warn};
 use vkm_core::state::APP_USER_MODEL_ID;
 use vkm_core::turbo_cache::TurboCache;
+use vkm_core::vk_api::VkTrack;
 use windows::core::{factory, Interface, HSTRING};
 use windows::Foundation::{EventRegistrationToken, IAsyncOperation, TypedEventHandler};
 use windows::Media::{
@@ -73,7 +74,7 @@ struct RawPropertyStoreVtbl {
 }
 
 /// Прописывает `PKEY_AppUserModel_ID` непосредственно в свойства `HWND` главного окна,
-/// чтобы системный медиа-оверлей Windows 10/11 определял карточку как **«VK Музыка»** (а не «Неизвестное приложение»).
+/// чтобы системный медиа-оверлей Windows 10/11 определял карточку как **«VK Музыка»**.
 pub fn stamp_hwnd_app_user_model_id(raw_hwnd: isize, aumid: &str) -> bool {
     if raw_hwnd == 0 {
         return false;
@@ -91,7 +92,7 @@ pub fn stamp_hwnd_app_user_model_id(raw_hwnd: isize, aumid: &str) -> bool {
         let ps = ps_ptr as *mut RawPropertyStore;
         let aumid_w = wide(aumid);
         let pv = RawPropVariantLpwstr {
-            vt: 31, // VT_LPWSTR (синхронно копируется внутри SetValue без вызова CoTaskMemFree)
+            vt: 31, // VT_LPWSTR
             r1: 0,
             r2: 0,
             r3: 0,
@@ -131,7 +132,6 @@ pub fn create_stream_ref_from_bytes(bytes: &[u8]) -> Result<RandomAccessStreamRe
 }
 
 fn ensure_smtc_compatible_image_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
-    // Конвертируем WebP в PNG в памяти, так как старые сборки Windows 10 SMTC не всегда декодируют WebP
     let is_webp = bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
     if !is_webp {
         return None;
@@ -143,52 +143,21 @@ fn ensure_smtc_compatible_image_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decode_base64_data_uri(uri: &str) -> Option<Vec<u8>> {
-    let rest = uri.strip_prefix("data:")?;
-    let (_, b64_part) = rest.split_once(";base64,")?;
-    let mut out = Vec::with_capacity((b64_part.len() * 3) / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u8 = 0;
-    for b in b64_part.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            b' ' | b'\r' | b'\n' | b'\t' => continue,
-            _ => return None,
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
-}
-
 pub struct SmtcManager {
     smtc: SystemMediaTransportControls,
     _button_token: EventRegistrationToken,
-    last_title: String,
-    last_artist: String,
+    last_audio_key: String,
     last_cover: String,
     last_playing: Option<bool>,
     cover_seq: Arc<AtomicU64>,
-    fallback_thumb: Option<RandomAccessStreamReference>,
+    thumb_tx: mpsc::Sender<(u64, String)>,
 }
 
 impl SmtcManager {
     pub fn new(
         raw_hwnd: isize,
         proxy: EventLoopProxy<UserEvent>,
+        turbo_cache: TurboCache,
         app_png_bytes: &[u8],
     ) -> Result<Self, String> {
         let stamped = stamp_hwnd_app_user_model_id(raw_hwnd, APP_USER_MODEL_ID);
@@ -213,6 +182,7 @@ impl SmtcManager {
         let _ = smtc.SetIsNextEnabled(true);
         let _ = smtc.SetIsPreviousEnabled(true);
         let _ = smtc.SetIsStopEnabled(true);
+        let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed);
 
         let proxy_btn = proxy.clone();
         let handler = TypedEventHandler::<
@@ -242,67 +212,71 @@ impl SmtcManager {
             .ButtonPressed(&handler)
             .map_err(|e| format!("ButtonPressed subscribe failed: {e}"))?;
 
-        let fallback_thumb = create_stream_ref_from_bytes(app_png_bytes).ok();
+        let cover_seq = Arc::new(AtomicU64::new(0));
+        let (thumb_tx, thumb_rx) = mpsc::channel::<(u64, String)>();
+        let seq_bg = cover_seq.clone();
+        let fallback_bytes = app_png_bytes.to_vec();
 
-        if let Ok(updater) = smtc.DisplayUpdater() {
-            let _ = updater.SetType(MediaPlaybackType::Music);
-            let _ = updater.SetAppMediaId(&HSTRING::from(APP_USER_MODEL_ID));
-            if let Ok(music) = updater.MusicProperties() {
-                let _ = music.SetTitle(&HSTRING::from("VK Музыка"));
-                let _ = music.SetArtist(&HSTRING::from("Готов к воспроизведению"));
-                let _ = music.SetAlbumTitle(&HSTRING::from("VK Музыка"));
-            }
-            if let Some(ref fb) = fallback_thumb {
-                let _ = updater.SetThumbnail(fb);
-            }
-            let _ = updater.Update();
-        }
-        let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Paused);
+        // Единый коалесцирующий MTA-поток обложек SMTC (0 лишних потоков и 0 блокировок STA!)
+        thread::Builder::new()
+            .name("vkm-smtc-thumb".to_string())
+            .spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(null(), 0);
+                }
+                while let Ok((mut seq, mut url)) = thumb_rx.recv() {
+                    // Если пришло несколько переключений подряд — берём только самое свежее
+                    while let Ok((newer_seq, newer_url)) = thumb_rx.try_recv() {
+                        seq = newer_seq;
+                        url = newer_url;
+                    }
+                    if seq != seq_bg.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let bytes_opt = if url.is_empty() {
+                        Some(fallback_bytes.clone())
+                    } else {
+                        turbo_cache
+                            .fetch_or_cache_image(&url)
+                            .map(|(_, b, _)| b)
+                            .or_else(|| Some(fallback_bytes.clone()))
+                    };
+                    if let Some(bytes) = bytes_opt {
+                        match create_stream_ref_from_bytes(&bytes) {
+                            Ok(stream_ref) => {
+                                let _ = proxy.send_event(UserEvent::SmtcThumbnailReady { seq, stream_ref });
+                            }
+                            Err(err) => {
+                                log_warn("SMTC", format!("Cover stream encode failed: {err}"));
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
 
         log_info("SMTC", "Native WinRT SystemMediaTransportControls initialized cleanly");
 
         Ok(Self {
             smtc,
             _button_token: token,
-            last_title: String::new(),
-            last_artist: String::new(),
+            last_audio_key: String::new(),
             last_cover: String::new(),
             last_playing: None,
-            cover_seq: Arc::new(AtomicU64::new(0)),
-            fallback_thumb,
+            cover_seq,
+            thumb_tx,
         })
     }
 
-    /// Атомарно и бесшовно обновляет метаданные трека в системном плеере Windows (БЕЗ пересоздания и пропадания карточки!).
-    pub fn sync_from_media_payload(
-        &mut self,
-        payload: &serde_json::Map<String, serde_json::Value>,
-        turbo_cache: &TurboCache,
-        proxy: &EventLoopProxy<UserEvent>,
-    ) {
-        let title_raw = payload
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let artist_raw = payload
-            .get("artist")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let cover_raw = payload
-            .get("cover")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let is_playing = payload
-            .get("isPlaying")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let is_buffering = payload
-            .get("isBuffering")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+    /// Бесшовно обновляет карточку в медиа-оверлее Windows 10/11 без её пропадания при переключении трека.
+    pub fn sync_track(&mut self, track: Option<&VkTrack>, is_playing: bool, is_buffering: bool) {
+        let Some(tr) = track else {
+            if self.last_playing != Some(false) {
+                self.last_playing = Some(false);
+                let _ = self.smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed);
+            }
+            return;
+        };
 
         let effective_playing = is_playing || (is_buffering && self.last_playing == Some(true));
         if self.last_playing != Some(effective_playing) {
@@ -316,77 +290,29 @@ impl SmtcManager {
             let _ = self.smtc.SetPlaybackStatus(status);
         }
 
-        let is_placeholder_title =
-            title_raw.is_empty() || title_raw == "VK Музыка" || title_raw == "VK Музыка готова";
-        if is_placeholder_title {
-            return;
-        }
-
-        let clean_artist = if artist_raw.is_empty()
-            || artist_raw == "Включите любой трек или нажмите ▶"
-            || artist_raw == "Готов к воспроизведению"
-        {
-            "VK Музыка"
-        } else {
-            artist_raw
-        };
-
-        let meta_changed = title_raw != self.last_title || clean_artist != self.last_artist;
-        let cover_changed = !cover_raw.is_empty() && cover_raw != self.last_cover;
-
-        if meta_changed {
-            self.last_title = title_raw.to_string();
-            self.last_artist = clean_artist.to_string();
+        let key = tr.audio_key();
+        if key != self.last_audio_key {
+            self.last_audio_key = key;
             if let Ok(updater) = self.smtc.DisplayUpdater() {
                 let _ = updater.SetType(MediaPlaybackType::Music);
                 let _ = updater.SetAppMediaId(&HSTRING::from(APP_USER_MODEL_ID));
                 if let Ok(music) = updater.MusicProperties() {
-                    let _ = music.SetTitle(&HSTRING::from(title_raw));
-                    let _ = music.SetArtist(&HSTRING::from(clean_artist));
+                    let _ = music.SetTitle(&HSTRING::from(tr.title.as_str()));
+                    let _ = music.SetArtist(&HSTRING::from(tr.artist.as_str()));
                     let _ = music.SetAlbumTitle(&HSTRING::from("VK Музыка"));
-                }
-                if cover_raw.is_empty() {
-                    if let Some(ref fb) = self.fallback_thumb {
-                        let _ = updater.SetThumbnail(fb);
-                    }
-                    self.last_cover.clear();
                 }
                 let _ = updater.Update();
             }
             log_info(
                 "SMTC",
-                format!("Updated card seamlessly: '{clean_artist} — {title_raw}' (playing={effective_playing})"),
+                format!("Updated card seamlessly: '{} — {}' (playing={effective_playing})", tr.artist, tr.title),
             );
         }
 
-        if cover_changed {
-            self.last_cover = cover_raw.to_string();
+        if tr.cover_url != self.last_cover || self.cover_seq.load(Ordering::SeqCst) == 0 {
+            self.last_cover = tr.cover_url.clone();
             let seq = self.cover_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let url_owned = cover_raw.to_string();
-            let tc = turbo_cache.clone();
-            let p = proxy.clone();
-
-            thread::spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(null(), 0);
-                }
-                let raw_bytes = if url_owned.starts_with("data:") {
-                    decode_base64_data_uri(&url_owned)
-                } else {
-                    tc.fetch_or_cache_image(&url_owned).map(|(_, bytes, _)| bytes)
-                };
-
-                if let Some(bytes) = raw_bytes {
-                    match create_stream_ref_from_bytes(&bytes) {
-                        Ok(stream_ref) => {
-                            let _ = p.send_event(UserEvent::SmtcThumbnailReady { seq, stream_ref });
-                        }
-                        Err(err) => {
-                            log_warn("SMTC", format!("Cover stream encode failed: {err}"));
-                        }
-                    }
-                }
-            });
+            let _ = self.thumb_tx.send((seq, tr.cover_url.clone()));
         }
     }
 

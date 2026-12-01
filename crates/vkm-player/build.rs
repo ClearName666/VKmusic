@@ -23,13 +23,13 @@ fn find_webview2_loader_dll(cargo_home: &Path) -> Option<PathBuf> {
 }
 
 fn compile_utf16_rc(icon_path: &Path, out_dir: &Path, file_desc: &str, orig_name: &str) {
-    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.0.5-beta".to_string());
+    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.1.0-beta".to_string());
     let base_ver = ver.split('-').next().unwrap_or(&ver);
     let parts: Vec<u32> = base_ver.split('.').map(|s| s.parse().unwrap_or(0)).collect();
     let (maj, min, pat) = (
         *parts.first().unwrap_or(&2),
-        *parts.get(1).unwrap_or(&0),
-        *parts.get(2).unwrap_or(&5),
+        *parts.get(1).unwrap_or(&1),
+        *parts.get(2).unwrap_or(&0),
     );
     let ico_escaped = icon_path.to_string_lossy().replace('\\', "\\\\");
     let rc_text = format!(
@@ -82,11 +82,6 @@ fn compile_utf16_rc(icon_path: &Path, out_dir: &Path, file_desc: &str, orig_name
 
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/icon.ico");
-    println!("cargo:rerun-if-changed=ui/vk-clean.css");
-    println!("cargo:rerun-if-changed=ui/shell.css");
-    println!("cargo:rerun-if-changed=ui/vk-media-hook.js");
-    println!("cargo:rerun-if-changed=ui/vk-preload.js");
-    println!("cargo:rerun-if-changed=ui/tray.html");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
