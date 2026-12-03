@@ -3,6 +3,7 @@
 mod audio_engine;
 mod auth_modal;
 mod d2d_kit;
+mod demo_screenshots;
 mod smtc;
 mod tray_menu;
 mod ui_d2d;
@@ -44,12 +45,16 @@ use vkm_core::updater::{
     UpdateStatePayload,
 };
 use vkm_core::vk_api::{
-    SectionKind, VkApiClient, VkApiError, VkPlaylist, VkSectionView, VkTrack,
+    SectionKind, SectionPageCursor, VkApiClient, VkApiError, VkPlaylist, VkSectionView, VkTrack,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, POINT, RECT,
 };
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
 };
@@ -61,7 +66,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTT
 use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
-    SetForegroundWindow, ShowWindow, SystemParametersInfoW, SPI_GETWORKAREA, SW_RESTORE,
+    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_TOP,
+    SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE,
 };
 
 use audio_engine::AudioEngine;
@@ -93,6 +99,11 @@ pub(crate) enum UserEvent {
         background_warm: bool,
         result: Result<VkSectionView, VkApiError>,
     },
+    SectionMoreLoaded {
+        req_seq: u64,
+        kind: SectionKind,
+        result: Result<(Vec<VkTrack>, SectionPageCursor), VkApiError>,
+    },
     VkMixBatchLoaded {
         start_immediately: bool,
         result: Result<Vec<VkTrack>, VkApiError>,
@@ -118,6 +129,7 @@ pub(crate) enum UserEvent {
         reason: String,
     },
     SmtcControl(String),
+    SmtcSeek(f64),
     SmtcThumbnailReady {
         seq: u64,
         stream_ref: windows::Storage::Streams::RandomAccessStreamReference,
@@ -309,6 +321,83 @@ fn check_internet_reachable(timeout_ms: u64) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Clone, Copy)]
+enum WindowSizeMode {
+    Normal,
+    MaximizedWorkArea { restore_rect: RECT },
+    FullscreenMonitor { restore_rect: RECT },
+}
+
+unsafe fn monitor_rects_for_hwnd(raw_hwnd: isize) -> Option<(RECT, RECT)> {
+    let hwnd = raw_hwnd as HWND;
+    let hmon: HMONITOR = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if hmon.is_null() {
+        return None;
+    }
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(hmon, &mut mi) == 0 {
+        return None;
+    }
+    Some((mi.rcWork, mi.rcMonitor))
+}
+
+unsafe fn validated_restore_rect(r: RECT, fallback_work: RECT) -> RECT {
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w >= 420 && h >= 360 && !MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_null() {
+        return r;
+    }
+    let fw = (fallback_work.right - fallback_work.left).max(640);
+    let fh = (fallback_work.bottom - fallback_work.top).max(480);
+    let rw = w.clamp(640, (fw - 48).max(640));
+    let rh = h.clamp(480, (fh - 48).max(480));
+    let rx = fallback_work.left + (fw - rw) / 2;
+    let ry = fallback_work.top + (fh - rh) / 2;
+    RECT {
+        left: rx,
+        top: ry,
+        right: rx + rw,
+        bottom: ry + rh,
+    }
+}
+
+unsafe fn set_hwnd_rect(raw_hwnd: isize, r: RECT) {
+    let _ = SetWindowPos(
+        raw_hwnd as HWND,
+        HWND_TOP,
+        r.left,
+        r.top,
+        (r.right - r.left).max(100),
+        (r.bottom - r.top).max(100),
+        SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+    );
+}
+
+fn upgrade_legacy_section_cursor(view: &mut VkSectionView, kind: &SectionKind) {
+    if view.cursor.can_load_more || view.tracks.is_empty() {
+        return;
+    }
+    match kind {
+        SectionKind::General | SectionKind::Explore => {
+            view.cursor.can_load_more = true;
+        }
+        SectionKind::MyMusic | SectionKind::Playlist { .. } => {
+            if view.cursor.next_offset == 0 && view.tracks.len() >= 100 {
+                view.cursor.next_offset = view.tracks.len() as u32;
+                view.cursor.can_load_more = true;
+            }
+        }
+        SectionKind::Search { .. } | SectionKind::Podcasts { .. } => {
+            if view.cursor.next_offset == 0 {
+                view.cursor.next_offset = view.tracks.len() as u32;
+                view.cursor.can_load_more = true;
+            }
+        }
+        _ => {}
+    }
+}
+
 struct RamSectionEntry {
     view: Arc<VkSectionView>,
     fetched_at: Option<Instant>,
@@ -333,8 +422,10 @@ struct AppController {
     nav_back_stack: Vec<SectionKind>,
     nav_fwd_stack: Vec<SectionKind>,
     section_req_seq: u64,
+    load_more_seq: u64,
     active_section: Option<Arc<VkSectionView>>,
     is_loading_section: bool,
+    is_loading_more: bool,
     section_error: Option<String>,
 
     queue: Vec<VkTrack>,
@@ -346,6 +437,7 @@ struct AppController {
 
     window_visible: bool,
     is_mini_mode: bool,
+    window_mode: WindowSizeMode,
     normal_size: LogicalSize<f64>,
     is_online: bool,
     reconnected_flash: bool,
@@ -367,6 +459,10 @@ impl AppController {
         self.ui.current_palette_u8()
     }
 
+    fn is_effectively_maximized(&self, main_window: &Window) -> bool {
+        !matches!(self.window_mode, WindowSizeMode::Normal) || main_window.is_maximized()
+    }
+
     fn refresh_cache_label(&mut self) {
         self.cache_size_label = self.turbo_cache.get_cache_stats().formatted;
     }
@@ -384,7 +480,8 @@ impl AppController {
             },
         ] {
             let key = kind.cache_key();
-            if let Some(view) = self.turbo_cache.load_typed_section::<VkSectionView>(&key) {
+            if let Some(mut view) = self.turbo_cache.load_typed_section::<VkSectionView>(&key) {
+                upgrade_legacy_section_cursor(&mut view, &kind);
                 self.ram_sections.insert(
                     key,
                     RamSectionEntry {
@@ -412,6 +509,10 @@ impl AppController {
             self.nav_fwd_stack.clear();
         }
 
+        // Сбрасываем предыдущую подгрузку страницы при смене раздела
+        self.is_loading_more = false;
+        self.load_more_seq = self.load_more_seq.wrapping_add(1);
+
         // Запускаем плавный стеклянный iOS-переход между старым и новым разделом!
         self.ui
             .begin_section_transition(prev_kind, self.active_section.clone(), &kind);
@@ -431,7 +532,10 @@ impl AppController {
                     fresh_in_ram = true;
                 }
             }
-        } else if let Some(disk_view) = self.turbo_cache.load_typed_section::<VkSectionView>(&key) {
+        } else if let Some(mut disk_view) =
+            self.turbo_cache.load_typed_section::<VkSectionView>(&key)
+        {
+            upgrade_legacy_section_cursor(&mut disk_view, &kind);
             let arc_v = Arc::new(disk_view);
             self.active_section = Some(arc_v.clone());
             self.ram_sections.insert(
@@ -610,6 +714,7 @@ impl AppController {
             Some(false) => self.audio.set_playing(false),
             None => self.audio.toggle_play(),
         }
+        self.sync_smtc();
     }
 
     fn advance_track(&mut self, forward: bool, natural_end: bool, proxy: &EventLoopProxy<UserEvent>) {
@@ -672,6 +777,7 @@ impl AppController {
             }
         } else if self.audio.current_pos_secs() > 3.5 {
             self.audio.seek_seconds(0.0);
+            self.sync_smtc();
             return;
         } else if self.queue_idx > 0 {
             self.queue_idx - 1
@@ -699,14 +805,210 @@ impl AppController {
         self.app_state.save(&self.paths.state_file);
     }
 
+    fn maybe_trigger_infinite_scroll(&mut self, proxy: &EventLoopProxy<UserEvent>) {
+        if self.is_self_test || self.is_mini_mode || !self.vk_api.has_session() {
+            return;
+        }
+        let can_more = self
+            .active_section
+            .as_ref()
+            .map_or(false, |s| s.cursor.can_load_more && s.tracks.len() < 900);
+        if self
+            .ui
+            .should_request_more_tracks(can_more, self.is_loading_more, self.is_loading_section)
+        {
+            self.spawn_load_more_tracks(proxy);
+        }
+    }
+
+    fn spawn_load_more_tracks(&mut self, proxy: &EventLoopProxy<UserEvent>) {
+        let Some(ref sec) = self.active_section else {
+            return;
+        };
+        if !sec.cursor.can_load_more || self.is_loading_more || self.is_loading_section {
+            return;
+        }
+        self.is_loading_more = true;
+        self.load_more_seq = self.load_more_seq.wrapping_add(1);
+        let req_seq = self.load_more_seq;
+        let kind = self.active_kind.clone();
+        let cursor = sec.cursor.clone();
+        let api = self.vk_api.clone();
+        let p = proxy.clone();
+
+        thread::spawn(move || {
+            let result = api.fetch_section_more(&kind, &cursor);
+            let _ = p.send_event(UserEvent::SectionMoreLoaded {
+                req_seq,
+                kind,
+                result,
+            });
+        });
+    }
+
+    fn effective_duration_secs(&self) -> f64 {
+        let ad = self.audio.duration_secs();
+        if ad > 0.5 && ad.is_finite() {
+            ad
+        } else {
+            self.current_track
+                .as_ref()
+                .map_or(0.0, |t| f64::from(t.duration))
+        }
+    }
+
     fn sync_smtc(&mut self) {
+        let dur = self.effective_duration_secs();
+        let pos = self.audio.current_pos_secs();
+        let rate = self.app_state.playback_rate;
         if let Some(ref mut smtc) = self.smtc {
             smtc.sync_track(
                 self.current_track.as_ref(),
                 self.audio.is_playing(),
                 self.audio.is_buffering(),
+                pos,
+                dur,
+                rate,
             );
         }
+    }
+
+    fn sync_smtc_timeline_only(&mut self) {
+        if self.current_track.is_none() {
+            return;
+        }
+        let dur = self.effective_duration_secs();
+        let pos = self.audio.current_pos_secs();
+        if let Some(ref mut smtc) = self.smtc {
+            smtc.sync_timeline(self.current_track.as_ref(), pos, dur);
+        }
+    }
+
+    fn toggle_maximize_work_area(&mut self, main_window: &Window) {
+        if self.is_mini_mode {
+            self.toggle_mini_mode(main_window);
+        }
+        if main_window.is_maximized() {
+            main_window.set_maximized(false);
+        }
+        let hwnd = main_window.hwnd() as isize;
+        let (rc_work, _) =
+            unsafe { monitor_rects_for_hwnd(hwnd) }.unwrap_or_else(|| (get_primary_work_area(), get_primary_work_area()));
+
+        match self.window_mode {
+            WindowSizeMode::MaximizedWorkArea { restore_rect }
+            | WindowSizeMode::FullscreenMonitor { restore_rect } => {
+                let target = unsafe { validated_restore_rect(restore_rect, rc_work) };
+                self.window_mode = WindowSizeMode::Normal;
+                apply_dwm_window_theme(hwnd as _, self.is_win11, true);
+                unsafe { set_hwnd_rect(hwnd, target) };
+                self.ui.on_resize(main_window);
+            }
+            WindowSizeMode::Normal => {
+                let mut cur = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1280,
+                    bottom: 820,
+                };
+                unsafe {
+                    let _ = GetWindowRect(hwnd as _, &mut cur);
+                }
+                self.window_mode = WindowSizeMode::MaximizedWorkArea { restore_rect: cur };
+                apply_dwm_window_theme(hwnd as _, self.is_win11, false);
+                unsafe { set_hwnd_rect(hwnd, rc_work) };
+                self.ui.on_resize(main_window);
+            }
+        }
+        main_window.request_redraw();
+    }
+
+    fn toggle_fullscreen_monitor(&mut self, main_window: &Window) {
+        if self.is_mini_mode {
+            self.toggle_mini_mode(main_window);
+        }
+        if main_window.is_maximized() {
+            main_window.set_maximized(false);
+        }
+        let hwnd = main_window.hwnd() as isize;
+        let (rc_work, rc_mon) =
+            unsafe { monitor_rects_for_hwnd(hwnd) }.unwrap_or_else(|| (get_primary_work_area(), get_primary_work_area()));
+
+        match self.window_mode {
+            WindowSizeMode::FullscreenMonitor { restore_rect } => {
+                let target = unsafe { validated_restore_rect(restore_rect, rc_work) };
+                self.window_mode = WindowSizeMode::Normal;
+                apply_dwm_window_theme(hwnd as _, self.is_win11, true);
+                unsafe { set_hwnd_rect(hwnd, target) };
+                self.ui.on_resize(main_window);
+            }
+            WindowSizeMode::MaximizedWorkArea { restore_rect } => {
+                self.window_mode = WindowSizeMode::FullscreenMonitor { restore_rect };
+                apply_dwm_window_theme(hwnd as _, self.is_win11, false);
+                unsafe { set_hwnd_rect(hwnd, rc_mon) };
+                self.ui.on_resize(main_window);
+            }
+            WindowSizeMode::Normal => {
+                let mut cur = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1280,
+                    bottom: 820,
+                };
+                unsafe {
+                    let _ = GetWindowRect(hwnd as _, &mut cur);
+                }
+                self.window_mode = WindowSizeMode::FullscreenMonitor { restore_rect: cur };
+                apply_dwm_window_theme(hwnd as _, self.is_win11, false);
+                unsafe { set_hwnd_rect(hwnd, rc_mon) };
+                self.ui.on_resize(main_window);
+            }
+        }
+        main_window.request_redraw();
+    }
+
+    fn restore_for_titlebar_drag_if_maximized(&mut self, main_window: &Window) {
+        let restore_rect = match self.window_mode {
+            WindowSizeMode::MaximizedWorkArea { restore_rect }
+            | WindowSizeMode::FullscreenMonitor { restore_rect } => restore_rect,
+            WindowSizeMode::Normal => return,
+        };
+        let hwnd = main_window.hwnd() as isize;
+        let (rc_work, _) =
+            unsafe { monitor_rects_for_hwnd(hwnd) }.unwrap_or_else(|| (get_primary_work_area(), get_primary_work_area()));
+        let valid = unsafe { validated_restore_rect(restore_rect, rc_work) };
+        let rw = (valid.right - valid.left).max(480);
+        let rh = (valid.bottom - valid.top).max(420);
+
+        let mut pt = POINT {
+            x: rc_work.left + 300,
+            y: rc_work.top + 20,
+        };
+        let mut cur_win = rc_work;
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            let _ = GetWindowRect(hwnd as _, &mut cur_win);
+        }
+        let cur_w = (cur_win.right - cur_win.left).max(1) as f64;
+        let ratio = ((pt.x - cur_win.left) as f64 / cur_w).clamp(0.12, 0.88);
+        let nx = (pt.x - (f64::from(rw) * ratio).round() as i32)
+            .clamp(rc_work.left, (rc_work.right - rw).max(rc_work.left));
+        let ny = (pt.y - 20).max(rc_work.top);
+
+        self.window_mode = WindowSizeMode::Normal;
+        apply_dwm_window_theme(hwnd as _, self.is_win11, true);
+        unsafe {
+            set_hwnd_rect(
+                hwnd,
+                RECT {
+                    left: nx,
+                    top: ny,
+                    right: nx + rw,
+                    bottom: ny + rh,
+                },
+            );
+        }
+        self.ui.on_resize(main_window);
     }
 
     fn enter_tray_mode(&mut self, main_window: &Window, tray_window: &Window) {
@@ -736,11 +1038,15 @@ impl AppController {
     }
 
     fn toggle_mini_mode(&mut self, main_window: &Window) {
-        self.is_mini_mode = !self.is_mini_mode;
-        if self.is_mini_mode {
-            if main_window.is_maximized() {
+        if !self.is_mini_mode && self.is_effectively_maximized(main_window) {
+            if !matches!(self.window_mode, WindowSizeMode::Normal) {
+                self.toggle_maximize_work_area(main_window);
+            } else {
                 main_window.set_maximized(false);
             }
+        }
+        self.is_mini_mode = !self.is_mini_mode;
+        if self.is_mini_mode {
             main_window.set_resizable(true);
             main_window.set_min_inner_size(Some(LogicalSize::new(400.0, 154.0)));
             main_window.set_always_on_top(true);
@@ -799,6 +1105,24 @@ fn main() {
     }
 
     let args: Vec<String> = env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--capture-demo-screenshots") {
+        let out_dir = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("docs/screenshots"));
+        unsafe {
+            let _ = windows_sys::Win32::System::Com::CoInitializeEx(core::ptr::null(), 2);
+        }
+        let factories =
+            D2dSharedFactories::new().expect("Initialize Direct2D factories for screenshots");
+        if let Err(e) = demo_screenshots::export_clean_demo_screenshots(&factories, &out_dir) {
+            eprintln!("Screenshot export failed: {e}");
+            std::process::exit(1);
+        }
+        println!("Exported clean demo screenshots to {}", out_dir.display());
+        std::process::exit(0);
+    }
+
     let is_self_test = args.iter().any(|a| a == "--self-test");
     let start_hidden = args.iter().any(|a| a == "--hidden") && !is_self_test;
 
@@ -1113,8 +1437,10 @@ fn main() {
         nav_back_stack: Vec::new(),
         nav_fwd_stack: Vec::new(),
         section_req_seq: 0,
+        load_more_seq: 0,
         active_section: None,
         is_loading_section: false,
+        is_loading_more: false,
         section_error: None,
         queue: Vec::new(),
         queue_idx: 0,
@@ -1124,6 +1450,7 @@ fn main() {
         rng_state: 0x9E37_79B9_7F4A_7C15 ^ (std::process::id() as u64),
         window_visible: !start_hidden,
         is_mini_mode: false,
+        window_mode: WindowSizeMode::Normal,
         normal_size,
         is_online: online_now,
         reconnected_flash: false,
@@ -1214,7 +1541,7 @@ fn main() {
                         WindowEvent::Resized(phys_sz) => {
                             ctrl.ui.on_resize(&main_window);
                             if !ctrl.is_mini_mode
-                                && !main_window.is_maximized()
+                                && !ctrl.is_effectively_maximized(&main_window)
                                 && phys_sz.width > 100
                                 && phys_sz.height > 100
                             {
@@ -1232,7 +1559,7 @@ fn main() {
                         }
                         WindowEvent::Moved(pos) => {
                             if !ctrl.is_mini_mode
-                                && !main_window.is_maximized()
+                                && !ctrl.is_effectively_maximized(&main_window)
                                 && pos.x > -10000
                                 && pos.y > -10000
                             {
@@ -1262,6 +1589,8 @@ fn main() {
                         }
                         WindowEvent::KeyboardInput { event: kev, .. } => {
                             let pressed = kev.state == ElementState::Pressed;
+                            let is_fs =
+                                matches!(ctrl.window_mode, WindowSizeMode::FullscreenMonitor { .. });
                             interaction_boost_until = Instant::now() + Duration::from_millis(900);
                             next_frame_at = Instant::now();
                             main_keep_animating = true;
@@ -1271,6 +1600,7 @@ fn main() {
                                 &kev.logical_key,
                                 kev.text.as_deref(),
                                 pressed,
+                                is_fs,
                             ) {
                                 dispatch_ui_action(
                                     act,
@@ -1312,14 +1642,10 @@ fn main() {
                             ..
                         } => {
                             let pressed = state == ElementState::Pressed;
-                            let dur = ctrl.audio.duration_secs().max(
-                                ctrl.current_track
-                                    .as_ref()
-                                    .map_or(0.0, |t| f64::from(t.duration)),
-                            );
+                            let dur = ctrl.effective_duration_secs();
                             let fx = ctrl.app_state.fx.clone();
                             let is_mini = ctrl.is_mini_mode;
-                            let is_max = main_window.is_maximized();
+                            let is_max = ctrl.is_effectively_maximized(&main_window);
                             if ctrl.ui.settings_open && pressed {
                                 ctrl.refresh_cache_label();
                             }
@@ -1332,6 +1658,31 @@ fn main() {
                             {
                                 dispatch_ui_action(
                                     act,
+                                    &mut ctrl,
+                                    &main_window,
+                                    &tray_popup_window,
+                                    elwt,
+                                    &proxy,
+                                );
+                            }
+                        }
+                        WindowEvent::MouseInput {
+                            state: ElementState::Pressed,
+                            button: TaoMouseButton::Other(btn_id @ (1 | 2)),
+                            ..
+                        } => {
+                            if !ctrl.is_mini_mode && !ctrl.ui.is_dragging() {
+                                interaction_boost_until =
+                                    Instant::now() + Duration::from_millis(900);
+                                next_frame_at = Instant::now();
+                                main_keep_animating = true;
+                                let nav_act = if btn_id == 1 {
+                                    UiAction::NavBack
+                                } else {
+                                    UiAction::NavForward
+                                };
+                                dispatch_ui_action(
+                                    nav_act,
                                     &mut ctrl,
                                     &main_window,
                                     &tray_popup_window,
@@ -1364,6 +1715,7 @@ fn main() {
                                         &proxy,
                                     );
                                 }
+                                ctrl.maybe_trigger_infinite_scroll(&proxy);
                             }
                         }
                         _ => {}
@@ -1461,27 +1813,28 @@ fn main() {
                             None
                         }
                     });
-                    let dur_secs = {
-                        let ad = ctrl.audio.duration_secs();
-                        if ad > 0.5 {
-                            ad
-                        } else {
-                            ctrl.current_track
-                                .as_ref()
-                                .map_or(0.0, |t| f64::from(t.duration))
-                        }
-                    };
+                    let dur_secs = ctrl.effective_duration_secs();
+                    let can_load_more = ctrl
+                        .active_section
+                        .as_ref()
+                        .map_or(false, |s| s.cursor.can_load_more && s.tracks.len() < 900);
+                    let is_max = matches!(ctrl.window_mode, WindowSizeMode::MaximizedWorkArea { .. })
+                        || main_window.is_maximized();
+                    let is_fs = matches!(ctrl.window_mode, WindowSizeMode::FullscreenMonitor { .. });
                     let vm = PlayerViewModel {
                         active_kind: &ctrl.active_kind,
                         can_go_back: !ctrl.nav_back_stack.is_empty(),
                         can_go_forward: !ctrl.nav_fwd_stack.is_empty(),
                         section: ctrl.active_section.as_ref(),
                         is_loading_section: ctrl.is_loading_section,
+                        is_loading_more: ctrl.is_loading_more,
+                        can_load_more,
                         section_error: ctrl.section_error.as_deref(),
                         has_session: ctrl.vk_api.has_session() || ctrl.is_self_test,
                         is_online: ctrl.is_online,
                         reconnected_flash: ctrl.reconnected_flash,
                         current_track: ctrl.current_track.as_ref(),
+                        is_vk_mix_active: ctrl.is_vk_mix_queue && ctrl.current_track.is_some(),
                         is_playing: ctrl.audio.is_playing(),
                         is_buffering: ctrl.audio.is_buffering(),
                         pos_secs: ctrl.audio.current_pos_secs(),
@@ -1496,6 +1849,8 @@ fn main() {
                         cache_size_label: &ctrl.cache_size_label,
                         update_state: ctrl.update_state.as_ref(),
                         is_mini_mode: ctrl.is_mini_mode,
+                        is_maximized: is_max,
+                        is_fullscreen: is_fs,
                         is_win10: ctrl.is_win10,
                     };
 
@@ -1505,6 +1860,7 @@ fn main() {
                     let frame_t1 = Instant::now();
                     main_keep_animating = keep_anim;
                     main_high_fps = high_fps_ui;
+                    ctrl.maybe_trigger_infinite_scroll(&proxy);
 
                     let in_boost = frame_t1 < interaction_boost_until || high_fps_ui;
                     if in_boost {
@@ -1703,6 +2059,85 @@ fn main() {
                     }
                 }
 
+                UserEvent::SectionMoreLoaded {
+                    req_seq,
+                    kind,
+                    result,
+                } => {
+                    if req_seq != ctrl.load_more_seq || ctrl.active_kind != kind {
+                        return;
+                    }
+                    ctrl.is_loading_more = false;
+                    match result {
+                        Ok((more_tracks, mut next_cursor)) => {
+                            if let Some(ref cur_sec) = ctrl.active_section {
+                                let mut cloned = (**cur_sec).clone();
+                                let mut existing: HashSet<String> =
+                                    cloned.tracks.iter().map(|t| t.audio_key()).collect();
+                                let first_new_idx = cloned.tracks.len();
+                                let mut appended = Vec::new();
+                                for tr in more_tracks {
+                                    if cloned.tracks.len() >= 900 {
+                                        next_cursor.can_load_more = false;
+                                        break;
+                                    }
+                                    if existing.insert(tr.audio_key()) {
+                                        appended.push(tr.clone());
+                                        cloned.tracks.push(tr);
+                                    }
+                                }
+                                cloned.cursor = next_cursor;
+                                let new_total = cloned.tracks.len();
+                                let arc_v = Arc::new(cloned);
+                                ctrl.ram_sections.insert(
+                                    kind.cache_key(),
+                                    RamSectionEntry {
+                                        view: arc_v.clone(),
+                                        fetched_at: Some(Instant::now()),
+                                    },
+                                );
+                                ctrl.active_section = Some(arc_v);
+
+                                if !appended.is_empty() {
+                                    if !ctrl.is_vk_mix_queue && !ctrl.queue.is_empty() {
+                                        ctrl.queue.extend(appended);
+                                    }
+                                    let win_dip_w = (main_window.inner_size().width as f64)
+                                        / main_window.scale_factor();
+                                    let two_cols =
+                                        matches!(kind, SectionKind::General) && win_dip_w >= 1000.0;
+                                    ctrl.ui.notify_tracks_appended(
+                                        first_new_idx,
+                                        new_total,
+                                        two_cols,
+                                    );
+                                    interaction_boost_until =
+                                        Instant::now() + Duration::from_millis(900);
+                                    next_frame_at = Instant::now();
+                                } else {
+                                    ctrl.ui.latch_load_more_until_scroll();
+                                }
+                            }
+                        }
+                        Err(VkApiError::ChallengeRequired { redirect_uri }) => {
+                            ctrl.ui.latch_load_more_until_scroll();
+                            ctrl.open_auth_modal(
+                                AuthModalMode::SecurityChallenge { url: redirect_uri },
+                                elwt,
+                                &proxy,
+                            );
+                        }
+                        Err(e) => {
+                            log_warn("VK_API", format!("Pagination fetch_section_more error: {e}"));
+                            ctrl.ui.latch_load_more_until_scroll();
+                        }
+                    }
+                    main_keep_animating = true;
+                    if ctrl.window_visible {
+                        main_window.request_redraw();
+                    }
+                }
+
                 UserEvent::VkMixBatchLoaded {
                     start_immediately,
                     result,
@@ -1859,8 +2294,19 @@ fn main() {
                         "pause" => ctrl.start_or_toggle_playback(Some(false), &proxy),
                         "next" => ctrl.advance_track(true, false, &proxy),
                         "prev" => ctrl.advance_track(false, false, &proxy),
+                        "ffwd" => ctrl.audio.seek_relative(15.0),
+                        "rewind" => ctrl.audio.seek_relative(-15.0),
                         _ => {}
                     }
+                    ctrl.sync_smtc();
+                    main_keep_animating = true;
+                    if ctrl.window_visible {
+                        main_window.request_redraw();
+                    }
+                }
+
+                UserEvent::SmtcSeek(secs) => {
+                    ctrl.audio.seek_seconds(secs);
                     ctrl.sync_smtc();
                     main_keep_animating = true;
                     if ctrl.window_visible {
@@ -2001,6 +2447,7 @@ fn main() {
                             ctrl.sleep_deadline = None;
                             ctrl.sleep_preset_mins = 0;
                             ctrl.audio.set_playing(false);
+                            ctrl.sync_smtc();
                             ctrl.ui.show_toast("Таймер сна остановил воспроизведение");
                             main_keep_animating = true;
                             if ctrl.window_visible {
@@ -2008,6 +2455,7 @@ fn main() {
                             }
                         }
                     }
+                    ctrl.sync_smtc_timeline_only();
                 }
 
                 UserEvent::UpdateState(st) => {
@@ -2199,9 +2647,11 @@ fn dispatch_ui_action(
         }
         UiAction::SeekSeconds(s) => {
             ctrl.audio.seek_seconds(s);
+            ctrl.sync_smtc();
         }
         UiAction::SeekRelative(d) => {
             ctrl.audio.seek_relative(d);
+            ctrl.sync_smtc();
         }
         UiAction::ToggleCurrentLike => {
             let Some(tr) = ctrl.current_track.clone() else {
@@ -2250,6 +2700,7 @@ fn dispatch_ui_action(
             let next_r = RATES[(pos + 1) % RATES.len()];
             ctrl.app_state.playback_rate = next_r;
             ctrl.audio.set_playback_rate(next_r);
+            ctrl.sync_smtc();
             ctrl.app_state.save(&ctrl.paths.state_file);
         }
         UiAction::CycleSleepTimer => {
@@ -2392,6 +2843,7 @@ fn dispatch_ui_action(
             ctrl.open_auth_modal(AuthModalMode::InteractiveLogin, elwt, proxy);
         }
         UiAction::DragWindow => {
+            ctrl.restore_for_titlebar_drag_if_maximized(main_window);
             let _ = main_window.drag_window();
         }
         UiAction::ResizeWindow(dir) => {
@@ -2401,7 +2853,10 @@ fn dispatch_ui_action(
             main_window.set_minimized(true);
         }
         UiAction::ToggleMaximize => {
-            main_window.set_maximized(!main_window.is_maximized());
+            ctrl.toggle_maximize_work_area(main_window);
+        }
+        UiAction::ToggleFullscreen => {
+            ctrl.toggle_fullscreen_monitor(main_window);
         }
         UiAction::HideToTray => {
             ctrl.enter_tray_mode(main_window, tray_window);
@@ -2541,6 +2996,14 @@ fn run_pure_rust_self_test_step(
                         is_live_radio: false,
                     })
                     .collect(),
+                cursor: SectionPageCursor {
+                    section_id: "gen_test".into(),
+                    next_from: Some("page2".into()),
+                    next_offset: 30,
+                    total_count: Some(100),
+                    can_load_more: true,
+                    mix_fallback_pages: 0,
+                },
             });
 
             let my_music_view = Arc::new(VkSectionView {
@@ -2562,7 +3025,67 @@ fn run_pure_rust_self_test_step(
                     is_explicit: true,
                     is_live_radio: false,
                 }],
+                cursor: SectionPageCursor::default(),
             });
+
+            // Регрессионная проверка бесшовности анимации при переходе фазы через TAU:
+            for layer in 0..3 {
+                let y0 = d2d_kit::eval_wave_offset_y(layer, 0.42, 1280.0, 0.0, 0.9);
+                let y_tau =
+                    d2d_kit::eval_wave_offset_y(layer, 0.42, 1280.0, std::f32::consts::TAU, 0.9);
+                if (y0 - y_tau).abs() > 1e-4 {
+                    let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
+                        "Wave TAU loop discontinuity on layer={layer}: {y0} vs {y_tau}"
+                    ))));
+                    return;
+                }
+            }
+
+            // Регрессионная проверка отсутствия двойных букв и пробелов в поиске (`WM_KEYDOWN` + `WM_CHAR`):
+            ctrl.ui.search_query.clear();
+            ctrl.ui.search_focused = true;
+            let _ = ctrl.ui.on_key_event(
+                main_window,
+                tao::keyboard::KeyCode::KeyA,
+                &tao::keyboard::Key::Character("а"),
+                Some("а"),
+                true,
+                false,
+            );
+            ctrl.ui.on_ime_text("а");
+            let _ = ctrl.ui.on_key_event(
+                main_window,
+                tao::keyboard::KeyCode::Space,
+                &tao::keyboard::Key::Space,
+                Some(" "),
+                true,
+                false,
+            );
+            ctrl.ui.on_ime_text(" ");
+            ctrl.ui.on_ime_text("б\r\n");
+            if ctrl.ui.search_query != "а б" {
+                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
+                    "Search input duplication bug: expected 'а б', got '{}'",
+                    ctrl.ui.search_query
+                ))));
+                return;
+            }
+            ctrl.ui.search_query.clear();
+
+            // Проверка каскадной подгрузки и развёртывания на весь экран без рамок:
+            ctrl.ui.notify_tracks_appended(30, 42, true);
+            let orig_sz = main_window.inner_size();
+            ctrl.toggle_maximize_work_area(main_window);
+            let max_sz = main_window.inner_size();
+            ctrl.toggle_maximize_work_area(main_window);
+            let rest_sz = main_window.inner_size();
+            if max_sz.width <= orig_sz.width || rest_sz.width != orig_sz.width {
+                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
+                    "Borderless maximize/restore failed: orig={:?}, max={:?}, restored={:?}",
+                    orig_sz, max_sz, rest_sz
+                ))));
+                return;
+            }
 
             ctrl.ram_sections.insert(
                 "v4:general".into(),

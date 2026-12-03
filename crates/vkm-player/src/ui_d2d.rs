@@ -52,12 +52,14 @@ pub enum UiAction {
     ResizeWindow(ResizeDirection),
     MinimizeWindow,
     ToggleMaximize,
+    ToggleFullscreen,
     HideToTray,
     ToggleMiniMode,
 }
 
 #[derive(Clone)]
 enum HitTarget {
+    NoOp,
     Action(UiAction),
     OpenSettings,
     CloseSettings,
@@ -94,11 +96,14 @@ pub struct PlayerViewModel<'a> {
     pub can_go_forward: bool,
     pub section: Option<&'a Arc<VkSectionView>>,
     pub is_loading_section: bool,
+    pub is_loading_more: bool,
+    pub can_load_more: bool,
     pub section_error: Option<&'a str>,
     pub has_session: bool,
     pub is_online: bool,
     pub reconnected_flash: bool,
     pub current_track: Option<&'a VkTrack>,
+    pub is_vk_mix_active: bool,
     pub is_playing: bool,
     pub is_buffering: bool,
     pub pos_secs: f64,
@@ -113,6 +118,8 @@ pub struct PlayerViewModel<'a> {
     pub cache_size_label: &'a str,
     pub update_state: Option<&'a UpdateStatePayload>,
     pub is_mini_mode: bool,
+    pub is_maximized: bool,
+    pub is_fullscreen: bool,
     pub is_win10: bool,
 }
 
@@ -121,10 +128,12 @@ pub struct UiD2dState {
     scene_hits: Vec<(D2D_RECT_F, HitTarget)>,
     overlay_hits: Vec<(D2D_RECT_F, HitTarget)>,
     cached_eq_overlay: Option<(D2D_RECT_F, f32)>,
+    cached_mix_overlay: Option<(D2D_RECT_F, bool)>,
     cursor_x: f32,
     cursor_y: f32,
     modifiers: ModifiersState,
     active_drag: ActiveDrag,
+    pending_titlebar_drag: Option<(f32, f32)>,
     drag_seek_ratio: f32,
     seek_guard_until: Option<Instant>,
     committed_seek_secs: f64,
@@ -137,13 +146,15 @@ pub struct UiD2dState {
     pub subbar_chips: Vec<(String, String)>,
     pub active_chip_idx: usize,
 
-    // Инерционный скролл ProMotion + анимированное проявление треков и плейлистов при прокрутке
+    // Инерционный скролл ProMotion + каскадная подгрузка страниц + плавное проявление треков
     pub scroll_y: f32,
     pub target_scroll_y: f32,
     scroll_dir_sign: f32,
-    max_scroll_y: f32,
+    pub max_scroll_y: f32,
     row_reveal: HashMap<u32, f32>,
     pl_reveal: HashMap<u32, f32>,
+    cascade_drop: HashMap<u32, f32>,
+    load_more_latched_scroll: Option<f32>,
     hover_glows: HashMap<u32, f32>,
 
     // Плавные стеклянные переходы между разделами и скользящая плашка навигации (iOS VK Music style)
@@ -161,7 +172,7 @@ pub struct UiD2dState {
     toast_text: String,
     toast_until: Option<Instant>,
     toast_anim_t: f32,
-    last_titlebar_click: Option<Instant>,
+    last_titlebar_click: Option<(Instant, f32, f32)>,
 
     // Плавные анимации Direct2D (60-240 FPS VSync, работают непрерывно даже без мыши на окне!)
     current_palette: [[f32; 3]; 3],
@@ -188,10 +199,12 @@ impl UiD2dState {
             scene_hits: Vec::with_capacity(96),
             overlay_hits: Vec::with_capacity(32),
             cached_eq_overlay: None,
+            cached_mix_overlay: None,
             cursor_x: -100.0,
             cursor_y: -100.0,
             modifiers: ModifiersState::empty(),
             active_drag: ActiveDrag::None,
+            pending_titlebar_drag: None,
             drag_seek_ratio: 0.0,
             seek_guard_until: None,
             committed_seek_secs: 0.0,
@@ -207,6 +220,8 @@ impl UiD2dState {
             max_scroll_y: 0.0,
             row_reveal: HashMap::with_capacity(48),
             pl_reveal: HashMap::with_capacity(24),
+            cascade_drop: HashMap::with_capacity(32),
+            load_more_latched_scroll: None,
             hover_glows: HashMap::with_capacity(64),
             outgoing_sec: None,
             sec_trans_t: 1.0,
@@ -236,9 +251,30 @@ impl UiD2dState {
         }
     }
 
+    pub fn attach_custom_canvas(&mut self, canvas: HwndCanvas) {
+        self.canvas = Some(canvas);
+    }
+
+    pub fn settle_demo_animations(&mut self, cover_url: &str) {
+        self.cur_cover_url = cover_url.to_string();
+        self.prev_cover_url.clear();
+        self.cover_fade = 1.0;
+        self.cover_play_scale = 1.0;
+        self.smooth_wave_amp = 1.0;
+        if self.settings_open {
+            self.settings_anim_t = 1.0;
+        }
+        self.last_frame_instant = None;
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.active_drag != ActiveDrag::None || self.pending_titlebar_drag.is_some()
+    }
+
     pub fn release_gpu_resources_for_tray(&mut self) {
         self.canvas = None;
         self.active_drag = ActiveDrag::None;
+        self.pending_titlebar_drag = None;
         self.last_frame_instant = None;
     }
 
@@ -307,6 +343,51 @@ impl UiD2dState {
         self.scroll_dir_sign = 1.0;
         self.row_reveal.clear();
         self.pl_reveal.clear();
+        self.cascade_drop.clear();
+        self.load_more_latched_scroll = None;
+    }
+
+    /// Активирует каскадное появление сверху вниз для новой порции подгруженных треков бесконечной прокрутки!
+    pub fn notify_tracks_appended(
+        &mut self,
+        first_new_idx: usize,
+        new_total_len: usize,
+        two_cols: bool,
+    ) {
+        self.load_more_latched_scroll = None;
+        let cols = if two_cols { 2 } else { 1 };
+        let first_row = first_new_idx / cols;
+        let end_row = (new_total_len + cols - 1) / cols;
+        for (stagger, r_idx) in (first_row..end_row).enumerate() {
+            let r_u32 = r_idx as u32;
+            self.row_reveal.insert(r_u32, 1.0);
+            let start_p = -((stagger.min(14) as f32) * 0.115);
+            self.cascade_drop.insert(r_u32, start_p);
+        }
+        if let Some(ref c) = self.canvas {
+            c.invalidate_scene_cache();
+        }
+    }
+
+    pub fn latch_load_more_until_scroll(&mut self) {
+        self.load_more_latched_scroll = Some(self.target_scroll_y);
+    }
+
+    pub fn should_request_more_tracks(
+        &self,
+        can_load_more: bool,
+        is_loading_more: bool,
+        is_loading_section: bool,
+    ) -> bool {
+        if !can_load_more || is_loading_more || is_loading_section || self.max_scroll_y <= 32.0 {
+            return false;
+        }
+        if let Some(latched) = self.load_more_latched_scroll {
+            if self.target_scroll_y <= latched + 24.0 {
+                return false;
+            }
+        }
+        self.target_scroll_y >= (self.max_scroll_y - 360.0).max(16.0)
     }
 
     pub fn configure_chips_for_section(&mut self, kind: &SectionKind) {
@@ -349,6 +430,12 @@ impl UiD2dState {
         }
     }
 
+    pub fn upload_cover_ready(&mut self, key: String, w: u32, h: u32, bgra: &[u8]) {
+        if let Some(ref mut c) = self.canvas {
+            c.upload_premultiplied_bgra_bitmap_ready(key, w, h, bgra);
+        }
+    }
+
     pub fn on_resize(&mut self, window: &Window) {
         if let Some(ref c) = self.canvas {
             let sz = window.inner_size();
@@ -360,19 +447,32 @@ impl UiD2dState {
         self.modifiers = m;
     }
 
+    /// Единая точка приёма символов `WM_CHAR` / IME в строке поиска (исключает дублирование с `WM_KEYDOWN`).
     pub fn on_ime_text(&mut self, text: &str) {
         if !self.search_focused {
             return;
         }
-        self.insert_search_text(text);
+        if (self.modifiers.control_key() && !self.modifiers.alt_key()) || self.modifiers.super_key()
+        {
+            return;
+        }
+        let filtered: String = text
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\t' | '\u{7f}') && !c.is_control())
+            .collect();
+        self.insert_search_filtered(&filtered);
     }
 
-    fn insert_search_text(&mut self, raw: &str) {
+    fn insert_search_paste(&mut self, raw: &str) {
         let filtered: String = raw
             .chars()
             .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
-            .filter(|c| !c.is_control())
+            .filter(|c| *c != '\u{7f}' && !c.is_control())
             .collect();
+        self.insert_search_filtered(&filtered);
+    }
+
+    fn insert_search_filtered(&mut self, filtered: &str) {
         if filtered.is_empty() {
             return;
         }
@@ -392,13 +492,20 @@ impl UiD2dState {
         window: &Window,
         physical_key: KeyCode,
         logical_key: &Key<'_>,
-        text: Option<&str>,
+        _text: Option<&str>,
         pressed: bool,
+        is_fullscreen: bool,
     ) -> Option<UiAction> {
         if !pressed {
             return None;
         }
         let ctrl = self.modifiers.control_key() && !self.modifiers.alt_key();
+
+        if !ctrl && !self.modifiers.alt_key() && !self.modifiers.super_key() {
+            if matches!(physical_key, KeyCode::F11) {
+                return Some(UiAction::ToggleFullscreen);
+            }
+        }
 
         if ctrl {
             match physical_key {
@@ -414,7 +521,7 @@ impl UiD2dState {
                 }
                 KeyCode::KeyV if self.search_focused => {
                     if let Some(clip) = read_win32_clipboard_unicode(window.hwnd() as isize) {
-                        self.insert_search_text(&clip);
+                        self.insert_search_paste(&clip);
                         window.request_redraw();
                     }
                     return None;
@@ -454,6 +561,9 @@ impl UiD2dState {
                 self.search_focused = false;
                 window.request_redraw();
                 return None;
+            }
+            if is_fullscreen {
+                return Some(UiAction::ToggleFullscreen);
             }
             return None;
         }
@@ -537,16 +647,7 @@ impl UiD2dState {
                 }
                 _ => {}
             }
-
-            if !ctrl && !self.modifiers.super_key() {
-                if let Some(txt) = text {
-                    self.insert_search_text(txt);
-                    window.request_redraw();
-                } else if matches!(logical_key, Key::Space) {
-                    self.insert_search_text(" ");
-                    window.request_redraw();
-                }
-            }
+            // Печатные символы (включая пробел) поступают строго один раз через `WindowEvent::ReceivedImeText`!
             return None;
         }
 
@@ -605,6 +706,14 @@ impl UiD2dState {
         self.cursor_y = (phys_y as f32) / scale;
         window.request_redraw();
 
+        if let Some((sx, sy)) = self.pending_titlebar_drag {
+            if (self.cursor_x - sx).hypot(self.cursor_y - sy) >= 3.5 {
+                self.pending_titlebar_drag = None;
+                self.last_titlebar_click = None;
+                return Some(UiAction::DragWindow);
+            }
+        }
+
         match self.active_drag {
             ActiveDrag::None => None,
             ActiveDrag::Seek(r) => {
@@ -655,6 +764,7 @@ impl UiD2dState {
         window.request_redraw();
 
         if !pressed {
+            self.pending_titlebar_drag = None;
             if let ActiveDrag::Seek(_) = self.active_drag {
                 self.active_drag = ActiveDrag::None;
                 if dur_secs > 0.5 {
@@ -712,6 +822,7 @@ impl UiD2dState {
 
         if let Some(target) = clicked_target {
             match target {
+                HitTarget::NoOp => return None,
                 HitTarget::Action(act) => return Some(act),
                 HitTarget::OpenSettings => {
                     self.settings_open = !self.settings_open;
@@ -797,17 +908,22 @@ impl UiD2dState {
 
         let tb_h = if is_mini { 32.0 } else { 46.0 };
         if y <= tb_h {
-            let now = Instant::now();
-            if !is_mini {
-                if let Some(prev) = self.last_titlebar_click {
-                    if now.duration_since(prev) < Duration::from_millis(320) {
-                        self.last_titlebar_click = None;
-                        return Some(UiAction::ToggleMaximize);
-                    }
-                }
-                self.last_titlebar_click = Some(now);
+            if is_mini {
+                return Some(UiAction::DragWindow);
             }
-            return Some(UiAction::DragWindow);
+            let now = Instant::now();
+            if let Some((prev_t, px, py)) = self.last_titlebar_click {
+                if now.duration_since(prev_t) < Duration::from_millis(380)
+                    && (x - px).hypot(y - py) <= 8.0
+                {
+                    self.last_titlebar_click = None;
+                    self.pending_titlebar_drag = None;
+                    return Some(UiAction::ToggleMaximize);
+                }
+            }
+            self.last_titlebar_click = Some((now, x, y));
+            self.pending_titlebar_drag = Some((x, y));
+            return None;
         }
 
         None
@@ -843,6 +959,17 @@ impl UiD2dState {
             }
         }
 
+        self.render_for_size(factories, win_w, win_h, vm, cover_req_tx)
+    }
+
+    pub fn render_for_size(
+        &mut self,
+        factories: &D2dSharedFactories,
+        win_w: f32,
+        win_h: f32,
+        vm: &PlayerViewModel<'_>,
+        cover_req_tx: &std::sync::mpsc::Sender<(String, u32)>,
+    ) -> (bool, bool) {
         let now = Instant::now();
         let dt = self
             .last_frame_instant
@@ -879,24 +1006,32 @@ impl UiD2dState {
             }
         }
 
-        // 3. Аудио-волны и фоновое свечение (строго по модулю TAU)
+        // 3. Аудио-волны, эквалайзеры и фоновое свечение (строго по модулю TAU с целыми гармониками!)
         let target_amp = if vm.is_playing { 1.0 } else { 0.0 };
         let amp_diff = target_amp - self.smooth_wave_amp;
         let amp_transitioning = amp_diff.abs() > 0.008;
         self.smooth_wave_amp += amp_diff * (1.0 - (-dt * 5.6).exp());
 
         if vm.is_playing || amp_transitioning {
-            self.wave_phase = (self.wave_phase + dt * 2.15).rem_euclid(TAU);
-            self.aura_phase = (self.aura_phase + dt * 0.82).rem_euclid(TAU);
+            self.wave_phase = (self.wave_phase + dt * 1.65).rem_euclid(TAU);
+            self.aura_phase = (self.aura_phase + dt * 0.55).rem_euclid(TAU);
         } else if color_transitioning {
-            self.aura_phase = (self.aura_phase + dt * 0.28).rem_euclid(TAU);
+            self.aura_phase = (self.aura_phase + dt * 0.25).rem_euclid(TAU);
         }
 
-        if vm.is_buffering || vm.is_loading_section || !vm.has_session {
-            self.loader_phase = (self.loader_phase + dt * 2.45).rem_euclid(TAU);
+        if vm.is_buffering || vm.is_loading_section || vm.is_loading_more || !vm.has_session {
+            self.loader_phase = (self.loader_phase + dt * 1.85).rem_euclid(TAU);
         }
         if self.search_focused {
-            self.caret_phase = (self.caret_phase + dt * 2.1).rem_euclid(TAU);
+            self.caret_phase = (self.caret_phase + dt * 2.0).rem_euclid(TAU);
+        }
+
+        // Каскадная анимация появления новых страниц треков сверху вниз
+        if !self.cascade_drop.is_empty() {
+            for prog in self.cascade_drop.values_mut() {
+                *prog += dt * 3.8;
+            }
+            self.cascade_drop.retain(|_, p| *p < 1.0);
         }
 
         // 4. Стеклянный переход между разделами (250 мс)
@@ -921,9 +1056,9 @@ impl UiD2dState {
         };
         let settings_moving = step_anim(&mut self.settings_anim_t, self.settings_open, 18.0);
         let show_upd = !self.update_banner_dismissed
-            && vm
-                .update_state
-                .map_or(false, |u| matches!(u.status.as_str(), "available" | "downloading" | "error"));
+            && vm.update_state.map_or(false, |u| {
+                matches!(u.status.as_str(), "available" | "downloading" | "error")
+            });
         let upd_moving = step_anim(&mut self.update_anim_t, show_upd, 15.0);
         let show_off = !vm.is_online || vm.reconnected_flash;
         let off_moving = step_anim(&mut self.offline_anim_t, show_off, 15.0);
@@ -1013,7 +1148,8 @@ impl UiD2dState {
             } else {
                 42.0
             };
-            let upper_h = (win_h - 92.0).max(80.0);
+            // Верхняя сцена теперь простирается до самого низа окна (`win_h`), чтобы треки проплывали прямо ПОД матовым стеклом плеера!
+            let upper_h = win_h.max(80.0);
             let stage_rect = rect_f(
                 side_w,
                 46.0 + subbar_h,
@@ -1026,18 +1162,24 @@ impl UiD2dState {
                 .values()
                 .any(|&v| v > 0.015 && v < 0.985);
             let reveal_settling = self.row_reveal.values().any(|&v| v < 0.998)
-                || self.pl_reveal.values().any(|&v| v < 0.998);
+                || self.pl_reveal.values().any(|&v| v < 0.998)
+                || !self.cascade_drop.is_empty();
 
             let can_cache_upper = self.sec_trans_t >= 0.999
                 && !scrolling_active
                 && !self.search_focused
                 && vm.has_session
                 && !vm.is_loading_section
+                && !vm.is_loading_more
                 && vm.section_error.is_none()
                 && !bitmaps_fading_pre
                 && !hover_settling
                 && !reveal_settling
-                && self.nav_pill_initialized;
+                && self.nav_pill_initialized
+                && !(vm.is_vk_mix_active
+                    && vm.is_playing
+                    && matches!(vm.active_kind, SectionKind::General)
+                    && self.scroll_y < 220.0);
 
             let mut scene_hash = 0u64;
             if can_cache_upper {
@@ -1048,13 +1190,19 @@ impl UiD2dState {
                 (self.cursor_x.round() as i32).hash(&mut hasher);
                 (self.cursor_y.round() as i32).hash(&mut hasher);
                 vm.active_kind.cache_key().hash(&mut hasher);
-                vm.section.map(|s| Arc::as_ptr(s) as usize).hash(&mut hasher);
+                vm.section
+                    .map(|s| (Arc::as_ptr(s) as usize, s.tracks.len(), s.playlists.len()))
+                    .hash(&mut hasher);
                 self.active_chip_idx.hash(&mut hasher);
                 self.search_query.hash(&mut hasher);
                 self.settings_open.hash(&mut hasher);
                 vm.can_go_back.hash(&mut hasher);
                 vm.can_go_forward.hash(&mut hasher);
                 vm.is_playing.hash(&mut hasher);
+                vm.is_vk_mix_active.hash(&mut hasher);
+                vm.can_load_more.hash(&mut hasher);
+                vm.is_maximized.hash(&mut hasher);
+                vm.is_fullscreen.hash(&mut hasher);
                 if let Some(tr) = vm.current_track {
                     tr.owner_id.hash(&mut hasher);
                     tr.id.hash(&mut hasher);
@@ -1065,7 +1213,7 @@ impl UiD2dState {
             }
 
             if can_cache_upper && c.try_blit_cached_scene(win_w, upper_h, scene_hash) {
-                // Вся верхняя сцена отрисована за 1 вызов DrawBitmap! Дорисовываем только живой эквалайзер трека:
+                // Вся верхняя сцена отрисована за 1 вызов DrawBitmap! Дорисовываем только живые эквалайзеры трека и карточки VK Микс:
                 if vm.is_playing {
                     if let Some((eq_r, eq_alpha)) = self.cached_eq_overlay {
                         c.push_clip(stage_rect);
@@ -1077,10 +1225,25 @@ impl UiD2dState {
                         );
                         c.pop_clip();
                     }
+                    if let Some((mix_r, compact_sb)) = self.cached_mix_overlay {
+                        let mix_hov = pt_in_rect(&mix_r, self.cursor_x, self.cursor_y);
+                        draw_vk_mix_sidebar_card(
+                            c,
+                            factories,
+                            mix_r,
+                            compact_sb,
+                            mix_hov,
+                            true,
+                            true,
+                            pal,
+                            self.wave_phase,
+                        );
+                    }
                 }
             } else if can_cache_upper {
                 self.scene_hits.clear();
                 self.cached_eq_overlay = None;
+                self.cached_mix_overlay = None;
                 let mut max_sc_out = self.max_scroll_y;
                 let mut pill_mov_out = false;
                 let mx = self.cursor_x;
@@ -1096,15 +1259,17 @@ impl UiD2dState {
                 let focused = self.search_focused;
                 let caret_ph = self.caret_phase;
                 let set_open = self.settings_open;
+                let cascade_ref = &self.cascade_drop;
                 let scene_hits_ref = &mut self.scene_hits;
                 let eq_out_ref = &mut self.cached_eq_overlay;
+                let mix_out_ref = &mut self.cached_mix_overlay;
                 let row_rev_ref = &mut self.row_reveal;
                 let pl_rev_ref = &mut self.pl_reveal;
                 let hov_ref = &mut self.hover_glows;
                 let pill_y_ref = &mut self.nav_pill_y;
                 let pill_init_ref = &mut self.nav_pill_initialized;
 
-                c.record_and_blit_scene(win_w, upper_h, scene_hash, |canvas| {
+                c.record_and_blit_scene(win_w, upper_h, scene_hash, true, |canvas| {
                     canvas.push_clip(stage_rect);
                     let (max_sc, _) = render_section_body(
                         canvas,
@@ -1118,9 +1283,11 @@ impl UiD2dState {
                         vm.active_kind,
                         vm.section,
                         vm.is_loading_section,
+                        vm.is_loading_more,
                         vm.section_error,
                         vm.has_session,
                         vm.current_track,
+                        vm.is_vk_mix_active,
                         vm.is_playing,
                         pal,
                         wave_ph,
@@ -1131,6 +1298,7 @@ impl UiD2dState {
                         eq_out_ref,
                         row_rev_ref,
                         pl_rev_ref,
+                        cascade_ref,
                         hov_ref,
                         cover_req_tx,
                     );
@@ -1161,7 +1329,10 @@ impl UiD2dState {
                             win_h,
                             vm,
                             pal,
+                            wave_ph,
                             dt,
+                            true,
+                            mix_out_ref,
                             pill_y_ref,
                             pill_init_ref,
                         );
@@ -1199,145 +1370,204 @@ impl UiD2dState {
                         );
                         c.pop_clip();
                     }
-                }
-            } else {
-                // Прямой интерактивный рендеринг 120–240 FPS во время скролла, стеклянных переходов и ховера
-                self.scene_hits.clear();
-                self.cached_eq_overlay = None;
-                c.push_clip(stage_rect);
-
-                let trans_ease = ease_out_cubic(self.sec_trans_t);
-                let mut in_slide_y = 0.0f32;
-
-                if let Some(ref out) = self.outgoing_sec {
-                    if trans_ease < 0.995 {
-                        let out_alpha = (1.0 - trans_ease) * 0.82;
-                        let out_slide_y = -out.dir_sign * 20.0 * trans_ease;
-                        c.push_opacity_layer(0, stage_rect, out_alpha);
-                        let mut dummy_hits = Vec::new();
-                        let mut dummy_rev = HashMap::new();
-                        let mut dummy_pl = HashMap::new();
-                        let mut dummy_eq = None;
-                        let _ = render_section_body(
+                    if let Some((mix_r, compact_sb)) = self.cached_mix_overlay {
+                        let mix_hov = pt_in_rect(&mix_r, self.cursor_x, self.cursor_y);
+                        draw_vk_mix_sidebar_card(
                             c,
                             factories,
-                            &mut dummy_hits,
-                            -500.0,
-                            -500.0,
-                            stage_rect,
-                            out.scroll_y - out_slide_y,
-                            1.0,
-                            &out.kind,
-                            Some(&out.view),
-                            false,
-                            None,
-                            vm.has_session,
-                            vm.current_track,
-                            vm.is_playing,
+                            mix_r,
+                            compact_sb,
+                            mix_hov,
+                            true,
+                            true,
                             pal,
                             self.wave_phase,
-                            self.loader_phase,
-                            dt,
-                            false,
-                            false,
-                            &mut dummy_eq,
-                            &mut dummy_rev,
-                            &mut dummy_pl,
-                            &mut self.hover_glows,
-                            cover_req_tx,
                         );
-                        c.pop_layer();
-                        in_slide_y = out.dir_sign * 22.0 * (1.0 - trans_ease);
                     }
                 }
+            } else {
+                // Живой интерактивный рендеринг 120–240 FPS во время скролла, каскада и переходов (также записывает текстуру для размытия под доком!)
+                self.scene_hits.clear();
+                self.cached_eq_overlay = None;
+                self.cached_mix_overlay = None;
 
-                if trans_ease < 0.995 {
-                    c.push_opacity_layer(1, stage_rect, trans_ease);
-                }
-                let mut unused_eq = None;
-                let (max_sc, rev_anim) = render_section_body(
-                    c,
-                    factories,
-                    &mut self.scene_hits,
-                    self.cursor_x,
-                    self.cursor_y,
-                    stage_rect,
-                    self.scroll_y - in_slide_y,
-                    self.scroll_dir_sign,
-                    vm.active_kind,
-                    vm.section,
-                    vm.is_loading_section,
-                    vm.section_error,
-                    vm.has_session,
-                    vm.current_track,
-                    vm.is_playing,
-                    pal,
-                    self.wave_phase,
-                    self.loader_phase,
-                    dt,
-                    true,
-                    false,
-                    &mut unused_eq,
-                    &mut self.row_reveal,
-                    &mut self.pl_reveal,
-                    &mut self.hover_glows,
-                    cover_req_tx,
-                );
-                if trans_ease < 0.995 {
-                    c.pop_layer();
-                }
-                self.max_scroll_y = max_sc;
-                reveal_still_moving = rev_anim;
+                let mut max_sc_out = self.max_scroll_y;
+                let mut rev_anim_out = false;
+                let mut pill_mov_out = false;
+                let mx = self.cursor_x;
+                let my = self.cursor_y;
+                let scroll_y = self.scroll_y;
+                let scroll_dir = self.scroll_dir_sign;
+                let wave_ph = self.wave_phase;
+                let load_ph = self.loader_phase;
+                let sec_tr_t = self.sec_trans_t;
+                let outgoing_ref = &self.outgoing_sec;
+                let active_chip = self.active_chip_idx;
+                let chips = &self.subbar_chips;
+                let query = &self.search_query;
+                let cur_b = self.search_cursor_byte;
+                let focused = self.search_focused;
+                let caret_ph = self.caret_phase;
+                let set_open = self.settings_open;
+                let cascade_ref = &self.cascade_drop;
+                let scene_hits_ref = &mut self.scene_hits;
+                let row_rev_ref = &mut self.row_reveal;
+                let pl_rev_ref = &mut self.pl_reveal;
+                let hov_ref = &mut self.hover_glows;
+                let pill_y_ref = &mut self.nav_pill_y;
+                let pill_init_ref = &mut self.nav_pill_initialized;
 
-                c.pop_clip();
+                c.record_and_blit_scene(win_w, upper_h, 0, false, |canvas| {
+                    canvas.push_clip(stage_rect);
 
-                render_subbar_chips(
-                    c,
-                    factories,
-                    &mut self.scene_hits,
-                    self.cursor_x,
-                    self.cursor_y,
-                    side_w,
-                    win_w,
-                    subbar_h,
-                    &self.subbar_chips,
-                    self.active_chip_idx,
-                );
+                    let trans_ease = ease_out_cubic(sec_tr_t);
+                    let mut in_slide_y = 0.0f32;
 
-                if side_w > 0.0 {
-                    pill_moving = render_sidebar(
-                        c,
+                    if let Some(ref out) = *outgoing_ref {
+                        if trans_ease < 0.995 {
+                            let out_alpha = (1.0 - trans_ease) * 0.82;
+                            let out_slide_y = -out.dir_sign * 20.0 * trans_ease;
+                            canvas.push_opacity_layer(0, stage_rect, out_alpha);
+                            let mut dummy_hits = Vec::new();
+                            let mut dummy_rev = HashMap::new();
+                            let mut dummy_pl = HashMap::new();
+                            let dummy_casc = HashMap::new();
+                            let mut dummy_eq = None;
+                            let _ = render_section_body(
+                                canvas,
+                                factories,
+                                &mut dummy_hits,
+                                -500.0,
+                                -500.0,
+                                stage_rect,
+                                out.scroll_y - out_slide_y,
+                                1.0,
+                                &out.kind,
+                                Some(&out.view),
+                                false,
+                                false,
+                                None,
+                                vm.has_session,
+                                vm.current_track,
+                                vm.is_vk_mix_active,
+                                vm.is_playing,
+                                pal,
+                                wave_ph,
+                                load_ph,
+                                dt,
+                                false,
+                                false,
+                                &mut dummy_eq,
+                                &mut dummy_rev,
+                                &mut dummy_pl,
+                                &dummy_casc,
+                                hov_ref,
+                                cover_req_tx,
+                            );
+                            canvas.pop_layer();
+                            in_slide_y = out.dir_sign * 22.0 * (1.0 - trans_ease);
+                        }
+                    }
+
+                    if trans_ease < 0.995 {
+                        canvas.push_opacity_layer(1, stage_rect, trans_ease);
+                    }
+                    let mut unused_eq = None;
+                    let (max_sc, rev_anim) = render_section_body(
+                        canvas,
                         factories,
-                        &mut self.scene_hits,
-                        self.cursor_x,
-                        self.cursor_y,
-                        side_w,
-                        win_h,
-                        vm,
+                        scene_hits_ref,
+                        mx,
+                        my,
+                        stage_rect,
+                        scroll_y - in_slide_y,
+                        scroll_dir,
+                        vm.active_kind,
+                        vm.section,
+                        vm.is_loading_section,
+                        vm.is_loading_more,
+                        vm.section_error,
+                        vm.has_session,
+                        vm.current_track,
+                        vm.is_vk_mix_active,
+                        vm.is_playing,
                         pal,
+                        wave_ph,
+                        load_ph,
                         dt,
-                        &mut self.nav_pill_y,
-                        &mut self.nav_pill_initialized,
+                        true,
+                        false,
+                        &mut unused_eq,
+                        row_rev_ref,
+                        pl_rev_ref,
+                        cascade_ref,
+                        hov_ref,
+                        cover_req_tx,
                     );
-                }
+                    if trans_ease < 0.995 {
+                        canvas.pop_layer();
+                    }
+                    max_sc_out = max_sc;
+                    rev_anim_out = rev_anim;
 
-                render_titlebar(
-                    c,
-                    factories,
-                    &mut self.scene_hits,
-                    self.cursor_x,
-                    self.cursor_y,
-                    win_w,
-                    vm,
-                    &self.search_query,
-                    self.search_cursor_byte,
-                    self.search_focused,
-                    self.caret_phase,
-                    self.settings_open,
-                );
+                    canvas.pop_clip();
+
+                    render_subbar_chips(
+                        canvas,
+                        factories,
+                        scene_hits_ref,
+                        mx,
+                        my,
+                        side_w,
+                        win_w,
+                        subbar_h,
+                        chips,
+                        active_chip,
+                    );
+
+                    if side_w > 0.0 {
+                        let mut unused_mix = None;
+                        pill_mov_out = render_sidebar(
+                            canvas,
+                            factories,
+                            scene_hits_ref,
+                            mx,
+                            my,
+                            side_w,
+                            win_h,
+                            vm,
+                            pal,
+                            wave_ph,
+                            dt,
+                            false,
+                            &mut unused_mix,
+                            pill_y_ref,
+                            pill_init_ref,
+                        );
+                    }
+
+                    render_titlebar(
+                        canvas,
+                        factories,
+                        scene_hits_ref,
+                        mx,
+                        my,
+                        win_w,
+                        vm,
+                        query,
+                        cur_b,
+                        focused,
+                        caret_ph,
+                        set_open,
+                    );
+                });
+
+                self.max_scroll_y = max_sc_out;
+                reveal_still_moving = rev_anim_out;
+                pill_moving = pill_mov_out;
             }
 
-            // 5. Нижний док плеера 92px + волны + дышащая обложка + векторные кнопки
+            // 5. Нижний док плеера с плавно растворяющимся к верху матовым размытием фона!
             render_bottom_dock(
                 c,
                 factories,
@@ -1349,6 +1579,8 @@ impl UiD2dState {
                 vm,
                 pal,
                 vibrancy_norm,
+                can_cache_upper,
+                scene_hash,
                 self.wave_phase,
                 self.smooth_wave_amp,
                 self.cover_play_scale,
@@ -1459,6 +1691,7 @@ impl UiD2dState {
         let high_fps_needed = scrolling_active
             || self.sec_trans_t < 1.0
             || reveal_still_moving
+            || !self.cascade_drop.is_empty()
             || pill_moving
             || hover_animating
             || settings_moving
@@ -1478,9 +1711,10 @@ impl UiD2dState {
             );
 
         let keep_animating = high_fps_needed
-            || (vm.is_playing && (vm.fx.waves || vm.fx.aura))
+            || vm.is_playing
             || vm.is_buffering
             || vm.is_loading_section
+            || vm.is_loading_more
             || !vm.has_session
             || color_transitioning
             || self.search_focused;
@@ -1783,7 +2017,11 @@ fn render_titlebar(
             false,
         ),
         (
-            VectorIcon::WinMaximize,
+            if vm.is_maximized || vm.is_fullscreen {
+                VectorIcon::WinRestore
+            } else {
+                VectorIcon::WinMaximize
+            },
             HitTarget::Action(UiAction::ToggleMaximize),
             false,
             false,
@@ -1826,6 +2064,170 @@ fn render_titlebar(
     }
 }
 
+#[inline]
+fn ease_out_back(t: f32) -> f32 {
+    let p = t.clamp(0.0, 1.0) - 1.0;
+    let c1 = 1.70158;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * p * p * p + c1 * p * p
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_vk_mix_sidebar_card(
+    c: &HwndCanvas,
+    factories: &D2dSharedFactories,
+    mix_r: D2D_RECT_F,
+    compact: bool,
+    mix_hov: bool,
+    is_mix_active: bool,
+    is_playing: bool,
+    pal: RgbTriplet,
+    wave_phase: f32,
+) {
+    let live_anim = is_mix_active && is_playing;
+    let side_w = mix_r.right + 10.0;
+    let play_cx = if compact { side_w * 0.5 } else { 33.0 };
+
+    c.draw_glass_panel(
+        mix_r,
+        14.0,
+        if live_anim {
+            rgba(
+                pal[0][0],
+                pal[0][1],
+                pal[0][2],
+                if mix_hov { 0.30 } else { 0.22 },
+            )
+        } else {
+            rgba(
+                pal[0][0],
+                pal[0][1],
+                pal[0][2],
+                if mix_hov { 0.20 } else { 0.11 },
+            )
+        },
+        if live_anim {
+            0.10
+        } else if mix_hov {
+            0.08
+        } else {
+            0.05
+        },
+        rgba(
+            255,
+            255,
+            255,
+            if live_anim {
+                if mix_hov {
+                    0.50
+                } else {
+                    0.36
+                }
+            } else if mix_hov {
+                0.34
+            } else {
+                0.20
+            },
+        ),
+    );
+
+    if live_anim {
+        let card_w = mix_r.right - mix_r.left;
+        c.push_clip(mix_r);
+        // Точные целочисленные гармоники фазы (1x и 2x) для абсолютно бесшовного перелива!
+        c.draw_cached_aura_blob(
+            pal,
+            0,
+            mix_r,
+            mix_r.left + card_w * (0.28 + wave_phase.sin() * 0.18),
+            mix_r.top + 26.0,
+            card_w * 0.58,
+            38.0,
+            0.38,
+        );
+        c.draw_cached_aura_blob(
+            pal,
+            1,
+            mix_r,
+            mix_r.left + card_w * (0.76 + (wave_phase * 2.0).cos() * 0.15),
+            mix_r.top + 28.0,
+            card_w * 0.50,
+            34.0,
+            0.32,
+        );
+        c.pop_clip();
+
+        let pulse = (wave_phase * 2.0).sin() * 0.5 + 0.5;
+        c.stroke_circle(
+            play_cx,
+            86.0,
+            16.2 + pulse * 3.4,
+            1.25,
+            rgba(255, 255, 255, 0.34 * (1.0 - pulse * 0.65)),
+        );
+        c.fill_circle(
+            play_cx,
+            86.0,
+            17.5,
+            rgba(pal[0][0], pal[0][1], pal[0][2], 0.32),
+        );
+    }
+
+    c.fill_circle(play_cx, 86.0, 15.0, rgba(255, 255, 255, 1.0));
+    if live_anim {
+        // Живой 4-полосный эквалайзер внутри белого круга (целочисленная гармоника 3x — без рывков!)
+        let bar_w = 2.15;
+        let step = 3.55;
+        let eq_col = rgba(
+            (u16::from(pal[0][0]) * 55 / 100) as u8,
+            (u16::from(pal[0][1]) * 45 / 100) as u8,
+            (u16::from(pal[0][2]) * 65 / 100).max(28) as u8,
+            0.98,
+        );
+        for i in 0..4 {
+            let fi = i as f32;
+            let wv = (wave_phase * 3.0 + fi * 1.15).sin().abs();
+            let bh = 4.2 + wv * 9.4;
+            let bx = play_cx + (fi - 1.5) * step - bar_w * 0.5;
+            c.fill_round(rect_f(bx, 86.0 - bh * 0.5, bar_w, bh), 1.1, eq_col);
+        }
+    } else {
+        c.draw_play_triangle(factories, play_cx, 86.0, 6.8, rgba(0, 0, 0, 1.0));
+    }
+
+    if !compact {
+        c.draw_text(
+            "VK Микс",
+            &factories.fmt_nav_bold,
+            rect_f(56.0, 67.0, side_w - 68.0, 19.0),
+            rgba(255, 255, 255, 1.0),
+            -1,
+        );
+        if live_anim {
+            let dot_pulse = 0.68 + 0.32 * (wave_phase * 2.0).cos().abs();
+            c.fill_circle(119.0, 76.5, 3.3, rgba(52, 211, 153, dot_pulse));
+        }
+        let sub_label = if live_anim {
+            "Волна в эфире • играет"
+        } else if is_mix_active {
+            "Волна на паузе"
+        } else {
+            "Моя умная волна"
+        };
+        c.draw_text(
+            sub_label,
+            &factories.fmt_small,
+            rect_f(56.0, 85.0, side_w - 68.0, 18.0),
+            if live_anim {
+                rgba(233, 218, 255, 0.98)
+            } else {
+                rgba(176, 176, 194, 1.0)
+            },
+            -1,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_sidebar(
     c: &HwndCanvas,
@@ -1837,11 +2239,14 @@ fn render_sidebar(
     win_h: f32,
     vm: &PlayerViewModel<'_>,
     pal: RgbTriplet,
+    wave_phase: f32,
     dt: f32,
+    defer_mix_overlay: bool,
+    mix_overlay_out: &mut Option<(D2D_RECT_F, bool)>,
     nav_pill_y: &mut f32,
     nav_pill_init: &mut bool,
 ) -> bool {
-    let sb = rect_f(0.0, 46.0, side_w, win_h - 46.0 - 92.0);
+    let sb = rect_f(0.0, 46.0, side_w, (win_h - 46.0).max(40.0));
     c.draw_glass_panel(
         sb,
         0.0,
@@ -1853,34 +2258,28 @@ fn render_sidebar(
     let compact = side_w < 120.0;
 
     let mix_r = rect_f(10.0, 60.0, side_w - 20.0, 52.0);
-    let mix_hov = pt_in_rect(&mix_r, mx, my);
-    c.draw_glass_panel(
-        mix_r,
-        14.0,
-        rgba(pal[0][0], pal[0][1], pal[0][2], if mix_hov { 0.20 } else { 0.11 }),
-        if mix_hov { 0.08 } else { 0.05 },
-        rgba(255, 255, 255, if mix_hov { 0.34 } else { 0.20 }),
-    );
-    let play_cx = if compact { side_w * 0.5 } else { 33.0 };
-    c.fill_circle(play_cx, 86.0, 15.0, rgba(255, 255, 255, 1.0));
-    c.draw_play_triangle(factories, play_cx, 86.0, 6.8, rgba(0, 0, 0, 1.0));
-    if !compact {
-        c.draw_text(
-            "VK Микс",
-            &factories.fmt_nav_bold,
-            rect_f(56.0, 67.0, side_w - 68.0, 19.0),
-            rgba(255, 255, 255, 1.0),
-            -1,
-        );
-        c.draw_text(
-            "Моя умная волна",
-            &factories.fmt_small,
-            rect_f(56.0, 85.0, side_w - 68.0, 18.0),
-            rgba(176, 176, 194, 1.0),
-            -1,
+    let mix_hov = my < win_h - 88.0 && pt_in_rect(&mix_r, mx, my);
+    if defer_mix_overlay && vm.is_vk_mix_active && vm.is_playing {
+        *mix_overlay_out = Some((mix_r, compact));
+    } else {
+        draw_vk_mix_sidebar_card(
+            c,
+            factories,
+            mix_r,
+            compact,
+            mix_hov,
+            vm.is_vk_mix_active,
+            vm.is_playing,
+            pal,
+            wave_phase,
         );
     }
-    hits.push((mix_r, HitTarget::Action(UiAction::StartVkMix)));
+    let mix_act = if vm.is_vk_mix_active {
+        UiAction::TogglePlay
+    } else {
+        UiAction::StartVkMix
+    };
+    hits.push((mix_r, HitTarget::Action(mix_act)));
 
     let mut ny = 126.0;
     if !compact {
@@ -1973,7 +2372,7 @@ fn render_sidebar(
         }
         let nr = rect_f(10.0, row_y, side_w - 20.0, 38.0);
         let is_act = active_id == sid;
-        let hov = pt_in_rect(&nr, mx, my);
+        let hov = my < win_h - 88.0 && pt_in_rect(&nr, mx, my);
         if !is_act && hov {
             c.fill_round(nr, 11.5, rgba(255, 255, 255, 0.06));
         }
@@ -2002,8 +2401,8 @@ fn render_sidebar(
         hits.push((nr, HitTarget::Action(UiAction::Navigate(kind))));
     }
 
-    let foot_top = (sb.bottom - 116.0).max(scan_y + 10.0);
-    if foot_top + 104.0 <= sb.bottom {
+    let foot_top = (sb.bottom - 92.0 - 116.0).max(scan_y + 10.0);
+    if foot_top + 104.0 <= sb.bottom - 88.0 {
         c.draw_line(
             pt2(12.0, foot_top),
             pt2(side_w - 12.0, foot_top),
@@ -2037,7 +2436,7 @@ fn render_sidebar(
         let mut fy = foot_top + 8.0;
         for (ico, label, tgt, is_acc) in foot_items {
             let fr = rect_f(10.0, fy, side_w - 20.0, 32.0);
-            let hov = pt_in_rect(&fr, mx, my);
+            let hov = my < win_h - 88.0 && pt_in_rect(&fr, mx, my);
             if hov {
                 c.fill_round(
                     fr,
@@ -2089,9 +2488,11 @@ fn render_section_body(
     active_kind: &SectionKind,
     section_opt: Option<&Arc<VkSectionView>>,
     is_loading_section: bool,
+    is_loading_more: bool,
     section_error: Option<&str>,
     has_session: bool,
     current_track: Option<&VkTrack>,
+    is_vk_mix_active: bool,
     is_playing: bool,
     pal: RgbTriplet,
     wave_phase: f32,
@@ -2102,11 +2503,14 @@ fn render_section_body(
     eq_overlay_out: &mut Option<(D2D_RECT_F, f32)>,
     row_reveal: &mut HashMap<u32, f32>,
     pl_reveal: &mut HashMap<u32, f32>,
+    cascade_drop: &HashMap<u32, f32>,
     hover_glows: &mut HashMap<u32, f32>,
     cover_req_tx: &std::sync::mpsc::Sender<(String, u32)>,
 ) -> (f32, bool) {
     let stage_w = stage.right - stage.left;
     let stage_h = stage.bottom - stage.top;
+    let vis_bottom = (stage.bottom - 88.0).max(stage.top + 40.0);
+    let in_visible_stage = interactive && my >= stage.top && my < vis_bottom;
     let content_pad = (stage_w * 0.025).clamp(16.0, 28.0);
     let inner_w = (stage_w - content_pad * 2.0 - 10.0).min(1460.0);
     let base_x = stage.left + (stage_w - inner_w) * 0.5;
@@ -2116,7 +2520,7 @@ fn render_section_body(
 
     if !has_session && !has_tracks && !has_playlists {
         let cx = stage.left + stage_w * 0.5;
-        let cy = stage.top + stage_h * 0.48;
+        let cy = stage.top + (stage_h - 88.0).max(120.0) * 0.48;
         c.draw_brand_squircle(
             rect_f(cx - 41.0, cy - 110.0, 82.0, 82.0),
             24.0,
@@ -2137,7 +2541,7 @@ fn render_section_body(
             0,
         );
         let btn = rect_f(cx - 115.0, cy + 50.0, 230.0, 38.0);
-        let hov = interactive && pt_in_rect(&btn, mx, my);
+        let hov = in_visible_stage && pt_in_rect(&btn, mx, my);
         c.fill_round(
             btn,
             12.0,
@@ -2162,7 +2566,7 @@ fn render_section_body(
 
     if !has_tracks && !has_playlists {
         let cx = stage.left + stage_w * 0.5;
-        let cy = stage.top + stage_h * 0.46;
+        let cy = stage.top + (stage_h - 88.0).max(120.0) * 0.46;
         c.draw_brand_squircle(
             rect_f(cx - 41.0, cy - 96.0, 82.0, 82.0),
             24.0,
@@ -2274,25 +2678,35 @@ fn render_section_body(
     }
     cur_y += 40.0;
 
-    // Стеклянный живой баннер «Слушать VK Микс» на Главной
+    // Стеклянный живой баннер «Слушать VK Микс» на Главной (целые гармоники фазы + состояние игры)
     if sec.has_vk_mix_hero {
         let hero_h = 166.0;
         let hero_r = rect_f(base_x, cur_y, inner_w, hero_h);
         if hero_r.bottom >= stage.top && hero_r.top <= stage.bottom {
-            let hov = interactive && pt_in_rect(&hero_r, mx, my);
+            let hov = in_visible_stage && pt_in_rect(&hero_r, mx, my);
             let h_glow = update_hover_glow(hover_glows, 900_001, hov, dt);
+            let mix_live = is_vk_mix_active && is_playing;
             c.draw_glass_panel(
                 hero_r,
                 18.0,
                 rgba(16, 16, 25, 0.68 + h_glow * 0.08),
                 0.065 + h_glow * 0.05,
-                rgba(255, 255, 255, 0.13 + h_glow * 0.18),
+                rgba(
+                    255,
+                    255,
+                    255,
+                    if mix_live {
+                        0.26 + h_glow * 0.18
+                    } else {
+                        0.13 + h_glow * 0.18
+                    },
+                ),
             );
             c.draw_cached_aura_blob(
                 pal,
                 0,
                 hero_r,
-                hero_r.left + inner_w * (0.28 + (wave_phase * 0.3).sin() * 0.05),
+                hero_r.left + inner_w * (0.28 + wave_phase.sin() * 0.06),
                 hero_r.top + hero_h * 0.5,
                 inner_w * 0.38,
                 hero_h * 0.98,
@@ -2302,7 +2716,7 @@ fn render_section_body(
                 pal,
                 1,
                 hero_r,
-                hero_r.left + inner_w * (0.74 + (wave_phase * 0.25).cos() * 0.05),
+                hero_r.left + inner_w * (0.74 + wave_phase.cos() * 0.06),
                 hero_r.top + hero_h * 0.55,
                 inner_w * 0.36,
                 hero_h * 0.92,
@@ -2310,24 +2724,51 @@ fn render_section_body(
             );
             let hcx = hero_r.left + inner_w * 0.5;
             let hcy = hero_r.top + 56.0 - h_glow * 2.0;
+            if mix_live {
+                let ring_p = (wave_phase * 2.0).sin() * 0.5 + 0.5;
+                c.stroke_circle(
+                    hcx,
+                    hcy,
+                    26.5 + ring_p * 5.0,
+                    1.4,
+                    rgba(255, 255, 255, 0.34 * (1.0 - ring_p * 0.65)),
+                );
+            }
             c.fill_circle(hcx, hcy, 24.0 + h_glow * 1.5, rgba(255, 255, 255, 1.0));
-            c.draw_play_triangle(factories, hcx, hcy, 10.5, rgba(0, 0, 0, 1.0));
+            if mix_live {
+                c.draw_pause_bars(hcx, hcy, 15.0, rgba(0, 0, 0, 1.0));
+            } else {
+                c.draw_play_triangle(factories, hcx, hcy, 10.5, rgba(0, 0, 0, 1.0));
+            }
             c.draw_text(
-                "Слушать VK Микс",
+                if mix_live {
+                    "VK Микс в эфире"
+                } else {
+                    "Слушать VK Микс"
+                },
                 &factories.fmt_h1,
                 rect_f(hcx - 160.0, hero_r.top + 92.0, 320.0, 24.0),
                 rgba(255, 255, 255, 1.0),
                 0,
             );
             c.draw_text(
-                "Персональный поток треков под ваше настроение",
+                if mix_live {
+                    "Персональная волна подстраивается под вас в реальном времени"
+                } else {
+                    "Персональный поток треков под ваше настроение"
+                },
                 &factories.fmt_track_sub,
-                rect_f(hcx - 210.0, hero_r.top + 118.0, 420.0, 20.0),
+                rect_f(hcx - 240.0, hero_r.top + 118.0, 480.0, 20.0),
                 rgba(182, 182, 198, 1.0),
                 0,
             );
-            if interactive && my >= stage.top && my <= stage.bottom {
-                hits.push((hero_r, HitTarget::Action(UiAction::StartVkMix)));
+            if interactive {
+                let hero_act = if is_vk_mix_active {
+                    UiAction::TogglePlay
+                } else {
+                    UiAction::StartVkMix
+                };
+                hits.push((hero_r, HitTarget::Action(hero_act)));
             }
         }
         cur_y += hero_h + 22.0;
@@ -2381,7 +2822,7 @@ fn render_section_body(
                     let ry = base_ry + slide_y;
 
                     let raw_hit = rect_f(rx, base_ry, card_w, card_h);
-                    let hov = interactive && pt_in_rect(&raw_hit, mx, my);
+                    let hov = in_visible_stage && pt_in_rect(&raw_hit, mx, my);
                     let h_glow = update_hover_glow(hover_glows, 800_000 + pidx as u32, hov, dt);
                     let lift_y = -h_glow * 3.0;
 
@@ -2428,7 +2869,7 @@ fn render_section_body(
                         rgba(144, 144, 162, rev),
                         -1,
                     );
-                    if interactive && my >= stage.top && my <= stage.bottom {
+                    if interactive {
                         hits.push((raw_hit, HitTarget::Action(UiAction::OpenPlaylist(pl.clone()))));
                     }
                 }
@@ -2437,7 +2878,7 @@ fn render_section_body(
         cur_y += (rows_count as f32) * (card_h + 14.0) + 12.0;
     }
 
-    // Стеклянная подложка списка треков + плавное scroll-reveal появление строк при прокрутке!
+    // Стеклянная подложка списка треков + каскадная подгрузка + scroll-reveal проявление строк!
     if !sec.tracks.is_empty() {
         let cap_title = if matches!(active_kind, SectionKind::Radio) {
             format!("Эфирные станции ({})", sec.tracks.len())
@@ -2475,16 +2916,36 @@ fn render_section_body(
         let max_vis_rows = ((stage_h / row_h).ceil() as usize) + 3;
         let end_row = (first_vis_row + max_vis_rows).min(total_rows);
 
-        // Очищаем далёкие строки за пределами экрана, чтобы при повторной прокрутке к ним они снова плавно проявлялись!
         if interactive {
             let min_keep = first_vis_row.saturating_sub(4) as u32;
             let max_keep = (end_row + 4) as u32;
-            row_reveal.retain(|&idx, _| idx >= min_keep && idx <= max_keep);
+            row_reveal.retain(|&idx, _| {
+                (idx >= min_keep && idx <= max_keep) || cascade_drop.contains_key(&idx)
+            });
         }
 
         let cur_playing_key = current_track.map(|t| t.audio_key());
 
         for r_idx in first_vis_row..end_row {
+            let mut drop_y = 0.0f32;
+            let mut casc_inset = 0.0f32;
+            let mut casc_alpha = 1.0f32;
+            let mut casc_shimmer = 0.0f32;
+
+            if let Some(&raw_c) = cascade_drop.get(&(r_idx as u32)) {
+                if raw_c <= 0.001 {
+                    continue;
+                }
+                let cp = raw_c.clamp(0.0, 1.0);
+                let c_back = ease_out_back(cp);
+                let c_cub = ease_out_cubic(cp);
+                drop_y = -(1.0 - c_back) * 36.0;
+                casc_inset = (1.0 - c_cub).max(0.0) * 14.0;
+                casc_alpha = cp;
+                casc_shimmer = (1.0 - cp) * 0.16;
+                any_reveal_anim = true;
+            }
+
             let rev = if interactive {
                 let entry = row_reveal.entry(r_idx as u32).or_insert_with(|| {
                     let rel = r_idx.saturating_sub(first_vis_row).min(8) as f32;
@@ -2500,10 +2961,10 @@ fn render_section_body(
             };
 
             let base_ry = cur_y + (r_idx as f32) * row_h;
-            let slide_y = scroll_dir_sign * (1.0 - rev) * 15.0;
-            let inset_x = (1.0 - rev) * 7.0;
+            let slide_y = scroll_dir_sign * (1.0 - rev) * 15.0 + drop_y;
+            let inset_x = (1.0 - rev) * 7.0 + casc_inset;
             let ry = base_ry + slide_y;
-            let alpha = (0.12 + 0.88 * rev).clamp(0.0, 1.0);
+            let alpha = ((0.12 + 0.88 * rev) * casc_alpha).clamp(0.0, 1.0);
 
             for c_idx in 0..cols {
                 let tidx = r_idx * cols + c_idx;
@@ -2512,7 +2973,7 @@ fn render_section_body(
                 }
                 let tr = &sec.tracks[tidx];
                 let rx = base_x + (c_idx as f32) * (col_w + col_gap) + inset_x * 0.5;
-                let draw_w = col_w - inset_x;
+                let draw_w = (col_w - inset_x).max(60.0);
                 let row_rect = rect_f(rx, ry, draw_w, row_h - 4.0);
                 let hit_rect = rect_f(
                     base_x + (c_idx as f32) * (col_w + col_gap),
@@ -2522,7 +2983,7 @@ fn render_section_body(
                 );
 
                 let is_cur = cur_playing_key.as_deref() == Some(tr.audio_key().as_str());
-                let hov = interactive && pt_in_rect(&hit_rect, mx, my);
+                let hov = in_visible_stage && pt_in_rect(&hit_rect, mx, my);
                 let h_glow = update_hover_glow(hover_glows, tidx as u32, hov, dt);
 
                 if is_cur {
@@ -2533,15 +2994,22 @@ fn render_section_body(
                         0.06 * alpha,
                         rgba(pal[0][0], pal[0][1], pal[0][2], 0.42 * alpha),
                     );
-                } else if h_glow > 0.01 || rev < 0.96 {
-                    let gleam = ((1.0 - rev) * 0.06 + h_glow * 0.085) * alpha;
+                } else if h_glow > 0.01 || rev < 0.96 || casc_shimmer > 0.01 {
+                    let gleam = ((1.0 - rev) * 0.06 + h_glow * 0.085 + casc_shimmer) * alpha;
                     if gleam > 0.006 {
                         c.draw_glass_panel(
                             row_rect,
                             12.0,
-                            rgba(255, 255, 255, gleam),
+                            rgba(255, 255, 255, gleam.min(0.28)),
                             0.035 * h_glow * alpha,
-                            rgba(255, 255, 255, (0.14 * h_glow + (1.0 - rev) * 0.08) * alpha),
+                            rgba(
+                                255,
+                                255,
+                                255,
+                                (0.14 * h_glow + (1.0 - rev) * 0.08 + casc_shimmer * 1.4)
+                                    .min(0.45)
+                                    * alpha,
+                            ),
                         );
                     }
                 }
@@ -2599,7 +3067,7 @@ fn render_section_body(
                 }
 
                 let heart_r = rect_f(hit_rect.right - 78.0, base_ry + 11.0, 28.0, 28.0);
-                let heart_hov = interactive && pt_in_rect(&heart_r, mx, my);
+                let heart_hov = in_visible_stage && pt_in_rect(&heart_r, mx, my);
                 let meta_w = (draw_w - 140.0).max(40.0);
 
                 c.draw_text(
@@ -2655,7 +3123,7 @@ fn render_section_body(
                     1,
                 );
 
-                if interactive && my >= stage.top && my <= stage.bottom {
+                if interactive {
                     if !tr.is_live_radio && heart_hov {
                         hits.push((heart_r, HitTarget::Action(UiAction::ToggleTrackLike(tidx))));
                     } else {
@@ -2665,14 +3133,49 @@ fn render_section_body(
             }
         }
 
-        cur_y += (total_rows as f32) * row_h + 26.0;
+        cur_y += (total_rows as f32) * row_h + 18.0;
+
+        if is_loading_more {
+            let lcx = base_x + inner_w * 0.5;
+            let pill = rect_f(lcx - 118.0, cur_y, 236.0, 36.0);
+            if pill.bottom >= stage.top && pill.top <= stage.bottom {
+                c.draw_glass_panel(
+                    pill,
+                    18.0,
+                    rgba(20, 18, 34, 0.78),
+                    0.06,
+                    rgba(192, 132, 252, 0.36),
+                );
+                c.draw_spinner_arc(
+                    factories,
+                    pill.left + 22.0,
+                    pill.top + 18.0,
+                    8.0,
+                    loader_phase * 2.0,
+                    2.0,
+                    rgba(192, 132, 252, 0.96),
+                );
+                c.draw_text(
+                    "Подгружаем ещё треки...",
+                    &factories.fmt_small_bold,
+                    rect_f(pill.left + 38.0, pill.top, 188.0, 36.0),
+                    rgba(236, 228, 255, 0.96),
+                    -1,
+                );
+            }
+            cur_y += 46.0;
+        }
     }
+
+    // Дополнительный нижний отступ 108px, чтобы при скролле треки плавно уходили под полупрозрачный док, а последний трек поднимался выше него!
+    cur_y += 108.0;
 
     let total_content_h = (cur_y + scroll_y) - stage.top;
     let max_scroll = (total_content_h - stage_h).max(0.0);
 
     if interactive && max_scroll > 8.0 {
-        let sb_track = rect_f(stage.right - 8.0, stage.top + 6.0, 5.0, stage_h - 12.0);
+        let vis_sb_h = (stage_h - 92.0 - 12.0).max(40.0);
+        let sb_track = rect_f(stage.right - 8.0, stage.top + 6.0, 5.0, vis_sb_h);
         let track_h = sb_track.bottom - sb_track.top;
         let thumb_h = ((stage_h / total_content_h) * track_h).clamp(28.0, track_h);
         let thumb_y =
@@ -2723,6 +3226,8 @@ fn render_bottom_dock(
     vm: &PlayerViewModel<'_>,
     pal: RgbTriplet,
     vibrancy_norm: f32,
+    can_reuse_eco_blur: bool,
+    scene_hash: u64,
     wave_phase: f32,
     smooth_wave_amp: f32,
     cover_scale: f32,
@@ -2735,24 +3240,22 @@ fn render_bottom_dock(
     cover_req_tx: &std::sync::mpsc::Sender<(String, u32)>,
 ) {
     let dock = rect_f(0.0, win_h - 92.0, win_w, 92.0);
-    c.draw_glass_panel(
-        dock,
-        0.0,
-        rgba(12, 12, 20, 0.78),
-        0.05,
-        rgba(255, 255, 255, 0.16),
-    );
+    // Невидимый щит кликов в начале overlay_hits: пустая область дока не пропускает клики в треки под стеклом!
+    hits.push((dock, HitTarget::NoOp));
 
-    if vm.fx.waves {
-        c.draw_audio_waves(
-            factories,
-            dock,
-            pal,
-            wave_phase,
-            smooth_wave_amp,
-            vibrancy_norm,
-        );
-    }
+    c.draw_progressive_frosted_dock_backdrop(
+        factories,
+        win_w,
+        win_h,
+        vm.fx.aura,
+        can_reuse_eco_blur,
+        scene_hash,
+        pal,
+        wave_phase,
+        smooth_wave_amp,
+        vibrancy_norm,
+        vm.fx.waves,
+    );
 
     // Дышащая обложка с мягким ореолом в стиле iOS 18 Музыки
     let cov_sz = 54.0 * cover_scale;
@@ -2779,7 +3282,7 @@ fn render_bottom_dock(
             cov_r.left + cov_sz * 0.5,
             cov_r.top + cov_sz * 0.5,
             13.0,
-            loader_phase * 2.5,
+            loader_phase * 2.0,
             2.2,
             rgba(0, 185, 255, 0.95),
         );
@@ -2944,7 +3447,7 @@ fn render_bottom_dock(
             cx,
             cy_btn,
             23.8,
-            loader_phase * 2.5,
+            loader_phase * 2.0,
             2.3,
             rgba(168, 85, 247, 1.0),
         );
@@ -3310,7 +3813,7 @@ fn render_mini_player_layout(
             61.0,
             120.0,
             20.0,
-            loader_phase * 2.5,
+            loader_phase * 2.0,
             2.0,
             rgba(168, 85, 247, 1.0),
         );
@@ -3661,7 +4164,7 @@ fn render_update_banner(
         0.07,
         rgba(168, 115, 255, 0.52),
     );
-    let ver = upd.latest_version.as_deref().unwrap_or("2.1.2-beta");
+    let ver = upd.latest_version.as_deref().unwrap_or("2.1.3-beta");
     c.draw_text(
         &format!("Доступно обновление v{ver}"),
         &factories.fmt_nav_bold,

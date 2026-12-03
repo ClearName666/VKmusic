@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.1.2-beta"
+version = "2.1.3-beta"
 edition = "2021"
 authors = ["VK Music Desktop"]
 license = "MIT"

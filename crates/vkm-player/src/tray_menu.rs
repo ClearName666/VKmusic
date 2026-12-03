@@ -181,6 +181,17 @@ impl TrayMenuD2d {
         f64::from(ratio)
     }
 
+    pub fn attach_custom_canvas(&mut self, canvas: HwndCanvas) {
+        self.canvas = Some(canvas);
+        self.open_fade = 1.0;
+    }
+
+    pub fn upload_cover_ready(&mut self, key: String, w: u32, h: u32, bgra: &[u8]) {
+        if let Some(ref mut c) = self.canvas {
+            c.upload_premultiplied_bgra_bitmap_ready(key, w, h, bgra);
+        }
+    }
+
     pub fn render(
         &mut self,
         factories: &D2dSharedFactories,
@@ -203,6 +214,15 @@ impl TrayMenuD2d {
                 self.canvas = Some(c);
             }
         }
+        self.render_offscreen(factories, snap, cover_req_tx)
+    }
+
+    pub fn render_offscreen(
+        &mut self,
+        factories: &D2dSharedFactories,
+        snap: &TraySnapshot<'_>,
+        cover_req_tx: &std::sync::mpsc::Sender<(String, u32)>,
+    ) -> bool {
         let Some(ref mut c) = self.canvas else {
             return false;
         };

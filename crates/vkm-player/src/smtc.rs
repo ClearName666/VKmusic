@@ -12,10 +12,12 @@ use vkm_core::state::APP_USER_MODEL_ID;
 use vkm_core::turbo_cache::TurboCache;
 use vkm_core::vk_api::VkTrack;
 use windows::core::{factory, Interface, HSTRING};
-use windows::Foundation::{EventRegistrationToken, IAsyncOperation, TypedEventHandler};
+use windows::Foundation::{EventRegistrationToken, IAsyncOperation, TimeSpan, TypedEventHandler};
 use windows::Media::{
-    MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
-    SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
+    MediaPlaybackStatus, MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs,
+    SystemMediaTransportControls, SystemMediaTransportControlsButton,
+    SystemMediaTransportControlsButtonPressedEventArgs,
+    SystemMediaTransportControlsTimelineProperties,
 };
 use windows::Storage::Streams::{
     DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
@@ -146,9 +148,11 @@ fn ensure_smtc_compatible_image_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
 pub struct SmtcManager {
     smtc: SystemMediaTransportControls,
     _button_token: EventRegistrationToken,
+    _seek_token: EventRegistrationToken,
     last_audio_key: String,
     last_cover: String,
     last_playing: Option<bool>,
+    last_rate_milli: u32,
     cover_seq: Arc<AtomicU64>,
     thumb_tx: mpsc::Sender<(u64, String)>,
 }
@@ -182,6 +186,8 @@ impl SmtcManager {
         let _ = smtc.SetIsNextEnabled(true);
         let _ = smtc.SetIsPreviousEnabled(true);
         let _ = smtc.SetIsStopEnabled(true);
+        let _ = smtc.SetIsRewindEnabled(true);
+        let _ = smtc.SetIsFastForwardEnabled(true);
         let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed);
 
         let proxy_btn = proxy.clone();
@@ -197,6 +203,8 @@ impl SmtcManager {
                         SystemMediaTransportControlsButton::Next => Some("next"),
                         SystemMediaTransportControlsButton::Previous => Some("prev"),
                         SystemMediaTransportControlsButton::Stop => Some("pause"),
+                        SystemMediaTransportControlsButton::FastForward => Some("ffwd"),
+                        SystemMediaTransportControlsButton::Rewind => Some("rewind"),
                         _ => None,
                     };
                     if let Some(c) = cmd {
@@ -211,6 +219,25 @@ impl SmtcManager {
         let token = smtc
             .ButtonPressed(&handler)
             .map_err(|e| format!("ButtonPressed subscribe failed: {e}"))?;
+
+        let proxy_seek = proxy.clone();
+        let seek_handler = TypedEventHandler::<
+            SystemMediaTransportControls,
+            PlaybackPositionChangeRequestedEventArgs,
+        >::new(move |_sender, args| {
+            if let Some(args) = args {
+                if let Ok(ts) = args.RequestedPlaybackPosition() {
+                    let secs = (ts.Duration as f64 / 10_000_000.0).max(0.0);
+                    log_info("SMTC", format!("System timeline seek requested: {secs:.2}s"));
+                    let _ = proxy_seek.send_event(UserEvent::SmtcSeek(secs));
+                }
+            }
+            Ok(())
+        });
+
+        let seek_token = smtc
+            .PlaybackPositionChangeRequested(&seek_handler)
+            .map_err(|e| format!("PlaybackPositionChangeRequested subscribe failed: {e}"))?;
 
         let cover_seq = Arc::new(AtomicU64::new(0));
         let (thumb_tx, thumb_rx) = mpsc::channel::<(u64, String)>();
@@ -260,23 +287,41 @@ impl SmtcManager {
         Ok(Self {
             smtc,
             _button_token: token,
+            _seek_token: seek_token,
             last_audio_key: String::new(),
             last_cover: String::new(),
             last_playing: None,
+            last_rate_milli: 1000,
             cover_seq,
             thumb_tx,
         })
     }
 
-    /// Бесшовно обновляет карточку в медиа-оверлее Windows 10/11 без её пропадания при переключении трека.
-    pub fn sync_track(&mut self, track: Option<&VkTrack>, is_playing: bool, is_buffering: bool) {
+    /// Бесшовно обновляет карточку и таймлайн в медиа-оверлее Windows 10/11 без её пропадания при переключении трека.
+    pub fn sync_track(
+        &mut self,
+        track: Option<&VkTrack>,
+        is_playing: bool,
+        is_buffering: bool,
+        pos_secs: f64,
+        dur_secs: f64,
+        playback_rate: f64,
+    ) {
         let Some(tr) = track else {
             if self.last_playing != Some(false) {
                 self.last_playing = Some(false);
                 let _ = self.smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed);
             }
+            self.sync_timeline(None, 0.0, 0.0);
             return;
         };
+
+        let rate_clamped = playback_rate.clamp(0.25, 4.0);
+        let rate_milli = (rate_clamped * 1000.0).round() as u32;
+        if rate_milli != self.last_rate_milli {
+            self.last_rate_milli = rate_milli;
+            let _ = self.smtc.SetPlaybackRate(rate_clamped);
+        }
 
         let effective_playing = is_playing || (is_buffering && self.last_playing == Some(true));
         if self.last_playing != Some(effective_playing) {
@@ -305,7 +350,10 @@ impl SmtcManager {
             }
             log_info(
                 "SMTC",
-                format!("Updated card seamlessly: '{} — {}' (playing={effective_playing})", tr.artist, tr.title),
+                format!(
+                    "Updated card seamlessly: '{} — {}' (playing={effective_playing})",
+                    tr.artist, tr.title
+                ),
             );
         }
 
@@ -314,6 +362,39 @@ impl SmtcManager {
             let seq = self.cover_seq.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = self.thumb_tx.send((seq, tr.cover_url.clone()));
         }
+
+        self.sync_timeline(Some(tr), pos_secs, dur_secs);
+    }
+
+    pub fn sync_timeline(&mut self, track: Option<&VkTrack>, pos_secs: f64, dur_secs: f64) {
+        let Ok(props) = SystemMediaTransportControlsTimelineProperties::new() else {
+            return;
+        };
+        let eff_dur = if dur_secs > 0.5 && dur_secs.is_finite() {
+            dur_secs
+        } else {
+            track.map_or(0.0, |t| f64::from(t.duration))
+        };
+        let is_live = track.map_or(true, |t| t.is_live_radio);
+        let (pos_ticks, dur_ticks) = if is_live || eff_dur <= 0.5 || !eff_dur.is_finite() {
+            (0i64, 0i64)
+        } else {
+            let d = (eff_dur * 10_000_000.0).round() as i64;
+            let p = ((pos_secs.max(0.0) * 10_000_000.0).round() as i64).clamp(0, d);
+            (p, d)
+        };
+        let _ = props.SetStartTime(TimeSpan { Duration: 0 });
+        let _ = props.SetMinSeekTime(TimeSpan { Duration: 0 });
+        let _ = props.SetPosition(TimeSpan {
+            Duration: pos_ticks,
+        });
+        let _ = props.SetMaxSeekTime(TimeSpan {
+            Duration: dur_ticks,
+        });
+        let _ = props.SetEndTime(TimeSpan {
+            Duration: dur_ticks,
+        });
+        let _ = self.smtc.UpdateTimelineProperties(&props);
     }
 
     pub fn apply_thumbnail(&self, seq: u64, stream_ref: RandomAccessStreamReference) {

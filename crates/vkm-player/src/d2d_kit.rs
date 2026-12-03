@@ -41,8 +41,14 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
 };
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICImagingFactory,
+    WICBitmapCacheOnLoad,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 pub const D2DERR_RECREATE_TARGET_HR: i32 = -2003238900; // 0x8899000C
+pub const DOCK_BLUR_STRIP_H: f32 = 124.0;
 /// Расширенный LRU-кэш обложек в ОЗУ/VRAM (до 512 текстур ~15–22 МБ) — исключает повторное декодирование при скролле!
 const MAX_BITMAP_LRU: usize = 512;
 const MAX_TEXT_METRIC_CACHE: usize = 3072;
@@ -66,6 +72,7 @@ pub enum VectorIcon {
     TrayDown,
     WinMinimize,
     WinMaximize,
+    WinRestore,
     WinClose,
     NavHome,
     NavMusic,
@@ -253,9 +260,10 @@ struct AuraBackdropCache {
     last_pal: RgbTriplet,
     last_phase: f32,
     last_vib_q: u8,
+    seq: u64,
 }
 
-/// Полноразмерный offscreen-кэш статичной верхней сцены (`Шапка + Боковая панель + Список треков`) для Eco-режима (~0.1% ЦП/ГП)!
+/// Полноразмерный offscreen-кэш верхней сцены (`Шапка + Боковая панель + Список треков`) для Eco-режима и живого размытия дока!
 struct StaticSceneCache {
     rt: ID2D1BitmapRenderTarget,
     bmp: ID2D1Bitmap,
@@ -265,17 +273,34 @@ struct StaticSceneCache {
     valid: bool,
 }
 
+/// Пирамида двукратного размытия (Dual-Kawase `640x62 -> 320x31 -> 160x16 -> 320x31 -> 640x62`) для матового стекла нижнего плеера без мерцания текста.
+struct DockBlurCache {
+    rt0: ID2D1BitmapRenderTarget,
+    bmp0: ID2D1Bitmap,
+    rt1: ID2D1BitmapRenderTarget,
+    bmp1: ID2D1Bitmap,
+    rt2: ID2D1BitmapRenderTarget,
+    bmp2: ID2D1Bitmap,
+    last_scene_hash: u64,
+    last_aura_seq: u64,
+    valid: bool,
+}
+
 pub struct HwndCanvas {
-    pub hwnd_rt: ID2D1HwndRenderTarget,
+    pub root_rt: ID2D1RenderTarget,
+    pub hwnd_rt: Option<ID2D1HwndRenderTarget>,
     active_rt: RefCell<ID2D1RenderTarget>,
     pub brush: ID2D1SolidColorBrush,
     brand_brush: ID2D1LinearGradientBrush,
     white_sheen_brush: ID2D1LinearGradientBrush,
+    dock_mask_brush: ID2D1LinearGradientBrush,
+    dock_tint_brush: ID2D1LinearGradientBrush,
     pub round_stroke: windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle,
     layers_pool: [ID2D1Layer; 2],
     pal_brushes: RefCell<Option<CachedPaletteBrushes>>,
     aura_cache: RefCell<Option<AuraBackdropCache>>,
     scene_cache: RefCell<Option<StaticSceneCache>>,
+    dock_blur_cache: RefCell<Option<DockBlurCache>>,
     bitmaps_map: HashMap<String, (ID2D1Bitmap, Instant)>,
     bitmaps_order: VecDeque<String>,
     pending_urls: RefCell<HashSet<String>>,
@@ -316,22 +341,67 @@ impl HwndCanvas {
                 .CreateHwndRenderTarget(&rt_props, &hwnd_props)
                 .map_err(|e| format!("CreateHwndRenderTarget: {e}"))?
         };
-        unsafe {
-            hwnd_rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        }
-
-        let base_rt: ID2D1RenderTarget = hwnd_rt
+        let root_rt: ID2D1RenderTarget = hwnd_rt
             .cast()
             .map_err(|e| format!("Cast ID2D1RenderTarget: {e}"))?;
+        Self::from_root_rt(factories, root_rt, Some(hwnd_rt))
+    }
+
+    /// Создаёт изолированный программный WIC-холст точного разрешения (`96 DPI`) для генерации эталонных скриншотов без утечек личной сессии.
+    pub fn new_wic_offscreen(
+        factories: &D2dSharedFactories,
+        width: u32,
+        height: u32,
+    ) -> Result<(Self, IWICBitmap), String> {
+        unsafe {
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("WIC factory: {e}"))?;
+            let wic_bmp = wic
+                .CreateBitmap(
+                    width.max(1),
+                    height.max(1),
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapCacheOnLoad,
+                )
+                .map_err(|e| format!("WIC CreateBitmap: {e}"))?;
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: Default::default(),
+            };
+            let root_rt = factories
+                .d2d
+                .CreateWicBitmapRenderTarget(&wic_bmp, &rt_props)
+                .map_err(|e| format!("CreateWicBitmapRenderTarget: {e}"))?;
+            let canvas = Self::from_root_rt(factories, root_rt, None)?;
+            Ok((canvas, wic_bmp))
+        }
+    }
+
+    fn from_root_rt(
+        factories: &D2dSharedFactories,
+        root_rt: ID2D1RenderTarget,
+        hwnd_rt: Option<ID2D1HwndRenderTarget>,
+    ) -> Result<Self, String> {
+        unsafe {
+            root_rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
 
         let brush = unsafe {
-            hwnd_rt
+            root_rt
                 .CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)
                 .map_err(|e| format!("CreateSolidColorBrush: {e}"))?
         };
 
         let brand_brush = create_linear_brush(
-            &hwnd_rt,
+            &root_rt,
             &[
                 (0.0, rgba(0, 119, 255, 1.0)),
                 (0.52, rgba(143, 43, 255, 1.0)),
@@ -339,10 +409,30 @@ impl HwndCanvas {
             ],
         )?;
         let white_sheen_brush = create_linear_brush(
-            &hwnd_rt,
+            &root_rt,
             &[
                 (0.0, rgba(255, 255, 255, 1.0)),
                 (1.0, rgba(255, 255, 255, 0.22)),
+            ],
+        )?;
+        let dock_mask_brush = create_linear_brush(
+            &root_rt,
+            &[
+                (0.00, rgba(255, 255, 255, 0.00)),
+                (0.18, rgba(255, 255, 255, 0.24)),
+                (0.38, rgba(255, 255, 255, 0.72)),
+                (0.64, rgba(255, 255, 255, 0.94)),
+                (1.00, rgba(255, 255, 255, 1.00)),
+            ],
+        )?;
+        let dock_tint_brush = create_linear_brush(
+            &root_rt,
+            &[
+                (0.00, rgba(7, 7, 13, 0.00)),
+                (0.20, rgba(8, 8, 15, 0.22)),
+                (0.40, rgba(8, 8, 15, 0.68)),
+                (0.72, rgba(6, 6, 12, 0.86)),
+                (1.00, rgba(5, 5, 10, 0.94)),
             ],
         )?;
 
@@ -362,27 +452,32 @@ impl HwndCanvas {
         };
 
         let layer0 = unsafe {
-            hwnd_rt
+            root_rt
                 .CreateLayer(None)
                 .map_err(|e| format!("CreateLayer0: {e}"))?
         };
         let layer1 = unsafe {
-            hwnd_rt
+            root_rt
                 .CreateLayer(None)
                 .map_err(|e| format!("CreateLayer1: {e}"))?
         };
 
+        let active_rt = RefCell::new(root_rt.clone());
         Ok(Self {
+            root_rt,
             hwnd_rt,
-            active_rt: RefCell::new(base_rt),
+            active_rt,
             brush,
             brand_brush,
             white_sheen_brush,
+            dock_mask_brush,
+            dock_tint_brush,
             round_stroke,
             layers_pool: [layer0, layer1],
             pal_brushes: RefCell::new(None),
             aura_cache: RefCell::new(None),
             scene_cache: RefCell::new(None),
+            dock_blur_cache: RefCell::new(None),
             bitmaps_map: HashMap::with_capacity(MAX_BITMAP_LRU),
             bitmaps_order: VecDeque::with_capacity(MAX_BITMAP_LRU),
             pending_urls: RefCell::new(HashSet::new()),
@@ -397,18 +492,26 @@ impl HwndCanvas {
     pub fn resize(&self, phys_w: u32, phys_h: u32, scale_factor: f64) {
         let dpi = (96.0 * scale_factor) as f32;
         *self.scene_cache.borrow_mut() = None;
+        if let Some(ref mut bc) = *self.dock_blur_cache.borrow_mut() {
+            bc.valid = false;
+        }
         unsafe {
-            self.hwnd_rt.SetDpi(dpi, dpi);
-            let _ = self.hwnd_rt.Resize(&D2D_SIZE_U {
-                width: phys_w.max(1),
-                height: phys_h.max(1),
-            });
+            self.root_rt.SetDpi(dpi, dpi);
+            if let Some(ref hrt) = self.hwnd_rt {
+                let _ = hrt.Resize(&D2D_SIZE_U {
+                    width: phys_w.max(1),
+                    height: phys_h.max(1),
+                });
+            }
         }
     }
 
     pub fn invalidate_scene_cache(&self) {
         if let Some(ref mut sc) = *self.scene_cache.borrow_mut() {
             sc.valid = false;
+        }
+        if let Some(ref mut bc) = *self.dock_blur_cache.borrow_mut() {
+            bc.valid = false;
         }
     }
 
@@ -417,16 +520,14 @@ impl HwndCanvas {
     }
 
     pub fn begin_draw(&self) {
-        if let Ok(base) = self.hwnd_rt.cast::<ID2D1RenderTarget>() {
-            *self.active_rt.borrow_mut() = base;
-        }
+        *self.active_rt.borrow_mut() = self.root_rt.clone();
         unsafe {
-            self.hwnd_rt.BeginDraw();
+            self.root_rt.BeginDraw();
         }
     }
 
     pub fn end_draw(&self) -> EndDrawOutcome {
-        let res = unsafe { self.hwnd_rt.EndDraw(None, None) };
+        let res = unsafe { self.root_rt.EndDraw(None, None) };
         match res {
             Ok(()) => EndDrawOutcome::Ok,
             Err(e) if e.code().0 == D2DERR_RECREATE_TARGET_HR => EndDrawOutcome::RecreateTarget,
@@ -440,7 +541,7 @@ impl HwndCanvas {
         }
     }
 
-    /// Рендерит атмосферный фон обложки через лёгкую `256x160` offscreen-текстуру (экономия 98% нагрузки на ГП!).
+    /// Рендерит атмосферный фон обложки через лёгкую `256x160` offscreen-текстуру (строго целые гармоники фазы — бесшовный цикл!).
     pub fn draw_cached_aura_backdrop(
         &self,
         pal: RgbTriplet,
@@ -470,7 +571,7 @@ impl HwndCanvas {
                 alphaMode: D2D1_ALPHA_MODE_IGNORE,
             };
             unsafe {
-                if let Ok(ort) = self.hwnd_rt.CreateCompatibleRenderTarget(
+                if let Ok(ort) = self.root_rt.CreateCompatibleRenderTarget(
                     Some(&sz_f),
                     Some(&px_u),
                     Some(&fmt),
@@ -483,6 +584,7 @@ impl HwndCanvas {
                             last_pal: [[0; 3]; 3],
                             last_phase: -10.0,
                             last_vib_q: 255,
+                            seq: 0,
                         });
                     }
                 }
@@ -490,9 +592,13 @@ impl HwndCanvas {
         }
 
         if let Some(ref mut ac) = *cache_guard {
-            let phase_diff = (aura_phase - ac.last_phase).abs();
-            let need_redraw =
-                ac.last_pal != pal || ac.last_vib_q != vib_q || phase_diff >= 0.042;
+            let d_ang = if ac.last_phase < 0.0 {
+                10.0
+            } else {
+                let da = aura_phase - ac.last_phase;
+                da.sin().hypot(da.cos() - 1.0)
+            };
+            let need_redraw = ac.last_pal != pal || ac.last_vib_q != vib_q || d_ang >= 0.042;
 
             if need_redraw {
                 if let Some(ref brushes) = *self.pal_brushes.borrow() {
@@ -502,27 +608,28 @@ impl HwndCanvas {
                         ac.rt.BeginDraw();
                         ac.rt.Clear(Some(&rgba(4, 4, 8, 1.0)));
 
+                        // Целочисленные множители фазы (1x и 2x) гарантируют полное совпадение начала и конца цикла TAU!
                         let blobs: [(usize, f32, f32, f32, f32, f32); 4] = [
                             (
                                 0,
-                                AURA_W * (0.22 + (aura_phase * 0.7).sin() * 0.08),
-                                AURA_H * (0.86 + (aura_phase * 0.55).cos() * 0.06),
+                                AURA_W * (0.22 + aura_phase.sin() * 0.08),
+                                AURA_H * (0.86 + aura_phase.cos() * 0.06),
                                 AURA_W * 0.50,
                                 AURA_H * 0.46,
                                 aura_alpha * 0.86,
                             ),
                             (
                                 1,
-                                AURA_W * (0.55 + (aura_phase * 0.62).cos() * 0.10),
-                                AURA_H * (0.90 + (aura_phase * 0.8).sin() * 0.05),
+                                AURA_W * (0.55 + aura_phase.cos() * 0.10),
+                                AURA_H * (0.90 + (aura_phase * 2.0).sin() * 0.05),
                                 AURA_W * 0.48,
                                 AURA_H * 0.44,
                                 aura_alpha * 0.78,
                             ),
                             (
                                 2,
-                                AURA_W * (0.86 + (aura_phase * 0.5 + 1.8).sin() * 0.08),
-                                AURA_H * (0.84 + (aura_phase * 0.72 + 1.1).cos() * 0.06),
+                                AURA_W * (0.86 + (aura_phase * 2.0 + 1.8).sin() * 0.08),
+                                AURA_H * (0.84 + (aura_phase + 1.1).cos() * 0.06),
                                 AURA_W * 0.46,
                                 AURA_H * 0.42,
                                 aura_alpha * 0.82,
@@ -552,6 +659,7 @@ impl HwndCanvas {
                             ac.last_pal = pal;
                             ac.last_phase = aura_phase;
                             ac.last_vib_q = vib_q;
+                            ac.seq = ac.seq.wrapping_add(1);
                         }
                     }
                 }
@@ -593,9 +701,16 @@ impl HwndCanvas {
         false
     }
 
-    /// Записывает верхнюю статичную сцену в полупрозрачный `ID2D1BitmapRenderTarget` и выводит её на экран.
-    pub fn record_and_blit_scene<F>(&self, dip_w: f32, dip_h: f32, state_hash: u64, mut draw_fn: F)
-    where
+    /// Записывает верхнюю сцену в полупрозрачный `ID2D1BitmapRenderTarget` и выводит её на экран.
+    /// При `mark_valid = true` сохраняет кэш для Eco-режима; при `false` (активный скролл) оставляет текстуру для живого размытия нижнего плеера!
+    pub fn record_and_blit_scene<F>(
+        &self,
+        dip_w: f32,
+        dip_h: f32,
+        state_hash: u64,
+        mark_valid: bool,
+        mut draw_fn: F,
+    ) where
         F: FnMut(&Self),
     {
         let w_u = dip_w.round().max(1.0) as u32;
@@ -616,7 +731,7 @@ impl HwndCanvas {
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 };
                 *guard = unsafe {
-                    self.hwnd_rt
+                    self.root_rt
                         .CreateCompatibleRenderTarget(
                             Some(&sz_f),
                             None,
@@ -659,8 +774,8 @@ impl HwndCanvas {
             if ok {
                 let mut guard = self.scene_cache.borrow_mut();
                 if let Some(ref mut sc) = *guard {
-                    sc.state_hash = state_hash;
-                    sc.valid = true;
+                    sc.state_hash = if mark_valid { state_hash } else { 0 };
+                    sc.valid = mark_valid;
                     let dst = rect_f(0.0, 0.0, dip_w, dip_h);
                     unsafe {
                         self.rt().DrawBitmap(
@@ -677,6 +792,245 @@ impl HwndCanvas {
         }
 
         draw_fn(self);
+    }
+
+    /// Рисует прогрессивно размытую стеклянную подложку нижнего плеера: плотное матовое стекло снизу плавно растворяется к верху без резкой границы!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_progressive_frosted_dock_backdrop(
+        &self,
+        factories: &D2dSharedFactories,
+        win_w: f32,
+        win_h: f32,
+        aura_enabled: bool,
+        can_reuse_eco_blur: bool,
+        scene_hash: u64,
+        pal: RgbTriplet,
+        wave_phase: f32,
+        smooth_amp: f32,
+        vibrancy_norm: f32,
+        waves_enabled: bool,
+    ) {
+        let strip_h = DOCK_BLUR_STRIP_H.min(win_h);
+        if win_w < 32.0 || strip_h < 24.0 {
+            return;
+        }
+        let y0 = (win_h - strip_h).max(0.0);
+
+        {
+            let mut guard = self.dock_blur_cache.borrow_mut();
+            if guard.is_none() {
+                let make_lvl = |w: u32, h: u32| -> Option<(ID2D1BitmapRenderTarget, ID2D1Bitmap)> {
+                    let sz_f = D2D_SIZE_F {
+                        width: w as f32,
+                        height: h as f32,
+                    };
+                    let px_u = D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    };
+                    let fmt = D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    };
+                    unsafe {
+                        let ort = self
+                            .root_rt
+                            .CreateCompatibleRenderTarget(
+                                Some(&sz_f),
+                                Some(&px_u),
+                                Some(&fmt),
+                                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+                            )
+                            .ok()?;
+                        let bmp = ort.GetBitmap().ok()?;
+                        Some((ort, bmp))
+                    }
+                };
+                if let (Some((rt0, bmp0)), Some((rt1, bmp1)), Some((rt2, bmp2))) =
+                    (make_lvl(640, 62), make_lvl(320, 31), make_lvl(160, 16))
+                {
+                    *guard = Some(DockBlurCache {
+                        rt0,
+                        bmp0,
+                        rt1,
+                        bmp1,
+                        rt2,
+                        bmp2,
+                        last_scene_hash: 0,
+                        last_aura_seq: u64::MAX,
+                        valid: false,
+                    });
+                }
+            }
+        }
+
+        let aura_seq = if aura_enabled {
+            self.aura_cache.borrow().as_ref().map_or(0, |ac| ac.seq)
+        } else {
+            0
+        };
+        let aura_bmp_opt = if aura_enabled {
+            self.aura_cache
+                .borrow()
+                .as_ref()
+                .map(|ac| ac.bmp.clone())
+        } else {
+            None
+        };
+        let scene_bmp_opt = self
+            .scene_cache
+            .borrow()
+            .as_ref()
+            .map(|sc| sc.bmp.clone());
+
+        let blurred_bmp_opt = {
+            let mut guard = self.dock_blur_cache.borrow_mut();
+            if let Some(ref mut bc) = *guard {
+                let need_blur = !can_reuse_eco_blur
+                    || !bc.valid
+                    || bc.last_scene_hash != scene_hash
+                    || bc.last_aura_seq != aura_seq;
+                if need_blur {
+                    let dst0 = rect_f(0.0, 0.0, 640.0, 62.0);
+                    let dst1 = rect_f(0.0, 0.0, 320.0, 31.0);
+                    let dst2 = rect_f(0.0, 0.0, 160.0, 16.0);
+                    unsafe {
+                        // Шаг 1: Сбор нижнего среза ауры + прокручиваемого списка в 640x62 (~2x)
+                        bc.rt0.BeginDraw();
+                        bc.rt0.Clear(Some(&rgba(4, 4, 8, 1.0)));
+                        if let Some(ref aura_bmp) = aura_bmp_opt {
+                            let aura_y0 = 160.0 * (y0 / win_h.max(1.0)).clamp(0.0, 0.98);
+                            let aura_src = rect_f(0.0, aura_y0, 256.0, (160.0 - aura_y0).max(1.0));
+                            bc.rt0.DrawBitmap(
+                                aura_bmp,
+                                Some(&dst0),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                Some(&aura_src),
+                            );
+                        }
+                        if let Some(ref scene_bmp) = scene_bmp_opt {
+                            let src_scene = rect_f(0.0, y0, win_w, strip_h);
+                            bc.rt0.DrawBitmap(
+                                scene_bmp,
+                                Some(&dst0),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                Some(&src_scene),
+                            );
+                        }
+                        let _ = bc.rt0.EndDraw(None, None);
+
+                        // Шаг 2: 640x62 -> 320x31
+                        bc.rt1.BeginDraw();
+                        let src0 = rect_f(0.5, 0.5, 639.0, 61.0);
+                        bc.rt1.DrawBitmap(
+                            &bc.bmp0,
+                            Some(&dst1),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            Some(&src0),
+                        );
+                        let _ = bc.rt1.EndDraw(None, None);
+
+                        // Шаг 3: 320x31 -> 160x16
+                        bc.rt2.BeginDraw();
+                        let src1 = rect_f(0.5, 0.5, 319.0, 30.0);
+                        bc.rt2.DrawBitmap(
+                            &bc.bmp1,
+                            Some(&dst2),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            Some(&src1),
+                        );
+                        let _ = bc.rt2.EndDraw(None, None);
+
+                        // Шаг 4: Dual-Kawase апсемпл 160x16 -> 320x31
+                        bc.rt1.BeginDraw();
+                        let up2 = rect_f(0.35, 0.35, 159.3, 15.3);
+                        bc.rt1.DrawBitmap(
+                            &bc.bmp2,
+                            Some(&dst1),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            Some(&up2),
+                        );
+                        let _ = bc.rt1.EndDraw(None, None);
+
+                        // Шаг 5: Dual-Kawase апсемпл 320x31 -> 640x62
+                        bc.rt0.BeginDraw();
+                        let up1 = rect_f(0.35, 0.35, 319.3, 30.3);
+                        bc.rt0.DrawBitmap(
+                            &bc.bmp1,
+                            Some(&dst0),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            Some(&up1),
+                        );
+                        if bc.rt0.EndDraw(None, None).is_ok() {
+                            bc.last_scene_hash = scene_hash;
+                            bc.last_aura_seq = aura_seq;
+                            bc.valid = true;
+                        }
+                    }
+                }
+                Some(bc.bmp0.clone())
+            } else {
+                None
+            }
+        };
+
+        let strip_rect = rect_f(0.0, y0, win_w, strip_h);
+        unsafe {
+            self.dock_mask_brush.SetStartPoint(pt2(0.0, y0));
+            self.dock_mask_brush.SetEndPoint(pt2(0.0, win_h));
+            self.dock_tint_brush.SetStartPoint(pt2(0.0, y0));
+            self.dock_tint_brush.SetEndPoint(pt2(0.0, win_h));
+
+            let Ok(mask_brush) = self
+                .dock_mask_brush
+                .cast::<windows::Win32::Graphics::Direct2D::ID2D1Brush>()
+            else {
+                return;
+            };
+            let mut params = D2D1_LAYER_PARAMETERS {
+                contentBounds: strip_rect,
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(Some(mask_brush)),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            self.rt().PushLayer(&params, &self.layers_pool[0]);
+            // Освобождаем временную COM-ссылку кисти маски сразу после PushLayer!
+            std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
+
+            if let Some(ref blur_bmp) = blurred_bmp_opt {
+                self.rt().DrawBitmap(
+                    blur_bmp,
+                    Some(&strip_rect),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+            self.rt().FillRectangle(&strip_rect, &self.dock_tint_brush);
+        }
+
+        if waves_enabled {
+            let wave_rect = rect_f(0.0, (win_h - 94.0).max(y0), win_w, 94.0_f32.min(strip_h));
+            self.draw_audio_waves(
+                factories,
+                wave_rect,
+                pal,
+                wave_phase,
+                smooth_amp,
+                vibrancy_norm,
+            );
+        }
+
+        self.pop_layer();
     }
 
     /// Открывает аппаратный слой прозрачности iOS-перехода (`slot` = 0 или 1, 0 аллокаций на кадр!).
@@ -736,6 +1090,27 @@ impl HwndCanvas {
         height: u32,
         bgra: &[u8],
     ) {
+        self.upload_premultiplied_bgra_bitmap_inner(key, width, height, bgra, false);
+    }
+
+    pub fn upload_premultiplied_bgra_bitmap_ready(
+        &mut self,
+        key: String,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) {
+        self.upload_premultiplied_bgra_bitmap_inner(key, width, height, bgra, true);
+    }
+
+    fn upload_premultiplied_bgra_bitmap_inner(
+        &mut self,
+        key: String,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        ready_immediately: bool,
+    ) {
         self.pending_urls.borrow_mut().remove(&key);
         self.invalidate_scene_cache();
         if width == 0 || height == 0 || bgra.len() < (width * height * 4) as usize {
@@ -753,7 +1128,7 @@ impl HwndCanvas {
             dpiY: 96.0,
         };
         let bmp_res = unsafe {
-            self.hwnd_rt.CreateBitmap(
+            self.root_rt.CreateBitmap(
                 D2D_SIZE_U { width, height },
                 Some(bgra.as_ptr() as *const c_void),
                 width * 4,
@@ -766,8 +1141,15 @@ impl HwndCanvas {
                     self.bitmaps_map.remove(&evicted);
                 }
             }
+            let stamp = if ready_immediately {
+                Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(2))
+                    .unwrap_or_else(Instant::now)
+            } else {
+                Instant::now()
+            };
             self.bitmaps_order.push_back(key.clone());
-            self.bitmaps_map.insert(key, (bmp, Instant::now()));
+            self.bitmaps_map.insert(key, (bmp, stamp));
         }
     }
 
@@ -895,17 +1277,17 @@ impl HwndCanvas {
         if !needs_rebuild {
             return;
         }
-        let Ok(b0) = create_radial_brush(&self.hwnd_rt, pal[0]) else {
+        let Ok(b0) = create_radial_brush(&self.root_rt, pal[0]) else {
             return;
         };
-        let Ok(b1) = create_radial_brush(&self.hwnd_rt, pal[1]) else {
+        let Ok(b1) = create_radial_brush(&self.root_rt, pal[1]) else {
             return;
         };
-        let Ok(b2) = create_radial_brush(&self.hwnd_rt, pal[2]) else {
+        let Ok(b2) = create_radial_brush(&self.root_rt, pal[2]) else {
             return;
         };
         let Ok(wg) = create_linear_brush(
-            &self.hwnd_rt,
+            &self.root_rt,
             &[
                 (0.0, rgba(pal[0][0], pal[0][1], pal[0][2], 1.0)),
                 (0.5, rgba(pal[1][0], pal[1][1], pal[1][2], 0.94)),
@@ -950,7 +1332,7 @@ impl HwndCanvas {
         }
     }
 
-    /// Рисует 3 плавных градиентных слоя аудио-волн с оптимизированным числом сегментов для минимальной нагрузки на ГП.
+    /// Рисует 3 плавных градиентных слоя аудио-волн с точными целочисленными гармониками фазы (абсолютно бесшовный цикл!).
     pub fn draw_audio_waves(
         &self,
         factories: &D2dSharedFactories,
@@ -994,22 +1376,13 @@ impl HwndCanvas {
                     continue;
                 };
 
-                let max_amp = 14.5 - lf * 3.0;
-                let amp = 2.6 + (max_amp - 2.6) * smooth_amp;
-                let freq = 0.0072 + lf * 0.0027;
-                let speed = wave_phase * (1.0 + lf * 0.34) + lf * 1.75;
                 let base_y = dock_rect.bottom - 23.0 - lf * 6.5;
 
                 sink.BeginFigure(pt2(dock_rect.left, dock_rect.bottom), D2D1_FIGURE_BEGIN_FILLED);
                 for s in 0..=steps {
                     let ratio = (s as f32) / (steps as f32);
                     let x = dock_rect.left + ratio * w;
-                    let env = (ratio * std::f32::consts::PI).sin();
-                    let y = base_y
-                        + ((x - dock_rect.left) * freq + speed).sin() * amp * env
-                        + ((x - dock_rect.left) * freq * 1.85 - speed * 0.72).cos()
-                            * (amp * 0.46)
-                            * env;
+                    let y = base_y + eval_wave_offset_y(layer, ratio, w, wave_phase, smooth_amp);
                     sink.AddLine(pt2(x, y));
                 }
                 sink.AddLine(pt2(dock_rect.right, dock_rect.bottom));
@@ -1455,6 +1828,35 @@ impl HwndCanvas {
                 );
             }
 
+            VectorIcon::WinRestore => {
+                self.stroke_round(
+                    rect_f(cx - 5.2 * s, cy - 2.4 * s, 7.8 * s, 7.8 * s),
+                    1.5 * s,
+                    1.4 * s,
+                    color,
+                );
+                unsafe {
+                    if let Ok(geom) = factories.d2d.CreatePathGeometry() {
+                        if let Ok(sink) = geom.Open() {
+                            sink.BeginFigure(
+                                pt2(cx - 2.2 * s, cy - 2.6 * s),
+                                D2D1_FIGURE_BEGIN_HOLLOW,
+                            );
+                            sink.AddLine(pt2(cx - 2.2 * s, cy - 5.0 * s));
+                            sink.AddLine(pt2(cx + 5.0 * s, cy - 5.0 * s));
+                            sink.AddLine(pt2(cx + 5.0 * s, cy + 2.2 * s));
+                            sink.AddLine(pt2(cx + 2.8 * s, cy + 2.2 * s));
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            if sink.Close().is_ok() {
+                                self.set_color(color);
+                                self.rt()
+                                    .DrawGeometry(&geom, &self.brush, 1.35 * s, &self.round_stroke);
+                            }
+                        }
+                    }
+                }
+            }
+
             VectorIcon::WinClose => {
                 self.draw_line(
                     pt2(cx - 4.6 * s, cy - 4.6 * s),
@@ -1819,13 +2221,13 @@ impl HwndCanvas {
         self.fill_round(rect_f(cx + gap * 0.5, cy - h * 0.5, bw, h), 1.4, color);
     }
 
-    /// Анимированный мини-эквалайзер поверх играющего трека в списке (в стиле iOS Музыки).
+    /// Анимированный мини-эквалайзер поверх играющего трека или карточки VK Микс (строго целочисленная гармоника `3x`).
     pub fn draw_live_eq_bars(&self, cx: f32, cy: f32, phase: f32, color: D2D1_COLOR_F) {
         let bar_w = 2.6;
         let step = 4.6;
         for i in 0..4 {
             let fi = i as f32;
-            let wave = (phase * 4.2 + fi * 1.15).sin().abs();
+            let wave = (phase * 3.0 + fi * 1.15).sin().abs();
             let h = 4.5 + wave * 11.5;
             let bx = cx + (fi - 1.5) * step - bar_w * 0.5;
             self.fill_round(rect_f(bx, cy - h * 0.5, bar_w, h), 1.3, color);
@@ -1873,7 +2275,7 @@ impl HwndCanvas {
 
         for (idx, &br) in base_ratios.iter().enumerate() {
             let mult = if let Some(ph) = anim_phase {
-                0.52 + 0.58 * ((ph * 3.8 + (idx as f32) * 0.85).sin().abs())
+                0.52 + 0.58 * ((ph * 2.0 + (idx as f32) * 0.85).sin().abs())
             } else {
                 1.0
             };
@@ -1888,8 +2290,49 @@ impl HwndCanvas {
     }
 }
 
+/// Чистая периодическая формула вертикального смещения аудио-волны: `eval_wave_offset_y(..., 0.0) == eval_wave_offset_y(..., TAU)`.
+#[inline]
+pub fn eval_wave_offset_y(
+    layer: usize,
+    ratio: f32,
+    width: f32,
+    wave_phase: f32,
+    smooth_amp: f32,
+) -> f32 {
+    let lf = layer as f32;
+    let max_amp = 14.5 - lf * 3.0;
+    let amp = 2.6 + (max_amp - 2.6) * smooth_amp;
+    let freq = 0.0072 + lf * 0.0027;
+    let k1 = (layer + 1) as f32; // 1.0, 2.0, 3.0 — точные целые гармоники
+    let k2 = (layer + 2) as f32; // 2.0, 3.0, 4.0 — точные целые гармоники
+    let dx = ratio * width;
+    let env = (ratio * std::f32::consts::PI).sin();
+    ((dx * freq + wave_phase * k1 + lf * 1.75).sin() * amp
+        + (dx * freq * 1.85 - wave_phase * k2 + lf * 0.9).cos() * (amp * 0.46))
+        * env
+}
+
+pub fn wic_bitmap_to_rgba_image(
+    wic_bmp: &IWICBitmap,
+    width: u32,
+    height: u32,
+) -> Result<image::RgbaImage, String> {
+    let mut bgra = vec![0u8; (width * height * 4) as usize];
+    unsafe {
+        wic_bmp
+            .CopyPixels(std::ptr::null(), width * 4, &mut bgra)
+            .map_err(|e| format!("WIC CopyPixels: {e}"))?;
+    }
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+    image::RgbaImage::from_raw(width, height, bgra)
+        .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())
+}
+
 fn create_linear_brush(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     stops: &[(f32, D2D1_COLOR_F)],
 ) -> Result<ID2D1LinearGradientBrush, String> {
     let raw: Vec<D2D1_GRADIENT_STOP> = stops
@@ -1910,7 +2353,7 @@ fn create_linear_brush(
 }
 
 fn create_radial_brush(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     rgb: [u8; 3],
 ) -> Result<ID2D1RadialGradientBrush, String> {
     let stops = [
@@ -1982,4 +2425,25 @@ pub fn decode_rounded_cover_bgra(
 
     let _ = BOOL(1);
     Some((w, h, bgra))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wave_periodic_continuity_at_tau() {
+        let tau = std::f32::consts::TAU;
+        for layer in 0..3 {
+            for step in 0..=32 {
+                let ratio = (step as f32) / 32.0;
+                let y0 = eval_wave_offset_y(layer, ratio, 1280.0, 0.0, 0.85);
+                let y_tau = eval_wave_offset_y(layer, ratio, 1280.0, tau, 0.85);
+                assert!(
+                    (y0 - y_tau).abs() < 1e-4,
+                    "wave discontinuity at TAU on layer={layer}, ratio={ratio}: y0={y0}, y_tau={y_tau}"
+                );
+            }
+        }
+    }
 }

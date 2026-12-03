@@ -108,6 +108,16 @@ pub struct VkPlaylist {
     pub count: u32,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SectionPageCursor {
+    pub section_id: String,
+    pub next_from: Option<String>,
+    pub next_offset: u32,
+    pub total_count: Option<u32>,
+    pub can_load_more: bool,
+    pub mix_fallback_pages: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VkSectionView {
     pub section_key: String,
@@ -115,6 +125,8 @@ pub struct VkSectionView {
     pub has_vk_mix_hero: bool,
     pub playlists: Vec<VkPlaylist>,
     pub tracks: Vec<VkTrack>,
+    #[serde(default)]
+    pub cursor: SectionPageCursor,
 }
 
 #[derive(Debug, Clone)]
@@ -383,23 +395,41 @@ impl VkApiClient {
             SectionKind::General => {
                 let res = self.call_method("catalog.getAudio", &[("need_blocks", "1".into())])?;
                 self.record_section_ids_from_catalog(&res);
-                Ok(parse_catalog_response(
+                let mut view = parse_catalog_response(
                     &res,
                     &kind.cache_key(),
                     "Главная",
                     true,
                     my_uid,
-                ))
+                );
+                if view.cursor.section_id.is_empty() {
+                    if let Some(sid) = self
+                        .section_ids
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.get("general").cloned())
+                    {
+                        view.cursor.section_id = sid;
+                    }
+                }
+                view.cursor.can_load_more = true;
+                Ok(view)
             }
             SectionKind::MyMusic => {
-                let mut params = vec![("count", "300".to_string()), ("offset", "0".to_string())];
+                let initial_limit: u32 = 120;
+                let mut params = vec![
+                    ("count", initial_limit.to_string()),
+                    ("offset", "0".to_string()),
+                ];
                 if let Some(uid) = self.user_id() {
                     params.push(("owner_id", uid.to_string()));
                 }
                 let res = self.call_method("audio.get", &params)?;
                 let my_uid = self.user_id();
                 let mut tracks = Vec::new();
+                let mut raw_len: u32 = 0;
                 if let Some(items) = res["items"].as_array() {
+                    raw_len = items.len() as u32;
                     for item in items {
                         if let Some(mut t) = parse_vk_track(item, my_uid) {
                             t.is_liked = true;
@@ -407,6 +437,10 @@ impl VkApiClient {
                         }
                     }
                 }
+                let total_count = res["count"].as_u64().map(|c| c as u32);
+                let next_offset = raw_len;
+                let can_load_more = raw_len > 0
+                    && total_count.map_or(raw_len >= initial_limit, |tot| next_offset < tot);
                 let mut playlists = Vec::new();
                 if let Some(uid) = my_uid {
                     if let Ok(pl_res) = self.call_method(
@@ -428,6 +462,14 @@ impl VkApiClient {
                     has_vk_mix_hero: false,
                     playlists,
                     tracks,
+                    cursor: SectionPageCursor {
+                        section_id: String::new(),
+                        next_from: None,
+                        next_offset,
+                        total_count,
+                        can_load_more,
+                        mix_fallback_pages: 0,
+                    },
                 })
             }
             SectionKind::Explore | SectionKind::Updates | SectionKind::Radio => {
@@ -447,28 +489,42 @@ impl VkApiClient {
                     // Запасной путь через catalog.getAudio
                     let res = self.call_method("catalog.getAudio", &[("need_blocks", "1".into())])?;
                     self.record_section_ids_from_catalog(&res);
-                    return Ok(parse_catalog_response(
+                    let mut view = parse_catalog_response(
                         &res,
                         &kind.cache_key(),
                         &kind.display_title(),
                         false,
                         my_uid,
-                    ));
+                    );
+                    if matches!(kind, SectionKind::Explore) {
+                        view.cursor.can_load_more = true;
+                    }
+                    return Ok(view);
                 };
                 let res = self.call_method(
                     "catalog.getSection",
-                    &[("section_id", sid), ("need_blocks", "1".into())],
+                    &[("section_id", sid.clone()), ("need_blocks", "1".into())],
                 )?;
                 if matches!(kind, SectionKind::Radio) {
                     Ok(parse_radio_section_response(&res, &kind.cache_key()))
                 } else {
-                    Ok(parse_catalog_response(
+                    let mut view = parse_catalog_response(
                         &res,
                         &kind.cache_key(),
                         &kind.display_title(),
                         false,
                         my_uid,
-                    ))
+                    );
+                    if view.cursor.section_id.is_empty() {
+                        view.cursor.section_id = sid;
+                    }
+                    if matches!(kind, SectionKind::Explore) {
+                        view.cursor.can_load_more = true;
+                    } else {
+                        view.cursor.can_load_more =
+                            view.cursor.next_from.is_some() && !view.cursor.section_id.is_empty();
+                    }
+                    Ok(view)
                 }
             }
             SectionKind::Podcasts { topic } => {
@@ -481,26 +537,36 @@ impl VkApiClient {
                     "catalog.getAudioSearch",
                     &[("need_blocks", "1".into()), ("query", q.to_string())],
                 )?;
-                Ok(parse_catalog_response(
+                let mut view = parse_catalog_response(
                     &res,
                     &kind.cache_key(),
                     &kind.display_title(),
                     false,
                     my_uid,
-                ))
+                );
+                view.cursor.next_offset = view.tracks.len() as u32;
+                view.cursor.can_load_more = (view.cursor.next_from.is_some()
+                    && !view.cursor.section_id.is_empty())
+                    || !view.tracks.is_empty();
+                Ok(view)
             }
             SectionKind::Search { query } => {
                 let res = self.call_method(
                     "catalog.getAudioSearch",
                     &[("need_blocks", "1".into()), ("query", query.trim().to_string())],
                 )?;
-                Ok(parse_catalog_response(
+                let mut view = parse_catalog_response(
                     &res,
                     &kind.cache_key(),
                     &kind.display_title(),
                     false,
                     my_uid,
-                ))
+                );
+                view.cursor.next_offset = view.tracks.len() as u32;
+                view.cursor.can_load_more = (view.cursor.next_from.is_some()
+                    && !view.cursor.section_id.is_empty())
+                    || !view.tracks.is_empty();
+                Ok(view)
             }
             SectionKind::Playlist {
                 owner_id,
@@ -508,31 +574,289 @@ impl VkApiClient {
                 access_key,
                 title,
             } => {
+                let initial_limit: u32 = 120;
                 let mut params = vec![
                     ("owner_id", owner_id.to_string()),
                     ("album_id", playlist_id.to_string()),
-                    ("count", "300".to_string()),
+                    ("count", initial_limit.to_string()),
+                    ("offset", "0".to_string()),
                 ];
                 if !access_key.is_empty() {
                     params.push(("access_key", access_key.clone()));
                 }
                 let res = self.call_method("audio.get", &params)?;
                 let mut tracks = Vec::new();
+                let mut raw_len: u32 = 0;
                 if let Some(items) = res["items"].as_array() {
+                    raw_len = items.len() as u32;
                     for item in items {
                         if let Some(t) = parse_vk_track(item, my_uid) {
                             tracks.push(t);
                         }
                     }
                 }
+                let total_count = res["count"].as_u64().map(|c| c as u32);
+                let next_offset = raw_len;
+                let can_load_more = raw_len > 0
+                    && total_count.map_or(raw_len >= initial_limit, |tot| next_offset < tot);
                 Ok(VkSectionView {
                     section_key: kind.cache_key(),
                     title: title.clone(),
                     has_vk_mix_hero: false,
                     playlists: Vec::new(),
                     tracks,
+                    cursor: SectionPageCursor {
+                        section_id: String::new(),
+                        next_from: None,
+                        next_offset,
+                        total_count,
+                        can_load_more,
+                        mix_fallback_pages: 0,
+                    },
                 })
             }
+        }
+    }
+
+    /// Подгружает следующую страницу треков раздела для бесконечной прокрутки.
+    pub fn fetch_section_more(
+        &self,
+        kind: &SectionKind,
+        cursor: &SectionPageCursor,
+    ) -> Result<(Vec<VkTrack>, SectionPageCursor), VkApiError> {
+        let my_uid = self.user_id();
+        match kind {
+            SectionKind::MyMusic => {
+                let batch_limit: u32 = 100;
+                let mut params = vec![
+                    ("count", batch_limit.to_string()),
+                    ("offset", cursor.next_offset.to_string()),
+                ];
+                if let Some(uid) = my_uid {
+                    params.push(("owner_id", uid.to_string()));
+                }
+                let res = self.call_method("audio.get", &params)?;
+                let mut tracks = Vec::new();
+                let mut raw_len: u32 = 0;
+                if let Some(items) = res["items"].as_array() {
+                    raw_len = items.len() as u32;
+                    for item in items {
+                        if let Some(mut t) = parse_vk_track(item, my_uid) {
+                            t.is_liked = true;
+                            tracks.push(t);
+                        }
+                    }
+                }
+                let total_count = res["count"]
+                    .as_u64()
+                    .map(|c| c as u32)
+                    .or(cursor.total_count);
+                let next_offset = cursor.next_offset.saturating_add(raw_len);
+                let can_load_more = raw_len > 0
+                    && total_count.map_or(raw_len >= batch_limit, |tot| next_offset < tot);
+                Ok((
+                    tracks,
+                    SectionPageCursor {
+                        section_id: String::new(),
+                        next_from: None,
+                        next_offset,
+                        total_count,
+                        can_load_more,
+                        mix_fallback_pages: 0,
+                    },
+                ))
+            }
+            SectionKind::Playlist {
+                owner_id,
+                playlist_id,
+                access_key,
+                ..
+            } => {
+                let batch_limit: u32 = 100;
+                let mut params = vec![
+                    ("owner_id", owner_id.to_string()),
+                    ("album_id", playlist_id.to_string()),
+                    ("count", batch_limit.to_string()),
+                    ("offset", cursor.next_offset.to_string()),
+                ];
+                if !access_key.is_empty() {
+                    params.push(("access_key", access_key.clone()));
+                }
+                let res = self.call_method("audio.get", &params)?;
+                let mut tracks = Vec::new();
+                let mut raw_len: u32 = 0;
+                if let Some(items) = res["items"].as_array() {
+                    raw_len = items.len() as u32;
+                    for item in items {
+                        if let Some(t) = parse_vk_track(item, my_uid) {
+                            tracks.push(t);
+                        }
+                    }
+                }
+                let total_count = res["count"]
+                    .as_u64()
+                    .map(|c| c as u32)
+                    .or(cursor.total_count);
+                let next_offset = cursor.next_offset.saturating_add(raw_len);
+                let can_load_more = raw_len > 0
+                    && total_count.map_or(raw_len >= batch_limit, |tot| next_offset < tot);
+                Ok((
+                    tracks,
+                    SectionPageCursor {
+                        section_id: String::new(),
+                        next_from: None,
+                        next_offset,
+                        total_count,
+                        can_load_more,
+                        mix_fallback_pages: 0,
+                    },
+                ))
+            }
+            SectionKind::General
+            | SectionKind::Explore
+            | SectionKind::Updates
+            | SectionKind::Search { .. }
+            | SectionKind::Podcasts { .. } => {
+                if !cursor.section_id.is_empty() {
+                    if let Some(ref start_from) = cursor.next_from {
+                        let res = self.call_method(
+                            "catalog.getSection",
+                            &[
+                                ("section_id", cursor.section_id.clone()),
+                                ("start_from", start_from.clone()),
+                                ("need_blocks", "1".into()),
+                            ],
+                        )?;
+                        let mut next_view = parse_catalog_response(
+                            &res,
+                            &kind.cache_key(),
+                            &kind.display_title(),
+                            false,
+                            my_uid,
+                        );
+                        if next_view.cursor.section_id.is_empty() {
+                            next_view.cursor.section_id = cursor.section_id.clone();
+                        }
+                        if next_view.cursor.next_from.as_deref() == Some(start_from.as_str()) {
+                            next_view.cursor.next_from = None;
+                        }
+                        next_view.cursor.next_offset =
+                            cursor.next_offset.saturating_add(next_view.tracks.len() as u32);
+                        next_view.cursor.mix_fallback_pages = cursor.mix_fallback_pages;
+
+                        if !next_view.tracks.is_empty() || next_view.cursor.next_from.is_some() {
+                            next_view.cursor.can_load_more = match kind {
+                                SectionKind::General | SectionKind::Explore => {
+                                    next_view.cursor.next_from.is_some()
+                                        || next_view.cursor.mix_fallback_pages < 8
+                                }
+                                SectionKind::Search { .. } | SectionKind::Podcasts { .. } => {
+                                    next_view.cursor.next_from.is_some()
+                                        || next_view.cursor.next_offset < 480
+                                }
+                                _ => next_view.cursor.next_from.is_some(),
+                            };
+                            return Ok((next_view.tracks, next_view.cursor));
+                        }
+                    }
+                }
+
+                // Резервный поток рекомендаций для «Главной» и «Обзора», чтобы лента не упиралась в тупик
+                if matches!(kind, SectionKind::General | SectionKind::Explore)
+                    && cursor.mix_fallback_pages < 8
+                {
+                    let tracks = self.fetch_vk_mix_batch(24)?;
+                    let next_pages = cursor.mix_fallback_pages + 1;
+                    let can_load_more = !tracks.is_empty() && next_pages < 8;
+                    return Ok((
+                        tracks,
+                        SectionPageCursor {
+                            section_id: cursor.section_id.clone(),
+                            next_from: None,
+                            next_offset: cursor.next_offset.saturating_add(24),
+                            total_count: None,
+                            can_load_more,
+                            mix_fallback_pages: next_pages,
+                        },
+                    ));
+                }
+
+                // Резервный поиск по смещению для «Поиска» и «Подкастов»
+                let search_q = match kind {
+                    SectionKind::Search { query } => Some(query.trim().to_string()),
+                    SectionKind::Podcasts { topic } => Some(if topic.trim().is_empty() {
+                        "подкаст".to_string()
+                    } else {
+                        topic.trim().to_string()
+                    }),
+                    _ => None,
+                };
+                if let Some(q) = search_q {
+                    if !q.is_empty() && cursor.next_offset < 480 {
+                        let batch_limit: u32 = 60;
+                        match self.call_method(
+                            "audio.search",
+                            &[
+                                ("q", q),
+                                ("count", batch_limit.to_string()),
+                                ("offset", cursor.next_offset.to_string()),
+                                ("auto_complete", "1".into()),
+                            ],
+                        ) {
+                            Ok(res) => {
+                                let mut tracks = Vec::new();
+                                let mut raw_len: u32 = 0;
+                                if let Some(items) = res["items"].as_array() {
+                                    raw_len = items.len() as u32;
+                                    for item in items {
+                                        if let Some(t) = parse_vk_track(item, my_uid) {
+                                            tracks.push(t);
+                                        }
+                                    }
+                                }
+                                let total_count = res["count"]
+                                    .as_u64()
+                                    .map(|c| (c as u32).min(480))
+                                    .or(cursor.total_count);
+                                let next_offset = cursor.next_offset.saturating_add(raw_len);
+                                let can_load_more = raw_len > 0
+                                    && total_count.map_or(raw_len >= batch_limit, |tot| {
+                                        next_offset < tot
+                                    });
+                                return Ok((
+                                    tracks,
+                                    SectionPageCursor {
+                                        section_id: cursor.section_id.clone(),
+                                        next_from: None,
+                                        next_offset,
+                                        total_count,
+                                        can_load_more,
+                                        mix_fallback_pages: cursor.mix_fallback_pages,
+                                    },
+                                ));
+                            }
+                            Err(VkApiError::Api { .. }) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+
+                Ok((
+                    Vec::new(),
+                    SectionPageCursor {
+                        can_load_more: false,
+                        next_from: None,
+                        ..cursor.clone()
+                    },
+                ))
+            }
+            SectionKind::Radio => Ok((
+                Vec::new(),
+                SectionPageCursor {
+                    can_load_more: false,
+                    ..cursor.clone()
+                },
+            )),
         }
     }
 
@@ -726,6 +1050,21 @@ pub fn parse_vk_playlist(v: &Value) -> Option<VkPlaylist> {
     })
 }
 
+fn find_active_catalog_section(res: &Value) -> Option<&Value> {
+    if res["section"].is_object() {
+        return Some(&res["section"]);
+    }
+    if let Some(secs) = res["catalog"]["sections"].as_array() {
+        if let Some(def_id) = res["catalog"]["default_section"].as_str() {
+            if let Some(found) = secs.iter().find(|s| s["id"].as_str() == Some(def_id)) {
+                return Some(found);
+            }
+        }
+        return secs.first();
+    }
+    None
+}
+
 fn parse_catalog_response(
     res: &Value,
     section_key: &str,
@@ -765,7 +1104,19 @@ fn parse_catalog_response(
     let mut ordered_playlists: Vec<VkPlaylist> = Vec::new();
     let mut seen_playlists: HashSet<String> = HashSet::new();
 
-    if let Some(blocks) = res["section"]["blocks"].as_array() {
+    let active_sec = find_active_catalog_section(res);
+    let section_id = active_sec
+        .and_then(|s| s["id"].as_str())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let next_from = active_sec
+        .and_then(|s| s["next_from"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(blocks) = active_sec.and_then(|s| s["blocks"].as_array()) {
         for b in blocks {
             if let Some(aids) = b["audios_ids"].as_array() {
                 for aid in aids {
@@ -819,12 +1170,21 @@ fn parse_catalog_response(
             .as_array()
             .map_or(true, |a| !a.is_empty()));
 
+    let can_load_more = next_from.is_some() && !section_id.is_empty();
     VkSectionView {
         section_key: section_key.to_string(),
         title: default_title.to_string(),
         has_vk_mix_hero: has_mix,
         playlists: ordered_playlists,
         tracks: ordered_tracks,
+        cursor: SectionPageCursor {
+            section_id,
+            next_from,
+            next_offset: 0,
+            total_count: None,
+            can_load_more,
+            mix_fallback_pages: 0,
+        },
     }
 }
 
@@ -878,6 +1238,7 @@ fn parse_radio_section_response(res: &Value, section_key: &str) -> VkSectionView
         has_vk_mix_hero: false,
         playlists: Vec::new(),
         tracks,
+        cursor: SectionPageCursor::default(),
     }
 }
 
@@ -965,5 +1326,44 @@ mod tests {
         assert_eq!(rview.tracks.len(), 1);
         assert!(rview.tracks[0].is_live_radio);
         assert!(rview.tracks[0].is_hls);
+    }
+
+    #[test]
+    fn test_catalog_pagination_cursor_and_legacy_deserialization() {
+        let cat_res = json!({
+            "catalog": {
+                "default_section": "PUlQVA8GR0R3W0tMF2tY",
+                "sections": [{
+                    "id": "PUlQVA8GR0R3W0tMF2tY",
+                    "title": "Главная",
+                    "next_from": "PUlQVA8GR0R3_page2",
+                    "blocks": [{
+                        "audios_ids": ["100_1"]
+                    }]
+                }]
+            },
+            "audios": [{
+                "id": 1,
+                "owner_id": 100,
+                "title": "Neon Horizon",
+                "artist": "Aurora Synth",
+                "duration": 204,
+                "url": "https://example.com/a1.mp3"
+            }]
+        });
+        let view = parse_catalog_response(&cat_res, "v4:general", "Главная", true, None);
+        assert_eq!(view.tracks.len(), 1);
+        assert_eq!(view.cursor.section_id, "PUlQVA8GR0R3W0tMF2tY");
+        assert_eq!(
+            view.cursor.next_from.as_deref(),
+            Some("PUlQVA8GR0R3_page2")
+        );
+        assert!(view.cursor.can_load_more);
+
+        let legacy_json = r#"{"section_key":"v4:my_music","title":"Моя музыка","has_vk_mix_hero":false,"playlists":[],"tracks":[]}"#;
+        let restored: VkSectionView =
+            serde_json::from_str(legacy_json).expect("legacy VkSectionView must deserialize");
+        assert!(!restored.cursor.can_load_more);
+        assert_eq!(restored.cursor.next_offset, 0);
     }
 }
