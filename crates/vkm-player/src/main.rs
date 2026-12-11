@@ -17,7 +17,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,9 @@ use tao::event::{
     ElementState, Event, MouseButton as TaoMouseButton, MouseScrollDelta, StartCause, WindowEvent,
 };
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
-use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+use tao::platform::windows::{
+    EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows,
+};
 use tao::window::{Icon as TaoIcon, Window, WindowBuilder};
 use tray_icon::{
     Icon as TrayIconImg, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
@@ -62,12 +64,16 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON,
+};
 use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_TOP,
-    SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE,
+    AllowSetForegroundWindow, FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowRect,
+    IsIconic, IsWindowVisible, PostMessageW, RegisterWindowMessageW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, ASFW_ANY, HWND_TOP, MSG, SPI_GETWORKAREA,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
 };
 
 use audio_engine::AudioEngine;
@@ -90,6 +96,7 @@ const SECTION_RAM_TTL: Duration = Duration::from_secs(600);
 #[derive(Debug)]
 pub(crate) enum UserEvent {
     WakeUi,
+    ShowExistingWindow,
     StartupTrimMemory,
     TrayClick(TrayIconEvent),
     CloseTrayPopup,
@@ -102,15 +109,18 @@ pub(crate) enum UserEvent {
     SectionMoreLoaded {
         req_seq: u64,
         kind: SectionKind,
+        sent_offset: u32,
         result: Result<(Vec<VkTrack>, SectionPageCursor), VkApiError>,
     },
     VkMixBatchLoaded {
         start_immediately: bool,
         result: Result<Vec<VkTrack>, VkApiError>,
     },
-    LikeUpdated {
-        audio_key: String,
-        liked: bool,
+    LikeApiFinished {
+        orig_key: String,
+        track: VkTrack,
+        requested_like: bool,
+        result: Result<Option<(i64, i64)>, VkApiError>,
     },
     CoverBitmapReady {
         bmp_key: String,
@@ -213,7 +223,10 @@ fn decode_png_rgba(png_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((img.into_raw(), w, h))
 }
 
-fn acquire_single_instance_mutex(is_self_test: bool) -> Option<*mut core::ffi::c_void> {
+fn acquire_single_instance_mutex(
+    is_self_test: bool,
+    wm_show_existing: u32,
+) -> Option<*mut core::ffi::c_void> {
     if is_self_test {
         return None;
     }
@@ -228,8 +241,16 @@ fn acquire_single_instance_mutex(is_self_test: bool) -> Option<*mut core::ffi::c
             let title = wide(MAIN_WINDOW_TITLE);
             let existing = FindWindowW(core::ptr::null(), title.as_ptr());
             if !existing.is_null() {
-                let _ = ShowWindow(existing, SW_RESTORE);
-                let _ = SetForegroundWindow(existing);
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let posted = if wm_show_existing != 0 {
+                    PostMessageW(existing, wm_show_existing, 0, 0) != 0
+                } else {
+                    false
+                };
+                if !posted {
+                    let _ = ShowWindow(existing, SW_RESTORE);
+                    let _ = SetForegroundWindow(existing);
+                }
             }
             std::process::exit(0);
         }
@@ -362,7 +383,57 @@ unsafe fn validated_restore_rect(r: RECT, fallback_work: RECT) -> RECT {
     }
 }
 
-unsafe fn set_hwnd_rect(raw_hwnd: isize, r: RECT) {
+#[inline]
+fn ease_out_quint(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv * inv * inv
+}
+
+#[inline]
+fn lerp_rect(from: RECT, to: RECT, ease: f32) -> RECT {
+    let e = ease.clamp(0.0, 1.0);
+    let lerp_i = |a: i32, b: i32| -> i32 { (a as f32 + ((b - a) as f32) * e).round() as i32 };
+    RECT {
+        left: lerp_i(from.left, to.left),
+        top: lerp_i(from.top, to.top),
+        right: lerp_i(from.right, to.right),
+        bottom: lerp_i(from.bottom, to.bottom),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WindowRectAnim {
+    from: RECT,
+    to: RECT,
+    started_at: Instant,
+    duration: Duration,
+    round_corners_at_end: bool,
+}
+
+#[derive(Clone)]
+struct TrackLikeSync {
+    track: VkTrack,
+    desired_liked: bool,
+    confirmed_liked: bool,
+    in_flight: bool,
+    own_pair: Option<(i64, i64)>,
+}
+
+#[derive(Clone)]
+struct RecentLikeMutation {
+    track: VkTrack,
+    liked: bool,
+    own_pair: Option<(i64, i64)>,
+    updated_at: Instant,
+}
+
+unsafe fn set_hwnd_rect(raw_hwnd: isize, r: RECT, visible: bool) {
+    let mut flags = SWP_NOZORDER | SWP_FRAMECHANGED;
+    if visible {
+        flags |= SWP_SHOWWINDOW;
+    } else {
+        flags |= SWP_NOACTIVATE;
+    }
     let _ = SetWindowPos(
         raw_hwnd as HWND,
         HWND_TOP,
@@ -370,7 +441,19 @@ unsafe fn set_hwnd_rect(raw_hwnd: isize, r: RECT) {
         r.top,
         (r.right - r.left).max(100),
         (r.bottom - r.top).max(100),
-        SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        flags,
+    );
+}
+
+unsafe fn set_hwnd_rect_anim(raw_hwnd: isize, r: RECT) {
+    let _ = SetWindowPos(
+        raw_hwnd as HWND,
+        HWND_TOP,
+        r.left,
+        r.top,
+        (r.right - r.left).max(100),
+        (r.bottom - r.top).max(100),
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
     );
 }
 
@@ -435,9 +518,16 @@ struct AppController {
     current_track: Option<VkTrack>,
     rng_state: u64,
 
+    // Мгновенное добавление треков наверх «Моей музыки» без перезагрузки и сквозная синхронизация ID лайков
+    liked_rev_map: HashMap<String, String>,
+    like_sync_map: HashMap<String, TrackLikeSync>,
+    recent_like_mutations: HashMap<String, RecentLikeMutation>,
+
     window_visible: bool,
     is_mini_mode: bool,
     window_mode: WindowSizeMode,
+    window_anim: Option<WindowRectAnim>,
+    suppress_bounds_capture: bool,
     normal_size: LogicalSize<f64>,
     is_online: bool,
     reconnected_flash: bool,
@@ -630,6 +720,7 @@ impl AppController {
         let prefetch = self.queue.get(idx + 1).cloned();
 
         self.current_track = Some(track.clone());
+        self.refresh_playing_alt_key();
         if track.cover_url.is_empty() {
             self.ui.set_target_palette(DEFAULT_PALETTE);
         } else if let Some(pal) = self.turbo_cache.get_palette(&track.cover_url) {
@@ -836,11 +927,13 @@ impl AppController {
         let api = self.vk_api.clone();
         let p = proxy.clone();
 
+        let sent_offset = cursor.next_offset;
         thread::spawn(move || {
             let result = api.fetch_section_more(&kind, &cursor);
             let _ = p.send_event(UserEvent::SectionMoreLoaded {
                 req_seq,
                 kind,
+                sent_offset,
                 result,
             });
         });
@@ -884,6 +977,100 @@ impl AppController {
         }
     }
 
+    fn cancel_window_anim(&mut self) {
+        self.window_anim = None;
+        self.ui.window_rect_animating = false;
+    }
+
+    fn sync_normal_bounds_from_rect(&mut self, main_window: &Window, r: RECT) {
+        let pw = (r.right - r.left).max(100);
+        let ph = (r.bottom - r.top).max(100);
+        let scale = main_window.scale_factor();
+        let lw = (f64::from(pw) / scale).round().max(480.0) as u32;
+        let lh = (f64::from(ph) / scale).round().max(420.0) as u32;
+        self.normal_size = LogicalSize::new(f64::from(lw), f64::from(lh));
+        self.app_state.bounds.width = lw;
+        self.app_state.bounds.height = lh;
+        if r.left > -10000 && r.top > -10000 {
+            self.app_state.bounds.x = Some((f64::from(r.left) / scale).round() as i32);
+            self.app_state.bounds.y = Some((f64::from(r.top) / scale).round() as i32);
+        }
+    }
+
+    fn start_window_rect_anim(
+        &mut self,
+        main_window: &Window,
+        from: RECT,
+        to: RECT,
+        duration: Duration,
+        round_corners_at_end: bool,
+    ) {
+        let scale = main_window.scale_factor();
+        let max_pw = (from.right - from.left).max(to.right - to.left).max(100);
+        let max_ph = (from.bottom - from.top).max(to.bottom - to.top).max(100);
+        self.ui.preallocate_scene_cache(
+            (f64::from(max_pw) / scale) as f32,
+            (f64::from(max_ph) / scale) as f32,
+        );
+        self.suppress_bounds_capture = true;
+        self.ui.window_rect_animating = true;
+        self.window_anim = Some(WindowRectAnim {
+            from,
+            to,
+            started_at: Instant::now(),
+            duration,
+            round_corners_at_end,
+        });
+    }
+
+    fn step_window_rect_anim(&mut self, main_window: &Window) {
+        let Some(anim) = self.window_anim else {
+            return;
+        };
+        let raw_t = (anim.started_at.elapsed().as_secs_f32()
+            / anim.duration.as_secs_f32().max(0.001))
+        .clamp(0.0, 1.0);
+        let hwnd = main_window.hwnd() as isize;
+        if raw_t >= 1.0 {
+            self.window_anim = None;
+            self.ui.window_rect_animating = false;
+            apply_dwm_window_theme(hwnd as _, self.is_win11, anim.round_corners_at_end);
+            unsafe {
+                set_hwnd_rect_anim(hwnd, anim.to);
+            }
+            self.ui.on_resize(main_window);
+            if matches!(self.window_mode, WindowSizeMode::Normal) && !self.is_mini_mode {
+                self.sync_normal_bounds_from_rect(main_window, anim.to);
+            }
+        } else {
+            let cur_r = lerp_rect(anim.from, anim.to, ease_out_quint(raw_t));
+            unsafe {
+                set_hwnd_rect_anim(hwnd, cur_r);
+            }
+            self.ui.on_resize(main_window);
+        }
+    }
+
+    fn unmaximize_immediately(&mut self, main_window: &Window) {
+        self.cancel_window_anim();
+        if main_window.is_maximized() {
+            main_window.set_maximized(false);
+        }
+        let restore_rect = match self.window_mode {
+            WindowSizeMode::MaximizedWorkArea { restore_rect }
+            | WindowSizeMode::FullscreenMonitor { restore_rect } => restore_rect,
+            WindowSizeMode::Normal => return,
+        };
+        let hwnd = main_window.hwnd() as isize;
+        let (rc_work, _) = unsafe { monitor_rects_for_hwnd(hwnd) }
+            .unwrap_or_else(|| (get_primary_work_area(), get_primary_work_area()));
+        let target = unsafe { validated_restore_rect(restore_rect, rc_work) };
+        self.window_mode = WindowSizeMode::Normal;
+        apply_dwm_window_theme(hwnd as _, self.is_win11, true);
+        unsafe { set_hwnd_rect(hwnd, target, self.window_visible) };
+        self.ui.on_resize(main_window);
+    }
+
     fn toggle_maximize_work_area(&mut self, main_window: &Window) {
         if self.is_mini_mode {
             self.toggle_mini_mode(main_window);
@@ -892,8 +1079,17 @@ impl AppController {
             main_window.set_maximized(false);
         }
         let hwnd = main_window.hwnd() as isize;
-        let (rc_work, _) =
-            unsafe { monitor_rects_for_hwnd(hwnd) }.unwrap_or_else(|| (get_primary_work_area(), get_primary_work_area()));
+        let (rc_work, _) = unsafe { monitor_rects_for_hwnd(hwnd) }
+            .unwrap_or_else(|| (get_primary_work_area(), get_primary_work_area()));
+        let mut live_cur = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 820,
+        };
+        unsafe {
+            let _ = GetWindowRect(hwnd as _, &mut live_cur);
+        }
 
         match self.window_mode {
             WindowSizeMode::MaximizedWorkArea { restore_rect }
@@ -901,23 +1097,39 @@ impl AppController {
                 let target = unsafe { validated_restore_rect(restore_rect, rc_work) };
                 self.window_mode = WindowSizeMode::Normal;
                 apply_dwm_window_theme(hwnd as _, self.is_win11, true);
-                unsafe { set_hwnd_rect(hwnd, target) };
-                self.ui.on_resize(main_window);
+                if self.is_self_test || !self.window_visible {
+                    self.cancel_window_anim();
+                    unsafe { set_hwnd_rect(hwnd, target, self.window_visible) };
+                    self.ui.on_resize(main_window);
+                } else {
+                    self.start_window_rect_anim(
+                        main_window,
+                        live_cur,
+                        target,
+                        Duration::from_millis(200),
+                        true,
+                    );
+                }
             }
             WindowSizeMode::Normal => {
-                let mut cur = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 1280,
-                    bottom: 820,
+                let saved_restore = self.window_anim.as_ref().map(|a| a.to).unwrap_or(live_cur);
+                self.window_mode = WindowSizeMode::MaximizedWorkArea {
+                    restore_rect: saved_restore,
                 };
-                unsafe {
-                    let _ = GetWindowRect(hwnd as _, &mut cur);
+                if self.is_self_test || !self.window_visible {
+                    self.cancel_window_anim();
+                    apply_dwm_window_theme(hwnd as _, self.is_win11, false);
+                    unsafe { set_hwnd_rect(hwnd, rc_work, self.window_visible) };
+                    self.ui.on_resize(main_window);
+                } else {
+                    self.start_window_rect_anim(
+                        main_window,
+                        live_cur,
+                        rc_work,
+                        Duration::from_millis(200),
+                        false,
+                    );
                 }
-                self.window_mode = WindowSizeMode::MaximizedWorkArea { restore_rect: cur };
-                apply_dwm_window_theme(hwnd as _, self.is_win11, false);
-                unsafe { set_hwnd_rect(hwnd, rc_work) };
-                self.ui.on_resize(main_window);
             }
         }
         main_window.request_redraw();
@@ -931,51 +1143,88 @@ impl AppController {
             main_window.set_maximized(false);
         }
         let hwnd = main_window.hwnd() as isize;
-        let (rc_work, rc_mon) =
-            unsafe { monitor_rects_for_hwnd(hwnd) }.unwrap_or_else(|| (get_primary_work_area(), get_primary_work_area()));
+        let (rc_work, rc_mon) = unsafe { monitor_rects_for_hwnd(hwnd) }
+            .unwrap_or_else(|| (get_primary_work_area(), get_primary_work_area()));
+        let mut live_cur = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 820,
+        };
+        unsafe {
+            let _ = GetWindowRect(hwnd as _, &mut live_cur);
+        }
 
         match self.window_mode {
             WindowSizeMode::FullscreenMonitor { restore_rect } => {
                 let target = unsafe { validated_restore_rect(restore_rect, rc_work) };
                 self.window_mode = WindowSizeMode::Normal;
                 apply_dwm_window_theme(hwnd as _, self.is_win11, true);
-                unsafe { set_hwnd_rect(hwnd, target) };
-                self.ui.on_resize(main_window);
+                if self.is_self_test || !self.window_visible {
+                    self.cancel_window_anim();
+                    unsafe { set_hwnd_rect(hwnd, target, self.window_visible) };
+                    self.ui.on_resize(main_window);
+                } else {
+                    self.start_window_rect_anim(
+                        main_window,
+                        live_cur,
+                        target,
+                        Duration::from_millis(200),
+                        true,
+                    );
+                }
             }
             WindowSizeMode::MaximizedWorkArea { restore_rect } => {
                 self.window_mode = WindowSizeMode::FullscreenMonitor { restore_rect };
-                apply_dwm_window_theme(hwnd as _, self.is_win11, false);
-                unsafe { set_hwnd_rect(hwnd, rc_mon) };
-                self.ui.on_resize(main_window);
+                if self.is_self_test || !self.window_visible {
+                    self.cancel_window_anim();
+                    apply_dwm_window_theme(hwnd as _, self.is_win11, false);
+                    unsafe { set_hwnd_rect(hwnd, rc_mon, self.window_visible) };
+                    self.ui.on_resize(main_window);
+                } else {
+                    self.start_window_rect_anim(
+                        main_window,
+                        live_cur,
+                        rc_mon,
+                        Duration::from_millis(165),
+                        false,
+                    );
+                }
             }
             WindowSizeMode::Normal => {
-                let mut cur = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 1280,
-                    bottom: 820,
+                let saved_restore = self.window_anim.as_ref().map(|a| a.to).unwrap_or(live_cur);
+                self.window_mode = WindowSizeMode::FullscreenMonitor {
+                    restore_rect: saved_restore,
                 };
-                unsafe {
-                    let _ = GetWindowRect(hwnd as _, &mut cur);
+                if self.is_self_test || !self.window_visible {
+                    self.cancel_window_anim();
+                    apply_dwm_window_theme(hwnd as _, self.is_win11, false);
+                    unsafe { set_hwnd_rect(hwnd, rc_mon, self.window_visible) };
+                    self.ui.on_resize(main_window);
+                } else {
+                    self.start_window_rect_anim(
+                        main_window,
+                        live_cur,
+                        rc_mon,
+                        Duration::from_millis(200),
+                        false,
+                    );
                 }
-                self.window_mode = WindowSizeMode::FullscreenMonitor { restore_rect: cur };
-                apply_dwm_window_theme(hwnd as _, self.is_win11, false);
-                unsafe { set_hwnd_rect(hwnd, rc_mon) };
-                self.ui.on_resize(main_window);
             }
         }
         main_window.request_redraw();
     }
 
     fn restore_for_titlebar_drag_if_maximized(&mut self, main_window: &Window) {
+        self.cancel_window_anim();
         let restore_rect = match self.window_mode {
             WindowSizeMode::MaximizedWorkArea { restore_rect }
             | WindowSizeMode::FullscreenMonitor { restore_rect } => restore_rect,
             WindowSizeMode::Normal => return,
         };
         let hwnd = main_window.hwnd() as isize;
-        let (rc_work, _) =
-            unsafe { monitor_rects_for_hwnd(hwnd) }.unwrap_or_else(|| (get_primary_work_area(), get_primary_work_area()));
+        let (rc_work, _) = unsafe { monitor_rects_for_hwnd(hwnd) }
+            .unwrap_or_else(|| (get_primary_work_area(), get_primary_work_area()));
         let valid = unsafe { validated_restore_rect(restore_rect, rc_work) };
         let rw = (valid.right - valid.left).max(480);
         let rh = (valid.bottom - valid.top).max(420);
@@ -995,19 +1244,18 @@ impl AppController {
             .clamp(rc_work.left, (rc_work.right - rw).max(rc_work.left));
         let ny = (pt.y - 20).max(rc_work.top);
 
+        let target = RECT {
+            left: nx,
+            top: ny,
+            right: nx + rw,
+            bottom: ny + rh,
+        };
         self.window_mode = WindowSizeMode::Normal;
         apply_dwm_window_theme(hwnd as _, self.is_win11, true);
         unsafe {
-            set_hwnd_rect(
-                hwnd,
-                RECT {
-                    left: nx,
-                    top: ny,
-                    right: nx + rw,
-                    bottom: ny + rh,
-                },
-            );
+            set_hwnd_rect(hwnd, target, self.window_visible);
         }
+        self.sync_normal_bounds_from_rect(main_window, target);
         self.ui.on_resize(main_window);
     }
 
@@ -1016,9 +1264,31 @@ impl AppController {
             "TRAY",
             "Entering background tray sleep mode (releasing D2D swapchain & trimming RAM)",
         );
-        self.tray_menu.close(tray_window);
-        main_window.set_visible(false);
+        let hwnd = main_window.hwnd() as isize;
+        self.suppress_bounds_capture = true;
         self.window_visible = false;
+        self.tray_menu.close(tray_window);
+
+        if let Some(anim) = self.window_anim.take() {
+            self.ui.window_rect_animating = false;
+            apply_dwm_window_theme(hwnd as _, self.is_win11, anim.round_corners_at_end);
+            unsafe {
+                set_hwnd_rect_anim(hwnd, anim.to);
+            }
+            if matches!(self.window_mode, WindowSizeMode::Normal) && !self.is_mini_mode {
+                self.sync_normal_bounds_from_rect(main_window, anim.to);
+            }
+        }
+
+        // Синхронно отпускаем мышиный захват `tao` и принудительно скрываем `HWND`, исключая рассинхрон `WindowFlags::VISIBLE`!
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        main_window.set_visible(false);
+        unsafe {
+            let _ = ShowWindow(hwnd as _, SW_HIDE);
+        }
+
         self.ui.release_gpu_resources_for_tray();
         self.turbo_cache.trim_ram();
         self.app_state.save(&self.paths.state_file);
@@ -1031,16 +1301,121 @@ impl AppController {
             "Restoring player window from tray (waking native Direct2D VSync loop)",
         );
         self.window_visible = true;
+        let hwnd = main_window.hwnd() as isize;
+        unsafe {
+            if IsIconic(hwnd as _) != 0 {
+                let _ = ShowWindow(hwnd as _, SW_RESTORE);
+            }
+        }
+        if main_window.is_minimized() {
+            main_window.set_minimized(false);
+        }
+
+        let (rc_work, rc_mon) = unsafe { monitor_rects_for_hwnd(hwnd) }
+            .unwrap_or_else(|| (get_primary_work_area(), get_primary_work_area()));
+        let (target, round_corners) = match self.window_mode {
+            WindowSizeMode::MaximizedWorkArea { .. } => (rc_work, false),
+            WindowSizeMode::FullscreenMonitor { .. } => (rc_mon, false),
+            WindowSizeMode::Normal => {
+                let mut cur = RECT {
+                    left: 100,
+                    top: 100,
+                    right: 1380,
+                    bottom: 920,
+                };
+                unsafe {
+                    let _ = GetWindowRect(hwnd as _, &mut cur);
+                }
+                let valid = if self.is_mini_mode {
+                    cur
+                } else {
+                    unsafe { validated_restore_rect(cur, rc_work) }
+                };
+                (valid, true)
+            }
+        };
+
+        apply_dwm_window_theme(hwnd as _, self.is_win11, round_corners);
+
+        if self.is_self_test || self.is_mini_mode {
+            self.cancel_window_anim();
+            unsafe {
+                set_hwnd_rect_anim(hwnd, target);
+            }
+            main_window.set_visible(true);
+            unsafe {
+                let _ = ShowWindow(
+                    hwnd as _,
+                    if self.is_self_test {
+                        SW_SHOWNOACTIVATE
+                    } else {
+                        SW_SHOW
+                    },
+                );
+            }
+            if !self.is_self_test {
+                unsafe {
+                    let _ = SetForegroundWindow(hwnd as _);
+                }
+                main_window.set_focus();
+            }
+            self.ui.on_resize(main_window);
+            self.ui.on_restore_from_tray(main_window);
+            return;
+        }
+
+        let scale = main_window.scale_factor();
+        let min_pw = (480.0 * scale).ceil() as i32;
+        let min_ph = (420.0 * scale).ceil() as i32;
+        let to_w = target.right - target.left;
+        let to_h = target.bottom - target.top;
+        let from_w = (((to_w as f32) * 0.95).round() as i32)
+            .max(min_pw)
+            .min(to_w);
+        let from_h = (((to_h as f32) * 0.95).round() as i32)
+            .max(min_ph)
+            .min(to_h);
+        let dx = (to_w - from_w) / 2;
+        let dy = (to_h - from_h) / 2;
+        let from = RECT {
+            left: target.left + dx,
+            top: target.top + dy,
+            right: target.left + dx + from_w,
+            bottom: target.top + dy + from_h,
+        };
+
+        self.start_window_rect_anim(
+            main_window,
+            from,
+            target,
+            Duration::from_millis(155),
+            round_corners,
+        );
+        unsafe {
+            set_hwnd_rect_anim(hwnd, from);
+        }
         main_window.set_visible(true);
-        main_window.set_minimized(false);
+        unsafe {
+            let _ = ShowWindow(hwnd as _, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd as _);
+        }
         main_window.set_focus();
+        self.ui.on_resize(main_window);
         self.ui.on_restore_from_tray(main_window);
     }
 
     fn toggle_mini_mode(&mut self, main_window: &Window) {
+        if let Some(anim) = self.window_anim.take() {
+            self.ui.window_rect_animating = false;
+            if !self.is_mini_mode && matches!(self.window_mode, WindowSizeMode::Normal) {
+                unsafe {
+                    set_hwnd_rect(main_window.hwnd() as isize, anim.to, self.window_visible);
+                }
+            }
+        }
         if !self.is_mini_mode && self.is_effectively_maximized(main_window) {
             if !matches!(self.window_mode, WindowSizeMode::Normal) {
-                self.toggle_maximize_work_area(main_window);
+                self.unmaximize_immediately(main_window);
             } else {
                 main_window.set_maximized(false);
             }
@@ -1058,7 +1433,474 @@ impl AppController {
             main_window.set_min_inner_size(Some(LogicalSize::new(480.0, 420.0)));
             main_window.set_inner_size(self.normal_size);
         }
+        self.ui.on_resize(main_window);
         main_window.request_redraw();
+    }
+
+    fn canonical_orig_key(&self, track: &VkTrack) -> String {
+        let k = track.audio_key();
+        self.liked_rev_map.get(&k).cloned().unwrap_or(k)
+    }
+
+    fn refresh_playing_alt_key(&mut self) {
+        let alt = self.current_track.as_ref().and_then(|cur| {
+            let k = cur.audio_key();
+            if let Some(&(uid, own_id)) = self.app_state.liked_id_map.get(&k) {
+                Some(format!("{uid}_{own_id}"))
+            } else {
+                self.liked_rev_map.get(&k).cloned()
+            }
+        });
+        self.ui.playing_alt_audio_key = alt;
+    }
+
+    fn tracks_match_for_like(
+        &self,
+        cand: &VkTrack,
+        orig_key: &str,
+        target: &VkTrack,
+        own_pair: Option<(i64, i64)>,
+        allow_meta_fallback: bool,
+    ) -> bool {
+        let ck = cand.audio_key();
+        if ck == orig_key || self.canonical_orig_key(cand) == orig_key {
+            return true;
+        }
+        if let Some((uid, own_id)) = own_pair {
+            if cand.owner_id == uid && cand.id == own_id {
+                return true;
+            }
+        }
+        if let Some(&(uid, own_id)) = self.app_state.liked_id_map.get(orig_key) {
+            if cand.owner_id == uid && cand.id == own_id {
+                return true;
+            }
+        }
+        if allow_meta_fallback && cand.duration.abs_diff(target.duration) <= 2 {
+            if cand.title.trim().to_lowercase() == target.title.trim().to_lowercase()
+                && cand.artist.trim().to_lowercase() == target.artist.trim().to_lowercase()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn resolve_known_own_pair(&self, track: &VkTrack, orig_key: &str) -> Option<(i64, i64)> {
+        if let Some(&pair) = self.app_state.liked_id_map.get(orig_key) {
+            return Some(pair);
+        }
+        if let Some(ref sync) = self.like_sync_map.get(orig_key) {
+            if sync.own_pair.is_some() {
+                return sync.own_pair;
+            }
+        }
+        let my_uid = self.vk_api.user_id();
+        if let Some(uid) = my_uid {
+            if track.owner_id == uid {
+                return Some((uid, track.id));
+            }
+            if let Some(entry) = self.ram_sections.get("v4:my_music") {
+                for cand in &entry.view.tracks {
+                    if cand.owner_id == uid
+                        && self.tracks_match_for_like(cand, orig_key, track, None, true)
+                    {
+                        return Some((uid, cand.id));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Программно и мгновенно (`0 мс`) обновляет статус `is_liked` во всех разделах и ставит трек на 1-е место «Моей музыки» без обновления страницы!
+    fn apply_like_mutation(
+        &mut self,
+        orig_key: &str,
+        track: &VkTrack,
+        liked: bool,
+        own_pair: Option<(i64, i64)>,
+        show_feedback: bool,
+    ) {
+        if let Some((uid, own_id)) = own_pair {
+            let own_key = format!("{uid}_{own_id}");
+            if own_key != orig_key {
+                self.app_state
+                    .record_liked_id_pair(orig_key.to_string(), uid, own_id);
+                self.liked_rev_map.insert(own_key, orig_key.to_string());
+            }
+        }
+
+        let mut persist_cur: Option<VkTrack> = None;
+        if let Some(ref cur) = self.current_track {
+            if self.tracks_match_for_like(cur, orig_key, track, own_pair, false) {
+                let mut updated_cur = cur.clone();
+                updated_cur.is_liked = liked;
+                self.current_track = Some(updated_cur.clone());
+                persist_cur = Some(updated_cur);
+            }
+        }
+        if let Some(ref updated) = persist_cur {
+            self.persist_last_track(updated);
+        }
+
+        for i in 0..self.queue.len() {
+            let matched =
+                self.tracks_match_for_like(&self.queue[i], orig_key, track, own_pair, false);
+            if matched {
+                self.queue[i].is_liked = liked;
+            }
+        }
+
+        // 1. Мгновенная вставка наверх (индекс 0) или удаление из раздела «Моя музыка» (`v4:my_music`)
+        let my_key = SectionKind::MyMusic.cache_key();
+        let (mut my_view, my_fetched_at) = if let Some(entry) = self.ram_sections.get(&my_key) {
+            ((*entry.view).clone(), entry.fetched_at)
+        } else if let Some(mut disk_v) =
+            self.turbo_cache.load_typed_section::<VkSectionView>(&my_key)
+        {
+            upgrade_legacy_section_cursor(&mut disk_v, &SectionKind::MyMusic);
+            (disk_v, None)
+        } else {
+            (
+                VkSectionView {
+                    section_key: my_key.clone(),
+                    title: "Моя музыка".to_string(),
+                    has_vk_mix_hero: false,
+                    playlists: Vec::new(),
+                    tracks: Vec::new(),
+                    cursor: SectionPageCursor::default(),
+                },
+                None,
+            )
+        };
+
+        let mut my_changed = false;
+        let mut prepended_top = false;
+        if liked {
+            let mut my_tr = track.clone();
+            my_tr.is_liked = true;
+            if let Some((uid, own_id)) = own_pair {
+                my_tr.owner_id = uid;
+                my_tr.id = own_id;
+                my_tr.access_key.clear();
+            }
+
+            let existing_pos = my_view
+                .tracks
+                .iter()
+                .position(|t| self.tracks_match_for_like(t, orig_key, track, own_pair, false))
+                .or_else(|| {
+                    my_view
+                        .tracks
+                        .iter()
+                        .position(|t| self.tracks_match_for_like(t, orig_key, track, own_pair, true))
+                });
+
+            match existing_pos {
+                Some(0) => {
+                    let prev = &my_view.tracks[0];
+                    if my_tr.stream_url.is_empty() && !prev.stream_url.is_empty() {
+                        my_tr.stream_url = prev.stream_url.clone();
+                        my_tr.is_hls = prev.is_hls;
+                    }
+                    if my_tr.cover_url.is_empty() && !prev.cover_url.is_empty() {
+                        my_tr.cover_url = prev.cover_url.clone();
+                    }
+                    if prev.id != my_tr.id
+                        || prev.owner_id != my_tr.owner_id
+                        || !prev.is_liked
+                    {
+                        my_view.tracks[0] = my_tr;
+                        my_changed = true;
+                    }
+                }
+                Some(pos) => {
+                    let prev = my_view.tracks.remove(pos);
+                    if my_tr.stream_url.is_empty() && !prev.stream_url.is_empty() {
+                        my_tr.stream_url = prev.stream_url.clone();
+                        my_tr.is_hls = prev.is_hls;
+                    }
+                    if my_tr.cover_url.is_empty() && !prev.cover_url.is_empty() {
+                        my_tr.cover_url = prev.cover_url.clone();
+                    }
+                    my_view.tracks.insert(0, my_tr);
+                    my_changed = true;
+                    prepended_top = true;
+                }
+                None => {
+                    my_view.tracks.insert(0, my_tr);
+                    my_view.cursor.next_offset = my_view.cursor.next_offset.saturating_add(1);
+                    if let Some(ref mut tot) = my_view.cursor.total_count {
+                        *tot = tot.saturating_add(1);
+                    }
+                    my_changed = true;
+                    prepended_top = true;
+                }
+            }
+        } else {
+            let rem_pos = my_view
+                .tracks
+                .iter()
+                .position(|t| self.tracks_match_for_like(t, orig_key, track, own_pair, false))
+                .or_else(|| {
+                    my_view
+                        .tracks
+                        .iter()
+                        .position(|t| self.tracks_match_for_like(t, orig_key, track, own_pair, true))
+                });
+            if let Some(pos) = rem_pos {
+                my_view.tracks.remove(pos);
+                my_view.cursor.next_offset = my_view.cursor.next_offset.saturating_sub(1);
+                if let Some(ref mut tot) = my_view.cursor.total_count {
+                    *tot = tot.saturating_sub(1);
+                }
+                my_changed = true;
+            }
+        }
+
+        if my_changed {
+            self.turbo_cache.save_typed_section(&my_key, &my_view);
+            let arc_my = Arc::new(my_view);
+            self.ram_sections.insert(
+                my_key.clone(),
+                RamSectionEntry {
+                    view: arc_my.clone(),
+                    fetched_at: my_fetched_at,
+                },
+            );
+            if self.active_kind == SectionKind::MyMusic {
+                self.active_section = Some(arc_my);
+                if show_feedback && prepended_top {
+                    self.ui.notify_track_prepended_at_top();
+                }
+            }
+        }
+
+        // 2. Обновляем флаг `is_liked` во всех остальных закэшированных в ОЗУ разделах (сохраняем на SSD только изменённые!)
+        let other_keys: Vec<String> = self
+            .ram_sections
+            .keys()
+            .filter(|k| *k != &my_key)
+            .cloned()
+            .collect();
+        for sec_k in other_keys {
+            let needs_update = self.ram_sections.get(&sec_k).map_or(false, |entry| {
+                entry.view.tracks.iter().any(|t| {
+                    t.is_liked != liked
+                        && self.tracks_match_for_like(t, orig_key, track, own_pair, false)
+                })
+            });
+            if needs_update {
+                if let Some(entry) = self.ram_sections.get(&sec_k) {
+                    let fetched_at = entry.fetched_at;
+                    let mut cloned = (*entry.view).clone();
+                    for i in 0..cloned.tracks.len() {
+                        if self.tracks_match_for_like(
+                            &cloned.tracks[i],
+                            orig_key,
+                            track,
+                            own_pair,
+                            false,
+                        ) {
+                            cloned.tracks[i].is_liked = liked;
+                        }
+                    }
+                    self.turbo_cache.save_typed_section(&sec_k, &cloned);
+                    let arc_v = Arc::new(cloned);
+                    self.ram_sections.insert(
+                        sec_k.clone(),
+                        RamSectionEntry {
+                            view: arc_v.clone(),
+                            fetched_at,
+                        },
+                    );
+                    if self.active_kind.cache_key() == sec_k {
+                        self.active_section = Some(arc_v);
+                    }
+                }
+            }
+        }
+
+        self.recent_like_mutations
+            .retain(|_, m| m.updated_at.elapsed() < Duration::from_secs(45));
+        self.recent_like_mutations.insert(
+            orig_key.to_string(),
+            RecentLikeMutation {
+                track: track.clone(),
+                liked,
+                own_pair,
+                updated_at: Instant::now(),
+            },
+        );
+
+        self.refresh_playing_alt_key();
+        self.ui.bump_like_generation();
+        self.sync_smtc();
+        if show_feedback {
+            self.ui.show_toast(if liked {
+                "Добавлено в Мою музыку ♥"
+            } else {
+                "Убрано из Моей музыки"
+            });
+        }
+    }
+
+    fn reconcile_tracks_with_recent_likes(&mut self, tracks: &mut [VkTrack]) {
+        self.recent_like_mutations
+            .retain(|_, m| m.updated_at.elapsed() < Duration::from_secs(45));
+        if self.recent_like_mutations.is_empty() {
+            return;
+        }
+        let snapshot: Vec<(String, RecentLikeMutation)> = self
+            .recent_like_mutations
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for t in tracks.iter_mut() {
+            for (orig_k, mut_item) in &snapshot {
+                if self.tracks_match_for_like(
+                    t,
+                    orig_k,
+                    &mut_item.track,
+                    mut_item.own_pair,
+                    false,
+                ) {
+                    t.is_liked = mut_item.liked;
+                }
+            }
+        }
+    }
+
+    fn reconcile_fetched_section(&mut self, kind: &SectionKind, view: &mut VkSectionView) {
+        self.recent_like_mutations
+            .retain(|_, m| m.updated_at.elapsed() < Duration::from_secs(45));
+        if self.recent_like_mutations.is_empty() {
+            return;
+        }
+        let mut snapshot: Vec<(String, RecentLikeMutation)> = self
+            .recent_like_mutations
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        snapshot.sort_by_key(|(_, m)| m.updated_at);
+
+        if *kind == SectionKind::MyMusic {
+            for (orig_k, m) in snapshot {
+                if m.liked {
+                    let mut my_tr = m.track.clone();
+                    my_tr.is_liked = true;
+                    if let Some((uid, own_id)) = m.own_pair {
+                        my_tr.owner_id = uid;
+                        my_tr.id = own_id;
+                        my_tr.access_key.clear();
+                    }
+                    let pos = view.tracks.iter().position(|t| {
+                        self.tracks_match_for_like(t, &orig_k, &m.track, m.own_pair, true)
+                    });
+                    if pos.is_none() {
+                        view.tracks.insert(0, my_tr);
+                        view.cursor.next_offset = view.cursor.next_offset.saturating_add(1);
+                        if let Some(ref mut tot) = view.cursor.total_count {
+                            *tot = tot.saturating_add(1);
+                        }
+                    }
+                } else if let Some(pos) = view.tracks.iter().position(|t| {
+                    self.tracks_match_for_like(t, &orig_k, &m.track, m.own_pair, true)
+                }) {
+                    view.tracks.remove(pos);
+                    view.cursor.next_offset = view.cursor.next_offset.saturating_sub(1);
+                    if let Some(ref mut tot) = view.cursor.total_count {
+                        *tot = tot.saturating_sub(1);
+                    }
+                }
+            }
+        } else {
+            self.reconcile_tracks_with_recent_likes(&mut view.tracks);
+        }
+    }
+
+    fn spawn_like_rpc(
+        &self,
+        orig_key: String,
+        track: VkTrack,
+        target_like: bool,
+        mapped_own_id: Option<i64>,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) {
+        let api = self.vk_api.clone();
+        let p = proxy.clone();
+        thread::spawn(move || {
+            let result = api.set_track_liked(&track, target_like, mapped_own_id);
+            let _ = p.send_event(UserEvent::LikeApiFinished {
+                orig_key,
+                track,
+                requested_like: target_like,
+                result,
+            });
+        });
+    }
+
+    fn trigger_toggle_like(&mut self, track: VkTrack, proxy: &EventLoopProxy<UserEvent>) {
+        if track.is_live_radio {
+            return;
+        }
+        if !self.is_self_test && !self.vk_api.has_session() {
+            self.ui
+                .show_toast("Войдите в аккаунт ВК, чтобы добавлять музыку");
+            let _ = proxy.send_event(UserEvent::WakeUi);
+            return;
+        }
+        let orig_key = self.canonical_orig_key(&track);
+        let known_pair = self.resolve_known_own_pair(&track, &orig_key);
+        let target_like = self
+            .like_sync_map
+            .get(&orig_key)
+            .map(|s| !s.desired_liked)
+            .unwrap_or(!track.is_liked);
+
+        self.apply_like_mutation(&orig_key, &track, target_like, known_pair, true);
+        let _ = proxy.send_event(UserEvent::WakeUi);
+
+        if self.is_self_test {
+            return;
+        }
+
+        let should_spawn = if let Some(sync) = self.like_sync_map.get_mut(&orig_key) {
+            sync.desired_liked = target_like;
+            sync.track = track.clone();
+            if sync.own_pair.is_none() {
+                sync.own_pair = known_pair;
+            }
+            if !sync.in_flight {
+                sync.in_flight = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            self.like_sync_map.insert(
+                orig_key.clone(),
+                TrackLikeSync {
+                    track: track.clone(),
+                    desired_liked: target_like,
+                    confirmed_liked: track.is_liked,
+                    in_flight: true,
+                    own_pair: known_pair,
+                },
+            );
+            true
+        };
+
+        if should_spawn {
+            self.spawn_like_rpc(
+                orig_key,
+                track,
+                target_like,
+                known_pair.map(|(_, id)| id),
+                proxy,
+            );
+        }
     }
 
     fn open_auth_modal(
@@ -1126,7 +1968,10 @@ fn main() {
     let is_self_test = args.iter().any(|a| a == "--self-test");
     let start_hidden = args.iter().any(|a| a == "--hidden") && !is_self_test;
 
-    let raw_mutex = acquire_single_instance_mutex(is_self_test);
+    let wm_show_existing = unsafe {
+        RegisterWindowMessageW(wide("VKMusic.Rust.ShowExistingWindow").as_ptr())
+    };
+    let raw_mutex = acquire_single_instance_mutex(is_self_test, wm_show_existing);
     let mutex_holder = Arc::new(AtomicIsize::new(raw_mutex.map(|p| p as isize).unwrap_or(0)));
 
     let custom_test_dir = if is_self_test {
@@ -1160,8 +2005,24 @@ fn main() {
 
     let factories = D2dSharedFactories::new().expect("Initialize Direct2D & DirectWrite factories");
 
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let msg_hook_proxy: Arc<OnceLock<EventLoopProxy<UserEvent>>> = Arc::new(OnceLock::new());
+    let hook_proxy_ref = msg_hook_proxy.clone();
+    let mut el_builder = EventLoopBuilder::<UserEvent>::with_user_event();
+    el_builder.with_msg_hook(move |raw_msg| {
+        if wm_show_existing != 0 && !raw_msg.is_null() {
+            let msg = unsafe { &*(raw_msg as *const MSG) };
+            if msg.message == wm_show_existing {
+                if let Some(p) = hook_proxy_ref.get() {
+                    let _ = p.send_event(UserEvent::ShowExistingWindow);
+                }
+                return true;
+            }
+        }
+        false
+    });
+    let event_loop = el_builder.build();
     let proxy = event_loop.create_proxy();
+    let _ = msg_hook_proxy.set(proxy.clone());
 
     let app_icon = fs::read(&paths.app_root_dir.join("assets").join("icon.png"))
         .ok()
@@ -1421,6 +2282,11 @@ fn main() {
 
     let should_migrate_legacy = paths.should_migrate_legacy_webview_cookies(is_self_test);
 
+    let mut liked_rev_map = HashMap::with_capacity(app_state.liked_id_map.len());
+    for (orig_k, &(uid, own_id)) in &app_state.liked_id_map {
+        liked_rev_map.insert(format!("{uid}_{own_id}"), orig_k.clone());
+    }
+
     let mut ctrl = AppController {
         paths,
         app_state,
@@ -1448,9 +2314,14 @@ fn main() {
         fetching_vk_mix: false,
         current_track: restored_track,
         rng_state: 0x9E37_79B9_7F4A_7C15 ^ (std::process::id() as u64),
+        liked_rev_map,
+        like_sync_map: HashMap::new(),
+        recent_like_mutations: HashMap::new(),
         window_visible: !start_hidden,
         is_mini_mode: false,
         window_mode: WindowSizeMode::Normal,
+        window_anim: None,
+        suppress_bounds_capture: false,
         normal_size,
         is_online: online_now,
         reconnected_flash: false,
@@ -1467,6 +2338,7 @@ fn main() {
         selftest_phase_start: 0.0,
     };
 
+    ctrl.refresh_playing_alt_key();
     ctrl.refresh_cache_label();
     ctrl.preload_cached_sections_into_ram();
     ctrl.request_section_load(SectionKind::General, false, true, &proxy);
@@ -1501,13 +2373,12 @@ fn main() {
             }
         }
 
-        if !ctrl.is_self_test && !ctrl.window_visible && is_hwnd_visible_and_restored(main_hwnd) {
-            ctrl.window_visible = true;
+        if !ctrl.window_visible && is_hwnd_visible_and_restored(main_hwnd) {
+            ctrl.restore_from_tray_mode(&main_window);
             main_keep_animating = true;
             main_high_fps = true;
             interaction_boost_until = Instant::now() + Duration::from_millis(900);
             next_frame_at = Instant::now();
-            ctrl.ui.on_restore_from_tray(&main_window);
         }
 
         match event {
@@ -1524,6 +2395,21 @@ fn main() {
                 window_id, event, ..
             } => {
                 if window_id == main_win_id {
+                    if !ctrl.window_visible
+                        && matches!(
+                            event,
+                            WindowEvent::Resized(_)
+                                | WindowEvent::Moved(_)
+                                | WindowEvent::MouseInput { .. }
+                                | WindowEvent::CursorMoved { .. }
+                                | WindowEvent::CursorLeft { .. }
+                                | WindowEvent::MouseWheel { .. }
+                                | WindowEvent::KeyboardInput { .. }
+                                | WindowEvent::ReceivedImeText(_)
+                        )
+                    {
+                        return;
+                    }
                     match event {
                         WindowEvent::CloseRequested => {
                             ctrl.enter_tray_mode(&main_window, &tray_popup_window);
@@ -1531,7 +2417,7 @@ fn main() {
                         }
                         WindowEvent::Focused(focused) => {
                             window_focused = focused;
-                            if focused {
+                            if focused && ctrl.window_visible {
                                 interaction_boost_until = Instant::now() + Duration::from_millis(800);
                                 next_frame_at = Instant::now();
                                 main_keep_animating = true;
@@ -1541,6 +2427,8 @@ fn main() {
                         WindowEvent::Resized(phys_sz) => {
                             ctrl.ui.on_resize(&main_window);
                             if !ctrl.is_mini_mode
+                                && !ctrl.suppress_bounds_capture
+                                && ctrl.window_anim.is_none()
                                 && !ctrl.is_effectively_maximized(&main_window)
                                 && phys_sz.width > 100
                                 && phys_sz.height > 100
@@ -1559,6 +2447,8 @@ fn main() {
                         }
                         WindowEvent::Moved(pos) => {
                             if !ctrl.is_mini_mode
+                                && !ctrl.suppress_bounds_capture
+                                && ctrl.window_anim.is_none()
                                 && !ctrl.is_effectively_maximized(&main_window)
                                 && pos.x > -10000
                                 && pos.y > -10000
@@ -1747,6 +2637,7 @@ fn main() {
                             ..
                         } => {
                             tray_keep_animating = true;
+                            let was_vis = ctrl.window_visible;
                             if let Some(tact) = ctrl
                                 .tray_menu
                                 .on_mouse_input(&tray_popup_window, state == ElementState::Pressed)
@@ -1759,6 +2650,13 @@ fn main() {
                                     &mutex_holder,
                                     &proxy,
                                 );
+                                if !was_vis && ctrl.window_visible {
+                                    main_keep_animating = true;
+                                    main_high_fps = true;
+                                    interaction_boost_until =
+                                        Instant::now() + Duration::from_millis(900);
+                                    next_frame_at = Instant::now();
+                                }
                             }
                         }
                         _ => {}
@@ -1772,12 +2670,21 @@ fn main() {
 
             // АДАПТИВНАЯ ПЛАВНОСТЬ ProMotion VSync (60–240 FPS при действиях) + ECO-РЕЖИМ (20–26 FPS на 2-м мониторе / в покое):
             Event::MainEventsCleared => {
+                if !ctrl.window_visible {
+                    main_keep_animating = false;
+                    main_high_fps = false;
+                } else if ctrl.window_anim.is_none() {
+                    ctrl.suppress_bounds_capture = false;
+                }
+
                 let main_active = ctrl.window_visible && !main_window.is_minimized();
+                let anim_rect_active = ctrl.window_anim.is_some();
                 let now = Instant::now();
 
-                if main_active && main_keep_animating {
-                    let in_boost = now < interaction_boost_until || main_high_fps;
-                    if now >= next_frame_at {
+                if main_active && (main_keep_animating || anim_rect_active) {
+                    let in_boost =
+                        now < interaction_boost_until || main_high_fps || anim_rect_active;
+                    if anim_rect_active || now >= next_frame_at {
                         main_window.request_redraw();
                         if in_boost {
                             *control_flow = ControlFlow::Poll;
@@ -1805,6 +2712,7 @@ fn main() {
                         main_keep_animating = false;
                         return;
                     }
+                    ctrl.step_window_rect_anim(&main_window);
                     let sleep_mins = ctrl.sleep_deadline.and_then(|dl| {
                         let now = Instant::now();
                         if dl > now {
@@ -1858,12 +2766,16 @@ fn main() {
                     let (keep_anim, high_fps_ui) =
                         ctrl.ui.render(&factories, &main_window, &vm, &cover_req_tx);
                     let frame_t1 = Instant::now();
-                    main_keep_animating = keep_anim;
-                    main_high_fps = high_fps_ui;
+                    let anim_rect_active = ctrl.window_anim.is_some();
+                    main_keep_animating = keep_anim || anim_rect_active;
+                    main_high_fps = high_fps_ui || anim_rect_active;
                     ctrl.maybe_trigger_infinite_scroll(&proxy);
 
-                    let in_boost = frame_t1 < interaction_boost_until || high_fps_ui;
-                    if in_boost {
+                    let in_boost =
+                        frame_t1 < interaction_boost_until || high_fps_ui || anim_rect_active;
+                    if anim_rect_active {
+                        next_frame_at = frame_t1;
+                    } else if in_boost {
                         let elapsed = frame_t1.duration_since(frame_t0);
                         if elapsed < Duration::from_micros(3800) {
                             next_frame_at = frame_t0 + Duration::from_micros(6944);
@@ -1917,14 +2829,23 @@ fn main() {
 
             Event::UserEvent(uev) => match uev {
                 UserEvent::WakeUi => {
-                    main_keep_animating = true;
                     if ctrl.window_visible {
+                        main_keep_animating = true;
                         main_window.request_redraw();
                     }
                     if ctrl.tray_menu.is_open() {
                         tray_keep_animating = true;
                         tray_popup_window.request_redraw();
                     }
+                }
+
+                UserEvent::ShowExistingWindow => {
+                    ctrl.tray_menu.close(&tray_popup_window);
+                    ctrl.restore_from_tray_mode(&main_window);
+                    main_keep_animating = true;
+                    main_high_fps = true;
+                    interaction_boost_until = Instant::now() + Duration::from_millis(900);
+                    next_frame_at = Instant::now();
                 }
 
                 UserEvent::StartupTrimMemory => {
@@ -1955,6 +2876,9 @@ fn main() {
                         } else {
                             ctrl.restore_from_tray_mode(&main_window);
                             main_keep_animating = true;
+                            main_high_fps = true;
+                            interaction_boost_until = Instant::now() + Duration::from_millis(900);
+                            next_frame_at = Instant::now();
                         }
                     }
                     TrayIconEvent::Click {
@@ -1985,7 +2909,8 @@ fn main() {
                     result,
                 } => {
                     if background_warm {
-                        if let Ok(view) = result {
+                        if let Ok(mut view) = result {
+                            ctrl.reconcile_fetched_section(&kind, &mut view);
                             ctrl.turbo_cache.save_typed_section(&kind.cache_key(), &view);
                             let arc_v = Arc::new(view);
                             ctrl.ram_sections.insert(
@@ -2008,8 +2933,9 @@ fn main() {
                     }
                     ctrl.is_loading_section = false;
                     match result {
-                        Ok(view) => {
+                        Ok(mut view) => {
                             ctrl.section_error = None;
+                            ctrl.reconcile_fetched_section(&kind, &mut view);
                             ctrl.turbo_cache.save_typed_section(&kind.cache_key(), &view);
                             let arc_v = Arc::new(view);
                             ctrl.ram_sections.insert(
@@ -2062,6 +2988,7 @@ fn main() {
                 UserEvent::SectionMoreLoaded {
                     req_seq,
                     kind,
+                    sent_offset,
                     result,
                 } => {
                     if req_seq != ctrl.load_more_seq || ctrl.active_kind != kind {
@@ -2069,8 +2996,16 @@ fn main() {
                     }
                     ctrl.is_loading_more = false;
                     match result {
-                        Ok((more_tracks, mut next_cursor)) => {
+                        Ok((mut more_tracks, mut next_cursor)) => {
+                            ctrl.reconcile_tracks_with_recent_likes(&mut more_tracks);
                             if let Some(ref cur_sec) = ctrl.active_section {
+                                let offset_delta =
+                                    i64::from(cur_sec.cursor.next_offset) - i64::from(sent_offset);
+                                if offset_delta != 0 {
+                                    next_cursor.next_offset =
+                                        (i64::from(next_cursor.next_offset) + offset_delta)
+                                            .max(0) as u32;
+                                }
                                 let mut cloned = (**cur_sec).clone();
                                 let mut existing: HashSet<String> =
                                     cloned.tracks.iter().map(|t| t.audio_key()).collect();
@@ -2144,7 +3079,8 @@ fn main() {
                 } => {
                     ctrl.fetching_vk_mix = false;
                     match result {
-                        Ok(tracks) if !tracks.is_empty() => {
+                        Ok(mut tracks) if !tracks.is_empty() => {
+                            ctrl.reconcile_tracks_with_recent_likes(&mut tracks);
                             if start_immediately {
                                 ctrl.is_vk_mix_queue = true;
                                 ctrl.queue = tracks;
@@ -2179,43 +3115,99 @@ fn main() {
                     }
                 }
 
-                UserEvent::LikeUpdated { audio_key, liked } => {
-                    if let Some(ref mut cur) = ctrl.current_track {
-                        if cur.audio_key() == audio_key {
-                            cur.is_liked = liked;
-                        }
-                    }
-                    for q in &mut ctrl.queue {
-                        if q.audio_key() == audio_key {
-                            q.is_liked = liked;
-                        }
-                    }
-                    if let Some(ref cur_sec) = ctrl.active_section {
-                        let mut cloned = (**cur_sec).clone();
-                        for t in &mut cloned.tracks {
-                            if t.audio_key() == audio_key {
-                                t.is_liked = liked;
+                UserEvent::LikeApiFinished {
+                    orig_key,
+                    track,
+                    requested_like,
+                    result,
+                } => {
+                    match result {
+                        Ok(own_pair_opt) => {
+                            if requested_like {
+                                if let Some((uid, own_id)) = own_pair_opt {
+                                    ctrl.app_state.record_liked_id_pair(
+                                        orig_key.clone(),
+                                        uid,
+                                        own_id,
+                                    );
+                                    ctrl.liked_rev_map
+                                        .insert(format!("{uid}_{own_id}"), orig_key.clone());
+                                    ctrl.app_state.save(&ctrl.paths.state_file);
+                                }
+                            }
+
+                            let mut follow_up: Option<(VkTrack, bool, Option<i64>)> = None;
+                            let mut upgrade_now = false;
+                            if let Some(sync) = ctrl.like_sync_map.get_mut(&orig_key) {
+                                sync.confirmed_liked = requested_like;
+                                if own_pair_opt.is_some() {
+                                    sync.own_pair = own_pair_opt;
+                                }
+                                if sync.desired_liked != sync.confirmed_liked {
+                                    sync.in_flight = true;
+                                    follow_up = Some((
+                                        sync.track.clone(),
+                                        sync.desired_liked,
+                                        sync.own_pair.map(|(_, id)| id),
+                                    ));
+                                } else {
+                                    sync.in_flight = false;
+                                    upgrade_now = requested_like && own_pair_opt.is_some();
+                                }
+                            } else if requested_like && own_pair_opt.is_some() {
+                                upgrade_now = true;
+                            }
+
+                            if upgrade_now {
+                                ctrl.apply_like_mutation(
+                                    &orig_key,
+                                    &track,
+                                    true,
+                                    own_pair_opt,
+                                    false,
+                                );
+                            }
+                            if let Some((f_track, f_like, f_own_id)) = follow_up {
+                                ctrl.spawn_like_rpc(orig_key, f_track, f_like, f_own_id, &proxy);
                             }
                         }
-                        ctrl.turbo_cache
-                            .save_typed_section(&ctrl.active_kind.cache_key(), &cloned);
-                        let arc_v = Arc::new(cloned);
-                        ctrl.ram_sections.insert(
-                            ctrl.active_kind.cache_key(),
-                            RamSectionEntry {
-                                view: arc_v.clone(),
-                                fetched_at: Some(Instant::now()),
-                            },
-                        );
-                        ctrl.active_section = Some(arc_v);
+                        Err(err) => {
+                            let mut rollback: Option<(VkTrack, bool, Option<(i64, i64)>)> = None;
+                            if let Some(sync) = ctrl.like_sync_map.get_mut(&orig_key) {
+                                sync.in_flight = false;
+                                if sync.desired_liked == requested_like {
+                                    sync.desired_liked = sync.confirmed_liked;
+                                    rollback = Some((
+                                        sync.track.clone(),
+                                        sync.confirmed_liked,
+                                        sync.own_pair,
+                                    ));
+                                }
+                            }
+                            if let Some((rb_tr, rb_liked, rb_pair)) = rollback {
+                                ctrl.apply_like_mutation(
+                                    &orig_key, &rb_tr, rb_liked, rb_pair, false,
+                                );
+                            }
+                            match err {
+                                VkApiError::ChallengeRequired { redirect_uri } => {
+                                    ctrl.open_auth_modal(
+                                        AuthModalMode::SecurityChallenge { url: redirect_uri },
+                                        elwt,
+                                        &proxy,
+                                    );
+                                }
+                                other => {
+                                    log_warn("VK_LIKE", format!("set_track_liked error: {other}"));
+                                    ctrl.ui.show_toast(format!(
+                                        "Не удалось синхронизировать Мою музыку: {other}"
+                                    ));
+                                }
+                            }
+                        }
                     }
-                    ctrl.ui.show_toast(if liked {
-                        "Добавлено в Мою музыку ♥"
-                    } else {
-                        "Убрано из Моей музыки"
-                    });
-                    main_keep_animating = true;
                     if ctrl.window_visible {
+                        main_keep_animating = true;
                         main_window.request_redraw();
                     }
                     if ctrl.tray_menu.is_open() {
@@ -2485,7 +3477,8 @@ fn main() {
                     match spawn_auto_update(&exe_path, pass_dir, is_portable) {
                         Ok(()) => std::process::exit(0),
                         Err(e) => {
-                            if let Some(h) = acquire_single_instance_mutex(false) {
+                            if let Some(h) = acquire_single_instance_mutex(false, wm_show_existing)
+                            {
                                 mutex_holder.store(h as isize, Ordering::SeqCst);
                             }
                             main_window.set_visible(true);
@@ -2602,26 +3595,14 @@ fn dispatch_ui_action(
             }
         }
         UiAction::ToggleTrackLike(idx) => {
-            let Some(tr) = ctrl
+            if let Some(tr) = ctrl
                 .active_section
                 .as_ref()
                 .and_then(|s| s.tracks.get(idx))
                 .cloned()
-            else {
-                return;
-            };
-            let target_like = !tr.is_liked;
-            let api = ctrl.vk_api.clone();
-            let p = proxy.clone();
-            let key = tr.audio_key();
-            thread::spawn(move || {
-                if let Ok(liked) = api.set_track_liked(&tr, target_like) {
-                    let _ = p.send_event(UserEvent::LikeUpdated {
-                        audio_key: key,
-                        liked,
-                    });
-                }
-            });
+            {
+                ctrl.trigger_toggle_like(tr, proxy);
+            }
         }
         UiAction::OpenPlaylist(pl) => {
             ctrl.request_section_load(
@@ -2654,24 +3635,9 @@ fn dispatch_ui_action(
             ctrl.sync_smtc();
         }
         UiAction::ToggleCurrentLike => {
-            let Some(tr) = ctrl.current_track.clone() else {
-                return;
-            };
-            if tr.is_live_radio {
-                return;
+            if let Some(tr) = ctrl.current_track.clone() {
+                ctrl.trigger_toggle_like(tr, proxy);
             }
-            let target_like = !tr.is_liked;
-            let api = ctrl.vk_api.clone();
-            let p = proxy.clone();
-            let key = tr.audio_key();
-            thread::spawn(move || {
-                if let Ok(liked) = api.set_track_liked(&tr, target_like) {
-                    let _ = p.send_event(UserEvent::LikeUpdated {
-                        audio_key: key,
-                        liked,
-                    });
-                }
-            });
         }
         UiAction::ToggleShuffle => {
             ctrl.app_state.shuffle = !ctrl.app_state.shuffle;
@@ -2839,6 +3805,12 @@ fn dispatch_ui_action(
                 ctrl.vk_api.clear_session();
                 ctrl.ram_sections.clear();
                 ctrl.active_section = None;
+                ctrl.app_state.liked_id_map.clear();
+                ctrl.liked_rev_map.clear();
+                ctrl.like_sync_map.clear();
+                ctrl.recent_like_mutations.clear();
+                ctrl.ui.playing_alt_audio_key = None;
+                ctrl.app_state.save(&ctrl.paths.state_file);
             }
             ctrl.open_auth_modal(AuthModalMode::InteractiveLogin, elwt, proxy);
         }
@@ -2886,20 +3858,7 @@ fn dispatch_tray_action(
         TrayAction::Next => ctrl.advance_track(true, false, proxy),
         TrayAction::ToggleLike => {
             if let Some(tr) = ctrl.current_track.clone() {
-                if !tr.is_live_radio {
-                    let target = !tr.is_liked;
-                    let api = ctrl.vk_api.clone();
-                    let p = proxy.clone();
-                    let key = tr.audio_key();
-                    thread::spawn(move || {
-                        if let Ok(liked) = api.set_track_liked(&tr, target) {
-                            let _ = p.send_event(UserEvent::LikeUpdated {
-                                audio_key: key,
-                                liked,
-                            });
-                        }
-                    });
-                }
+                ctrl.trigger_toggle_like(tr, proxy);
             }
         }
         TrayAction::SetVolume(v) => {
@@ -3107,6 +4066,74 @@ fn run_pure_rust_self_test_step(
             ctrl.queue.clear();
             ctrl.app_state.shuffle = false;
 
+            // Регрессионная проверка мгновенного программного добавления трека наверх «Моей музыки» без перезагрузки списка:
+            let unliked_tr1 = general_view.tracks[0].clone();
+            ctrl.trigger_toggle_like(unliked_tr1, &proxy);
+            let my_after_like = ctrl
+                .ram_sections
+                .get("v4:my_music")
+                .map(|e| e.view.clone())
+                .ok_or_else(|| "MyMusic missing after like".to_string());
+            match my_after_like {
+                Ok(v) => {
+                    if v.tracks.len() != 2
+                        || v.tracks[0].id != 1
+                        || !v.tracks[0].is_liked
+                        || v.cursor.next_offset != 1
+                    {
+                        let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(format!(
+                            "Instant MyMusic prepend failed: len={}, top_id={:?}, offset={}",
+                            v.tracks.len(),
+                            v.tracks.first().map(|t| t.id),
+                            v.cursor.next_offset
+                        ))));
+                        return;
+                    }
+                    // Снятие лайка обязано мгновенно убрать трек сверху «Моей музыки»:
+                    ctrl.trigger_toggle_like(v.tracks[0].clone(), &proxy);
+                }
+                Err(e) => {
+                    let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(e)));
+                    return;
+                }
+            }
+            if ctrl
+                .ram_sections
+                .get("v4:my_music")
+                .map_or(true, |e| e.view.tracks.len() != 1 || e.view.tracks[0].id != 99)
+            {
+                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(
+                    "Instant MyMusic unlike removal failed".into(),
+                )));
+                return;
+            }
+
+            // Проверка кривой плавного раскрытия окна (`ease_out_quint` + `lerp_rect`):
+            let r_from = RECT {
+                left: 200,
+                top: 120,
+                right: 1000,
+                bottom: 720,
+            };
+            let r_to = RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            };
+            let r_mid = lerp_rect(r_from, r_to, ease_out_quint(0.5));
+            let r_end = lerp_rect(r_from, r_to, ease_out_quint(1.0));
+            if r_mid.right <= r_from.right
+                || r_mid.right >= r_to.right
+                || r_end.right != r_to.right
+                || r_end.bottom != r_to.bottom
+            {
+                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(
+                    "Smooth WindowRectAnim interpolation check failed".into(),
+                )));
+                return;
+            }
+
             // Регрессионная проверка первого запуска: старт с сохранённого трека + «Следующий трек» обязан переключить на Track #2!
             ctrl.start_or_toggle_playback(Some(true), &proxy);
             ctrl.advance_track(true, false, &proxy);
@@ -3261,10 +4288,29 @@ fn run_pure_rust_self_test_step(
                 return;
             }
 
+            // Регрессионная проверка закрытия на крестик без ложного повторного открытия (включая цикл повторного показа!):
             ctrl.enter_tray_mode(main_window, tray_window);
-            if ctrl.ui.has_gpu_canvas() {
+            if ctrl.window_visible
+                || is_hwnd_visible_and_restored(main_window.hwnd() as isize)
+                || ctrl.ui.has_gpu_canvas()
+            {
                 let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(
-                    "GPU swapchain was not released in tray mode".into(),
+                    "First enter_tray_mode failed to hide HWND or release GPU swapchain".into(),
+                )));
+                return;
+            }
+            // Имитируем внешнее пробуждение `ShowWindow` (ярлык 2-го экземпляра) и повторное нажатие на крестик `×`:
+            unsafe {
+                let _ = ShowWindow(main_window.hwnd() as _, SW_SHOWNOACTIVATE);
+            }
+            ctrl.restore_from_tray_mode(main_window);
+            ctrl.enter_tray_mode(main_window, tray_window);
+            if ctrl.window_visible
+                || is_hwnd_visible_and_restored(main_window.hwnd() as isize)
+                || ctrl.ui.has_gpu_canvas()
+            {
+                let _ = proxy.send_event(UserEvent::SelfTestCompleted(Err(
+                    "Second enter_tray_mode after external ShowWindow failed to hide HWND".into(),
                 )));
                 return;
             }

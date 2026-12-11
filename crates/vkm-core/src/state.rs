@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -216,6 +217,8 @@ pub struct AppState {
     pub fx: FxSettings,
     #[serde(default)]
     pub last_track: Option<LastTrackSnapshot>,
+    #[serde(default)]
+    pub liked_id_map: HashMap<String, (i64, i64)>,
 }
 
 fn default_volume() -> f64 {
@@ -238,11 +241,20 @@ impl Default for AppState {
             repeat: false,
             fx: FxSettings::default(),
             last_track: None,
+            liked_id_map: HashMap::new(),
         }
     }
 }
 
 impl AppState {
+    pub fn record_liked_id_pair(&mut self, orig_key: String, uid: i64, own_id: i64) {
+        if self.liked_id_map.len() >= 1024 && !self.liked_id_map.contains_key(&orig_key) {
+            if let Some(first_k) = self.liked_id_map.keys().next().cloned() {
+                self.liked_id_map.remove(&first_k);
+            }
+        }
+        self.liked_id_map.insert(orig_key, (uid, own_id));
+    }
     pub fn load(state_file: &Path) -> Self {
         fs::read_to_string(state_file)
             .ok()

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::time::Instant;
@@ -267,8 +267,10 @@ struct AuraBackdropCache {
 struct StaticSceneCache {
     rt: ID2D1BitmapRenderTarget,
     bmp: ID2D1Bitmap,
-    dip_w: u32,
-    dip_h: u32,
+    cap_w: u32,
+    cap_h: u32,
+    dip_w_bits: u32,
+    dip_h_bits: u32,
     state_hash: u64,
     valid: bool,
 }
@@ -304,6 +306,8 @@ pub struct HwndCanvas {
     bitmaps_map: HashMap<String, (ID2D1Bitmap, Instant)>,
     bitmaps_order: VecDeque<String>,
     pending_urls: RefCell<HashSet<String>>,
+    last_dpi: Cell<f32>,
+    last_phys_size: Cell<(u32, u32)>,
 }
 
 impl HwndCanvas {
@@ -344,7 +348,12 @@ impl HwndCanvas {
         let root_rt: ID2D1RenderTarget = hwnd_rt
             .cast()
             .map_err(|e| format!("Cast ID2D1RenderTarget: {e}"))?;
-        Self::from_root_rt(factories, root_rt, Some(hwnd_rt))
+        let canvas = Self::from_root_rt(factories, root_rt, Some(hwnd_rt))?;
+        canvas.last_dpi.set(dpi);
+        canvas
+            .last_phys_size
+            .set((phys_w.max(1), phys_h.max(1)));
+        Ok(canvas)
     }
 
     /// Создаёт изолированный программный WIC-холст точного разрешения (`96 DPI`) для генерации эталонных скриншотов без утечек личной сессии.
@@ -481,6 +490,8 @@ impl HwndCanvas {
             bitmaps_map: HashMap::with_capacity(MAX_BITMAP_LRU),
             bitmaps_order: VecDeque::with_capacity(MAX_BITMAP_LRU),
             pending_urls: RefCell::new(HashSet::new()),
+            last_dpi: Cell::new(96.0),
+            last_phys_size: Cell::new((0, 0)),
         })
     }
 
@@ -490,8 +501,21 @@ impl HwndCanvas {
     }
 
     pub fn resize(&self, phys_w: u32, phys_h: u32, scale_factor: f64) {
+        let pw = phys_w.max(1);
+        let ph = phys_h.max(1);
         let dpi = (96.0 * scale_factor) as f32;
-        *self.scene_cache.borrow_mut() = None;
+        let dpi_changed = (dpi - self.last_dpi.get()).abs() > 0.05;
+        if !dpi_changed && self.last_phys_size.get() == (pw, ph) {
+            return;
+        }
+        self.last_dpi.set(dpi);
+        self.last_phys_size.set((pw, ph));
+
+        if dpi_changed {
+            *self.scene_cache.borrow_mut() = None;
+        } else if let Some(ref mut sc) = *self.scene_cache.borrow_mut() {
+            sc.valid = false;
+        }
         if let Some(ref mut bc) = *self.dock_blur_cache.borrow_mut() {
             bc.valid = false;
         }
@@ -499,11 +523,58 @@ impl HwndCanvas {
             self.root_rt.SetDpi(dpi, dpi);
             if let Some(ref hrt) = self.hwnd_rt {
                 let _ = hrt.Resize(&D2D_SIZE_U {
-                    width: phys_w.max(1),
-                    height: phys_h.max(1),
+                    width: pw,
+                    height: ph,
                 });
             }
         }
+    }
+
+    /// Предварительно резервирует `ID2D1BitmapRenderTarget` максимального размера перед стартом плавного раскрытия окна (0 перевыделений текстур во время анимации!).
+    pub fn ensure_scene_cache_capacity(&self, min_dip_w: f32, min_dip_h: f32) {
+        let req_w = min_dip_w.ceil().max(1.0) as u32;
+        let req_h = min_dip_h.ceil().max(1.0) as u32;
+        let mut guard = self.scene_cache.borrow_mut();
+        let (need_alloc, target_w, target_h) = match guard.as_ref() {
+            Some(sc) if sc.cap_w >= req_w && sc.cap_h >= req_h => (false, sc.cap_w, sc.cap_h),
+            Some(sc) => (true, req_w.max(sc.cap_w), req_h.max(sc.cap_h)),
+            None => (true, req_w, req_h),
+        };
+        if !need_alloc {
+            return;
+        }
+        let sz_f = D2D_SIZE_F {
+            width: target_w as f32,
+            height: target_h as f32,
+        };
+        let fmt = D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        };
+        *guard = unsafe {
+            self.root_rt
+                .CreateCompatibleRenderTarget(
+                    Some(&sz_f),
+                    None,
+                    Some(&fmt),
+                    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+                )
+                .ok()
+                .and_then(|ort| {
+                    ort.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    let bmp = ort.GetBitmap().ok()?;
+                    Some(StaticSceneCache {
+                        rt: ort,
+                        bmp,
+                        cap_w: target_w,
+                        cap_h: target_h,
+                        dip_w_bits: 0,
+                        dip_h_bits: 0,
+                        state_hash: 0,
+                        valid: false,
+                    })
+                })
+        };
     }
 
     pub fn invalidate_scene_cache(&self) {
@@ -680,19 +751,21 @@ impl HwndCanvas {
 
     /// Проверяет, готов ли актуальный кэш статичной верхней сцены (`Sidebar + Stage + Titlebar`), и если да — рисует его за 1 вызов GPU!
     pub fn try_blit_cached_scene(&self, dip_w: f32, dip_h: f32, state_hash: u64) -> bool {
-        let w_u = dip_w.round().max(1.0) as u32;
-        let h_u = dip_h.round().max(1.0) as u32;
         let guard = self.scene_cache.borrow();
         if let Some(ref sc) = *guard {
-            if sc.valid && sc.dip_w == w_u && sc.dip_h == h_u && sc.state_hash == state_hash {
-                let dst = rect_f(0.0, 0.0, dip_w, dip_h);
+            if sc.valid
+                && sc.dip_w_bits == dip_w.to_bits()
+                && sc.dip_h_bits == dip_h.to_bits()
+                && sc.state_hash == state_hash
+            {
+                let sub = rect_f(0.0, 0.0, dip_w, dip_h);
                 unsafe {
                     self.rt().DrawBitmap(
                         &sc.bmp,
-                        Some(&dst),
+                        Some(&sub),
                         1.0,
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
+                        Some(&sub),
                     );
                 }
                 return true;
@@ -702,29 +775,37 @@ impl HwndCanvas {
     }
 
     /// Записывает верхнюю сцену в полупрозрачный `ID2D1BitmapRenderTarget` и выводит её на экран.
-    /// При `mark_valid = true` сохраняет кэш для Eco-режима; при `false` (активный скролл) оставляет текстуру для живого размытия нижнего плеера!
+    /// При `mark_valid = true` сохраняет кэш для Eco-режима; `can_shrink = false` удерживает предрезервированную ёмкость во время плавного раскрытия окна.
     pub fn record_and_blit_scene<F>(
         &self,
         dip_w: f32,
         dip_h: f32,
         state_hash: u64,
         mark_valid: bool,
+        can_shrink: bool,
         mut draw_fn: F,
     ) where
         F: FnMut(&Self),
     {
-        let w_u = dip_w.round().max(1.0) as u32;
-        let h_u = dip_h.round().max(1.0) as u32;
+        let req_w = dip_w.ceil().max(1.0) as u32;
+        let req_h = dip_h.ceil().max(1.0) as u32;
 
         {
             let mut guard = self.scene_cache.borrow_mut();
-            let recreate = guard
-                .as_ref()
-                .map_or(true, |sc| sc.dip_w != w_u || sc.dip_h != h_u);
-            if recreate {
+            let alloc_target = match guard.as_ref() {
+                None => Some((req_w, req_h)),
+                Some(sc) if sc.cap_w < req_w || sc.cap_h < req_h => {
+                    Some((req_w.max(sc.cap_w), req_h.max(sc.cap_h)))
+                }
+                Some(sc) if can_shrink && (sc.cap_w > req_w + 256 || sc.cap_h > req_h + 256) => {
+                    Some((req_w, req_h))
+                }
+                Some(_) => None,
+            };
+            if let Some((tw, th)) = alloc_target {
                 let sz_f = D2D_SIZE_F {
-                    width: dip_w.max(1.0),
-                    height: dip_h.max(1.0),
+                    width: tw as f32,
+                    height: th as f32,
                 };
                 let fmt = D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -745,8 +826,10 @@ impl HwndCanvas {
                             Some(StaticSceneCache {
                                 rt: ort,
                                 bmp,
-                                dip_w: w_u,
-                                dip_h: h_u,
+                                cap_w: tw,
+                                cap_h: th,
+                                dip_w_bits: 0,
+                                dip_h_bits: 0,
                                 state_hash: 0,
                                 valid: false,
                             })
@@ -763,27 +846,33 @@ impl HwndCanvas {
 
         if let Some(off_rt) = off_rt_opt {
             let prev_rt = self.active_rt.replace(off_rt.clone());
+            let sub = rect_f(0.0, 0.0, dip_w, dip_h);
             unsafe {
                 off_rt.BeginDraw();
+                off_rt.PushAxisAlignedClip(&sub, D2D1_ANTIALIAS_MODE_ALIASED);
                 off_rt.Clear(Some(&rgba(0, 0, 0, 0.0)));
             }
             draw_fn(self);
-            let ok = unsafe { off_rt.EndDraw(None, None).is_ok() };
+            let ok = unsafe {
+                off_rt.PopAxisAlignedClip();
+                off_rt.EndDraw(None, None).is_ok()
+            };
             *self.active_rt.borrow_mut() = prev_rt;
 
             if ok {
                 let mut guard = self.scene_cache.borrow_mut();
                 if let Some(ref mut sc) = *guard {
+                    sc.dip_w_bits = dip_w.to_bits();
+                    sc.dip_h_bits = dip_h.to_bits();
                     sc.state_hash = if mark_valid { state_hash } else { 0 };
                     sc.valid = mark_valid;
-                    let dst = rect_f(0.0, 0.0, dip_w, dip_h);
                     unsafe {
                         self.rt().DrawBitmap(
                             &sc.bmp,
-                            Some(&dst),
+                            Some(&sub),
                             1.0,
                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                            None,
+                            Some(&sub),
                         );
                     }
                     return;
@@ -910,7 +999,9 @@ impl HwndCanvas {
                             );
                         }
                         if let Some(ref scene_bmp) = scene_bmp_opt {
-                            let src_scene = rect_f(0.0, y0, win_w, strip_h);
+                            let safe_w = (win_w - 0.5).max(1.0);
+                            let safe_h = (strip_h.min(win_h - y0) - 0.5).max(1.0);
+                            let src_scene = rect_f(0.0, y0, safe_w, safe_h);
                             bc.rt0.DrawBitmap(
                                 scene_bmp,
                                 Some(&dst0),

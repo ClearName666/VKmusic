@@ -906,8 +906,14 @@ impl VkApiClient {
         Ok(None)
     }
 
-    /// Добавляет трек в «Мою музыку» (`audio.add`) или удаляет из неё (`audio.delete`).
-    pub fn set_track_liked(&self, track: &VkTrack, like: bool) -> Result<bool, VkApiError> {
+    /// Добавляет трек в «Мою музыку» (`audio.add`, возвращая `(my_uid, new_audio_id)`)
+    /// или удаляет из неё (`audio.delete`, с поддержкой сохранённого собственного ID и поиска в своей аудиотеке).
+    pub fn set_track_liked(
+        &self,
+        track: &VkTrack,
+        like: bool,
+        mapped_own_audio_id: Option<i64>,
+    ) -> Result<Option<(i64, i64)>, VkApiError> {
         if like {
             let mut params = vec![
                 ("audio_id", track.id.to_string()),
@@ -916,23 +922,100 @@ impl VkApiClient {
             if !track.access_key.is_empty() {
                 params.push(("access_key", track.access_key.clone()));
             }
-            let _ = self.call_method("audio.add", &params)?;
-            Ok(true)
+            let res = self.call_method("audio.add", &params)?;
+            let new_id = res
+                .as_i64()
+                .or_else(|| res["audio_id"].as_i64())
+                .filter(|&id| id > 1);
+            Ok(self.user_id().zip(new_id))
         } else {
-            let uid = self.user_id().unwrap_or(track.owner_id);
-            let params = vec![
-                ("audio_id", track.id.to_string()),
-                ("owner_id", uid.to_string()),
-            ];
-            // Если трек был добавлен из чужого профиля, пробуем и с track.owner_id при необходимости
-            if self.call_method("audio.delete", &params).is_err() && uid != track.owner_id {
-                let alt = vec![
-                    ("audio_id", track.id.to_string()),
-                    ("owner_id", track.owner_id.to_string()),
-                ];
-                let _ = self.call_method("audio.delete", &alt)?;
+            let my_uid = self.user_id();
+            let mut candidates: Vec<(i64, i64)> = Vec::with_capacity(4);
+            let mut push_unique = |pair: (i64, i64)| {
+                if !candidates.contains(&pair) {
+                    candidates.push(pair);
+                }
+            };
+            if let Some(own_id) = mapped_own_audio_id {
+                push_unique((my_uid.unwrap_or(track.owner_id), own_id));
             }
-            Ok(false)
+            if Some(track.owner_id) == my_uid {
+                push_unique((track.owner_id, track.id));
+            } else {
+                if let Some(uid) = my_uid {
+                    push_unique((uid, track.id));
+                }
+                push_unique((track.owner_id, track.id));
+            }
+
+            let mut last_api_err: Option<VkApiError> = None;
+            for (owner_id, audio_id) in candidates {
+                let params = vec![
+                    ("audio_id", audio_id.to_string()),
+                    ("owner_id", owner_id.to_string()),
+                ];
+                match self.call_method("audio.delete", &params) {
+                    Ok(_) => return Ok(None),
+                    Err(
+                        e @ (VkApiError::Network(_)
+                        | VkApiError::Unauthorized(_)
+                        | VkApiError::ChallengeRequired { .. }),
+                    ) => return Err(e),
+                    Err(e) => {
+                        last_api_err = Some(e);
+                    }
+                }
+            }
+
+            // Если чужой трек был добавлен в «Мою музыку» в прошлых сессиях или с телефона —
+            // находим собственный `audio_id` в личной аудиотеке (`own=1`) и удаляем его!
+            if let Some(uid) = my_uid {
+                if track.owner_id != uid {
+                    let q = format!("{} {}", track.artist.trim(), track.title.trim());
+                    if !q.trim().is_empty() {
+                        if let Ok(res) = self.call_method(
+                            "audio.search",
+                            &[
+                                ("q", q),
+                                ("own", "1".into()),
+                                ("count", "30".into()),
+                                ("auto_complete", "0".into()),
+                            ],
+                        ) {
+                            let target_title = track.title.trim().to_lowercase();
+                            let target_artist = track.artist.trim().to_lowercase();
+                            if let Some(items) = res["items"].as_array() {
+                                for item in items {
+                                    if let Some(cand) = parse_vk_track(item, my_uid) {
+                                        let dur_ok =
+                                            cand.duration.abs_diff(track.duration) <= 2;
+                                        if cand.owner_id == uid
+                                            && dur_ok
+                                            && cand.title.trim().to_lowercase() == target_title
+                                            && cand.artist.trim().to_lowercase() == target_artist
+                                        {
+                                            let del_params = vec![
+                                                ("audio_id", cand.id.to_string()),
+                                                ("owner_id", uid.to_string()),
+                                            ];
+                                            if self.call_method("audio.delete", &del_params).is_ok()
+                                            {
+                                                return Ok(None);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(err) = last_api_err {
+                Err(err)
+            } else {
+                Ok(None)
+            }
         }
     }
 }

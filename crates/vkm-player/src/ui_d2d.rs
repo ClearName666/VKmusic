@@ -189,6 +189,12 @@ pub struct UiD2dState {
     cur_cover_url: String,
     prev_cover_url: String,
     cover_fade: f32,
+
+    // Плавное раскрытие окна без пересоздания текстур + мгновенная синхронизация лайков в «Моей музыке»
+    pub window_rect_animating: bool,
+    pending_scene_cache_cap: Option<(f32, f32)>,
+    pub playing_alt_audio_key: Option<String>,
+    like_gen: u64,
 }
 
 impl UiD2dState {
@@ -248,6 +254,10 @@ impl UiD2dState {
             cur_cover_url: String::new(),
             prev_cover_url: String::new(),
             cover_fade: 1.0,
+            window_rect_animating: false,
+            pending_scene_cache_cap: None,
+            playing_alt_audio_key: None,
+            like_gen: 0,
         }
     }
 
@@ -271,11 +281,38 @@ impl UiD2dState {
         self.active_drag != ActiveDrag::None || self.pending_titlebar_drag.is_some()
     }
 
+    pub fn preallocate_scene_cache(&mut self, min_dip_w: f32, min_dip_h: f32) {
+        if let Some(ref c) = self.canvas {
+            c.ensure_scene_cache_capacity(min_dip_w, min_dip_h);
+        } else {
+            self.pending_scene_cache_cap = Some((min_dip_w, min_dip_h));
+        }
+    }
+
+    pub fn bump_like_generation(&mut self) {
+        self.like_gen = self.like_gen.wrapping_add(1);
+        if let Some(ref c) = self.canvas {
+            c.invalidate_scene_cache();
+        }
+    }
+
+    /// Плавное появление нового лайкнутого трека в самой первой строке «Моей музыки» без перезагрузки списка!
+    pub fn notify_track_prepended_at_top(&mut self) {
+        self.row_reveal.insert(0, 1.0);
+        self.cascade_drop.insert(0, 0.02);
+        self.bump_like_generation();
+    }
+
     pub fn release_gpu_resources_for_tray(&mut self) {
         self.canvas = None;
         self.active_drag = ActiveDrag::None;
         self.pending_titlebar_drag = None;
         self.last_frame_instant = None;
+        self.cursor_x = -200.0;
+        self.cursor_y = -200.0;
+        self.hover_glows.clear();
+        self.window_rect_animating = false;
+        self.pending_scene_cache_cap = None;
     }
 
     pub fn has_gpu_canvas(&self) -> bool {
@@ -955,6 +992,9 @@ impl UiD2dState {
                 sz.height,
                 scale,
             ) {
+                if let Some((mw, mh)) = self.pending_scene_cache_cap.take() {
+                    c.ensure_scene_cache_capacity(mw, mh);
+                }
                 self.canvas = Some(c);
             }
         }
@@ -1165,7 +1205,8 @@ impl UiD2dState {
                 || self.pl_reveal.values().any(|&v| v < 0.998)
                 || !self.cascade_drop.is_empty();
 
-            let can_cache_upper = self.sec_trans_t >= 0.999
+            let can_cache_upper = !self.window_rect_animating
+                && self.sec_trans_t >= 0.999
                 && !scrolling_active
                 && !self.search_focused
                 && vm.has_session
@@ -1203,6 +1244,8 @@ impl UiD2dState {
                 vm.can_load_more.hash(&mut hasher);
                 vm.is_maximized.hash(&mut hasher);
                 vm.is_fullscreen.hash(&mut hasher);
+                self.like_gen.hash(&mut hasher);
+                self.playing_alt_audio_key.hash(&mut hasher);
                 if let Some(tr) = vm.current_track {
                     tr.owner_id.hash(&mut hasher);
                     tr.id.hash(&mut hasher);
@@ -1268,8 +1311,10 @@ impl UiD2dState {
                 let hov_ref = &mut self.hover_glows;
                 let pill_y_ref = &mut self.nav_pill_y;
                 let pill_init_ref = &mut self.nav_pill_initialized;
+                let alt_key_opt = self.playing_alt_audio_key.as_deref();
+                let can_shrink = !self.window_rect_animating;
 
-                c.record_and_blit_scene(win_w, upper_h, scene_hash, true, |canvas| {
+                c.record_and_blit_scene(win_w, upper_h, scene_hash, true, can_shrink, |canvas| {
                     canvas.push_clip(stage_rect);
                     let (max_sc, _) = render_section_body(
                         canvas,
@@ -1287,6 +1332,7 @@ impl UiD2dState {
                         vm.section_error,
                         vm.has_session,
                         vm.current_track,
+                        alt_key_opt,
                         vm.is_vk_mix_active,
                         vm.is_playing,
                         pal,
@@ -1416,8 +1462,10 @@ impl UiD2dState {
                 let hov_ref = &mut self.hover_glows;
                 let pill_y_ref = &mut self.nav_pill_y;
                 let pill_init_ref = &mut self.nav_pill_initialized;
+                let alt_key_opt = self.playing_alt_audio_key.as_deref();
+                let can_shrink = !self.window_rect_animating;
 
-                c.record_and_blit_scene(win_w, upper_h, 0, false, |canvas| {
+                c.record_and_blit_scene(win_w, upper_h, 0, false, can_shrink, |canvas| {
                     canvas.push_clip(stage_rect);
 
                     let trans_ease = ease_out_cubic(sec_tr_t);
@@ -1449,6 +1497,7 @@ impl UiD2dState {
                                 None,
                                 vm.has_session,
                                 vm.current_track,
+                                alt_key_opt,
                                 vm.is_vk_mix_active,
                                 vm.is_playing,
                                 pal,
@@ -1489,6 +1538,7 @@ impl UiD2dState {
                         vm.section_error,
                         vm.has_session,
                         vm.current_track,
+                        alt_key_opt,
                         vm.is_vk_mix_active,
                         vm.is_playing,
                         pal,
@@ -1688,7 +1738,8 @@ impl UiD2dState {
             .values()
             .any(|&v| v > 0.015 && v < 0.985);
 
-        let high_fps_needed = scrolling_active
+        let high_fps_needed = self.window_rect_animating
+            || scrolling_active
             || self.sec_trans_t < 1.0
             || reveal_still_moving
             || !self.cascade_drop.is_empty()
@@ -2035,7 +2086,12 @@ fn render_titlebar(
     ];
     for (ico, tgt, active, is_close) in win_items {
         let wr = rect_f(wx, 8.0, 33.0, 30.0);
-        let hov = pt_in_rect(&wr, mx, my);
+        let hit_r = if is_close && (vm.is_maximized || vm.is_fullscreen) {
+            rect_f(wx, 0.0, win_w - wx, 42.0)
+        } else {
+            wr
+        };
+        let hov = pt_in_rect(&hit_r, mx, my);
         if hov || active {
             c.fill_round(
                 wr,
@@ -2059,7 +2115,7 @@ fn render_titlebar(
                 rgba(160, 160, 176, 1.0)
             },
         );
-        hits.push((wr, tgt));
+        hits.push((hit_r, tgt));
         wx += 34.0;
     }
 }
@@ -2492,6 +2548,7 @@ fn render_section_body(
     section_error: Option<&str>,
     has_session: bool,
     current_track: Option<&VkTrack>,
+    playing_alt_key: Option<&str>,
     is_vk_mix_active: bool,
     is_playing: bool,
     pal: RgbTriplet,
@@ -2982,7 +3039,9 @@ fn render_section_body(
                     row_h - 4.0,
                 );
 
-                let is_cur = cur_playing_key.as_deref() == Some(tr.audio_key().as_str());
+                let tr_key = tr.audio_key();
+                let is_cur = cur_playing_key.as_deref() == Some(tr_key.as_str())
+                    || playing_alt_key == Some(tr_key.as_str());
                 let hov = in_visible_stage && pt_in_rect(&hit_rect, mx, my);
                 let h_glow = update_hover_glow(hover_glows, tidx as u32, hov, dt);
 
@@ -4164,7 +4223,7 @@ fn render_update_banner(
         0.07,
         rgba(168, 115, 255, 0.52),
     );
-    let ver = upd.latest_version.as_deref().unwrap_or("2.1.3-beta");
+    let ver = upd.latest_version.as_deref().unwrap_or(APP_VERSION);
     c.draw_text(
         &format!("Доступно обновление v{ver}"),
         &factories.fmt_nav_bold,
